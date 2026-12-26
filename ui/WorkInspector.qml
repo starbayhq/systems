@@ -176,6 +176,16 @@ Flickable {
     }
     onConfirmingChanged: contentY = 0
     onContentHeightChanged: if (contentY > 0) contentY = Math.min(contentY, Math.max(0, contentHeight - height))
+    onWidthChanged: if (visible && selectedKey) Qt.callLater(revealFocused)
+    onHeightChanged: if (visible && selectedKey) Qt.callLater(revealFocused)
+    function revealFocused() {
+        // Reflow can clip a focused action without changing keyboard focus.
+        if (!overflow || moving) return
+        const control = inspector.Window.window?.activeFocusItem
+        for (let item = control?.parent; item; item = item.parent) {
+            if (item === contentItem) return reveal(control)
+        }
+    }
     function reveal(button) {
         // Confirmation buttons can take focus before the new row has been laid out.
         if (!button?.activeFocus || !button.visible) return
@@ -200,7 +210,7 @@ Flickable {
         GridLayout {
             width: parent.width
             visible: !inspector.confirming
-            columns: width < Style.space(820) ? 1 : 2
+            columns: width < Style.space(820) || width < actions.naturalWidth + Style.space(300) ? 1 : 2
             rowSpacing: inspector.gap
             columnSpacing: inspector.gap
             RowLayout {
@@ -233,6 +243,7 @@ Flickable {
                 }
             }
             GridLayout {
+                id: actions
                 // Fit the actions actually offered for this task. A group with
                 // only three actions usually fits on one row even in a tiled window.
                 readonly property real naturalWidth: {
@@ -372,7 +383,7 @@ Flickable {
             columnSpacing: inspector.gap * 3
             rowSpacing: inspector.gap * 2
             Repeater {
-                model: inspector.facts.length
+                model: factGrid.visible ? inspector.facts.length : 0
                 delegate: FactCell {
                     required property int index
                     readonly property var fact: inspector.facts[index] || []

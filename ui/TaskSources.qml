@@ -37,7 +37,7 @@ FocusScope {
     readonly property int metricsWidth: Math.min(C.Style.space(490), Math.max(C.Style.space(354), width * .5))
     readonly property color ink: C.Color.menu.text
     readonly property color selectedFill: Tone.selection(ink, C.Color.menu.background, C.Color.menu.selectedBackground)
-    readonly property color accent: Tone.accent(ink, C.Color.menu.background, C.Color.menu.selectedText)
+    readonly property color accent: Tone.accent(ink, Qt.tint(C.Color.menu.background, selectedFill), C.Color.menu.selectedText)
     readonly property var metrics: ["usage.cpu", "usage.memory", "usage.io"]
 
     // A service can move or acquire a new leader during the next reading.
@@ -117,7 +117,7 @@ FocusScope {
         Layout.maximumWidth: root.stacked ? Infinity : root.metricsWidth
         spacing: root.gap
         Repeater {
-            model: 3
+            model: root.startup ? 0 : root.metrics.length
             ColumnLayout {
                 id: field
                 required property int index
@@ -163,6 +163,9 @@ FocusScope {
         Accessible.name: root.words.t(root.startup ? "work.startup" : "work.services")
         onMovementStarted: root.selection = ""
         onActiveFocusChanged: if (activeFocus && root.selectedIndex < 0) root.pick(0)
+        // Width changes can wrap a service row or move readings below its name.
+        onWidthChanged: if (activeFocus && root.selection) Qt.callLater(root.reveal)
+        onHeightChanged: if (activeFocus && root.selection) Qt.callLater(root.reveal)
         Keys.onPressed: event => {
             if (event.modifiers !== Qt.NoModifier) return
             const key = event.key
@@ -252,6 +255,8 @@ FocusScope {
             height: details.implicitHeight + root.gap * 3
             activeFocusOnTab: false
             stripe: selected ? root.selectedFill : "transparent"
+            border.width: selected || activeFocus ? 1 : 0
+            border.color: root.accent
             radius: C.Style.cornerRadius
             target: root.canJump(record) ? record.key : ""
             description: root.startup ? title.text + ", " + source.text

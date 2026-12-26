@@ -12,14 +12,21 @@ ListView {
     required property var session
     required property string picked
     signal inspect(string key)
-    readonly property int rowSize: C.Style.space(58)
-    readonly property var cards: session.meters.filter(m => m.kind === "gpu")
+    // Reserve the full row height for the bar popup. In a short window use
+    // the available space for all readings before resorting to scrolling.
+    readonly property int preferredRowSize: C.Style.space(58)
+    readonly property int rowSize: Math.min(preferredRowSize,
+        Math.max(C.Style.space(44), Math.floor(height / Math.max(1, count))))
+    // Keep the cursor and list position while another page is open, without
+    // formatting readings for rows the user cannot see.
+    readonly property var shownMeters: visible ? session.meters : []
+    readonly property var cards: shownMeters.filter(m => m.kind === "gpu")
     readonly property color accent: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
     readonly property color selection: Tone.selection(C.Color.menu.text, C.Color.menu.background, C.Color.menu.selectedBackground)
     readonly property color selectedInk: Tone.accent(C.Color.menu.text, Qt.tint(C.Color.menu.background, selection), C.Color.menu.selectedText)
     readonly property color secondary: Tone.accent(C.Color.menu.text, C.Color.menu.background,
         Qt.tint(C.Color.menu.background, Qt.alpha(C.Color.menu.text, .8)))
-    implicitHeight: Math.max(3, count) * rowSize
+    implicitHeight: Math.max(3, count) * preferredRowSize
     clip: true
     property var rowKeys: []
     model: rowKeys.length
@@ -28,7 +35,7 @@ ListView {
     activeFocusOnTab: true
     highlightMoveDuration: 0
     Controls.ScrollBar.vertical: Controls.ScrollBar {
-        policy: rail.contentHeight > rail.height ? Controls.ScrollBar.AsNeeded : Controls.ScrollBar.AlwaysOff
+        policy: rail.contentHeight > rail.height ? Controls.ScrollBar.AlwaysOn : Controls.ScrollBar.AlwaysOff
     }
     // The keyboard cursor and open resource may differ. Keep the cursor on
     // its resource when a card or battery appears above it during a refresh.
@@ -60,9 +67,9 @@ ListView {
     delegate: Rectangle {
         id: row
         required property int index
-        readonly property var datum: rail.session.meters[index]
+        readonly property var datum: rail.shownMeters[index]
         readonly property string kind: datum?.kind || ""
-        readonly property string label: Overview.label(datum, rail.session.meters, rail.session.strings)
+        readonly property string label: Overview.label(datum, rail.shownMeters, rail.session.strings)
         readonly property string context: kind === "gpu" && !datum.sleeping && rail.cards.length > 1
             ? Overview.gpuRole(datum, rail.session.strings)
             : kind === "network" && datum.session?.started
@@ -98,7 +105,7 @@ ListView {
             readonly property bool showGraph: row.width >= C.Style.space(400) && row.kind !== "disk"
             columns: showGraph ? 3 : 2
             columnSpacing: C.Style.space(9)
-            rowSpacing: C.Style.space(4)
+            rowSpacing: C.Style.space(rail.rowSize < rail.preferredRowSize ? 2 : 4)
             Ink {
                 Layout.fillWidth: true
                 text: row.label
@@ -113,7 +120,7 @@ ListView {
                 miniature: true
                 tint: row.chosen ? rail.selectedInk : rail.accent
                 span: rail.session.span
-                samples: rail.session.points
+                samples: displayed ? rail.session.points : []
                 channel: row.datum?.key || ""
             }
             Ink {
@@ -121,7 +128,7 @@ ListView {
                 Layout.alignment: Qt.AlignRight
                 Layout.minimumWidth: readings.showGraph ? C.Style.space(136) : 0
                 horizontalAlignment: Text.AlignRight
-                text: row.kind === "network" ? Number.isFinite(row.datum.value)
+                text: !row.datum ? "" : row.kind === "network" ? Number.isFinite(row.datum.value)
                     ? Units.friendly(row.datum.value, "B/s")
                     : rail.session.strings.t(rail.session.points.length < 2 ? "measure" : "noReading")
                     : Overview.value(row.datum, rail.session.strings, rail.session.points.length < 2)

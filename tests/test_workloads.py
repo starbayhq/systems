@@ -39,7 +39,7 @@ class WorkloadTests(unittest.TestCase):
              disk=10, group="/user.slice", pages=4, flags=0):
         folder = self.proc / str(pid)
         folder.mkdir(exist_ok=True)
-        fields = [0] * 22
+        fields = [0] * 50  # Include the fields after RSS, as on Linux.
         fields[0:2] = ["S", parent]
         fields[6] = flags
         fields[11:13] = [ticks, 5]
@@ -350,6 +350,34 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual(self.jobs.poll(2, query)["detail"]["windowOwners"], [])
         self.open_pid.assert_not_called()
         self.send.assert_not_called()
+
+    def test_nested_windows_walk_each_parent_once_within_snapshot(self):
+        class Processes(dict):
+            lookups = 0
+
+            def get(self, pid):
+                self.lookups += 1
+                return super().get(pid)
+
+        self.task(20, start=1)
+        for pid in range(21, 26):
+            self.task(pid, parent=pid - 1, start=10)
+        self.task(26, parent=25, start=5)  # Parent PID was reused.
+        self.task(27, parent=26, start=12)
+        self.task(28, parent=25, uid=1001, start=12)
+        self.task(29, parent=30)
+        self.task(30, parent=29)
+        processes = Processes(jobs._snapshot())
+        windows = {20: dict(app="Editor"), 24: dict(app="Reader")}
+        scopes = jobs._scope_apps(processes, windows)
+        owners = {pid: jobs._app_context(processes[pid], processes, windows, scopes)[0]
+                  for pid in sorted(processes, reverse=True)}
+        self.assertEqual(owners, {20: 20, 21: 20, 22: 20, 23: 20, 24: 24, 25: 24,
+                                  26: None, 27: None, 28: None, 29: None, 30: None})
+        self.assertLessEqual(processes.lookups, len(processes))
+        del windows[24]
+        scopes = jobs._scope_apps(processes, windows)
+        self.assertEqual(jobs._app_context(processes[25], processes, windows, scopes)[0], 20)
 
     def test_gpu_clients_follow_window_ancestry_and_aliases_without_polling_tasks(self):
         scope = "/user.slice/app.slice/app-viewer-20.scope"
@@ -834,6 +862,31 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual(self.jobs.signal(second["key"], False), "missing")
         self.open_pid.assert_not_called()
         self.send.assert_not_called()
+
+    def test_only_displayed_processes_and_selections_need_action_checks(self):
+        self.task(20, "editor")
+        self.task(21, "helper", parent=20)
+        self.task(22, "daemon", uid=1001)
+        query = dict(mode="apps", windows=[dict(pid=20, app="Editor", title=" File   one ", workspace="4")])
+        with patch.object(jobs._Process, "actionable", autospec=True, side_effect=jobs._Process.actionable) as check:
+            group, background = self.jobs.poll(1, query)["rows"]
+            self.assertEqual((group["members"], background["members"]), (2, 1))
+            check.assert_not_called()
+            key = f"21:{jobs._HZ}"
+            detail = self.jobs.view(dict(query, selected=key))["detail"]
+            self.assertEqual((detail["name"], detail["user"], detail["state"], detail["age"]),
+                             ("helper", "user1000", "S", 199))
+            self.assertEqual((detail["title"], detail["workspace"]), ("File one", "4"))
+            self.assertFalse(detail["visible"] or detail["canEnd"])
+            self.assertEqual(self.jobs.signal(key, False), "missing")
+            check.assert_called_once_with(self.jobs._processes[21])
+            check.reset_mock()
+            flat = dict(mode="processes", limit=1, sort="pid")
+            row, = self.jobs.view(flat)["rows"]
+            self.assertEqual(row["pid"], 20)
+            row["name"] = "caller edit"
+            self.assertEqual(self.jobs.view(flat)["rows"][0]["name"], "editor")
+            check.assert_called_once_with(self.jobs._processes[20])
 
     def test_group_and_selection_pages_track_live_order(self):
         self.task(20, "editor", pages=2)

@@ -38,7 +38,9 @@ For space, Systems checks measured writable volumes, preferring Home and then th
 
 Each minute can include up to one reading per second per metric across all open helpers. The first reading, minute changes and clean exits publish the data. A crash or a setting change in another window may lose the last unpublished minute. Charts show measured averages and peaks, grouped into one minute, 15 minutes, one hour or six hours. Each range includes the current partial interval. Buckets are aligned to UTC and labelled in local time. Samples from active views are more frequent and carry more weight. The oldest readings roll off when recording and only the last 30 days are shown. Turning off recording preserves existing rows until recording resumes or you clear the data.
 
-The bar takes a short sample on startup, about every five minutes when closed and near midnight. It checks CPU activity over a brief interval, memory and active graphics cards, without scanning processes or drives. A paused view skips these samples, though other views can still record. A closed desktop app alone cannot record. Brief spikes between samples can go unobserved.
+The open chart keeps one set of interval totals in memory. Each refresh checks the database for changes in the same transaction that reads the recording preference. A change from either window, a different chart or a new minute causes a fresh read. The current window adds unpublished readings separately, checking the stored seconds to avoid double counting. A failed transaction discards the cached totals.
+
+The bar checks network counters on startup, about every five minutes when closed and near midnight. With resource history enabled it also checks CPU activity over a brief interval, memory and active graphics cards. This path skips per-core readings, pressure reports, process lists and drives. A paused view skips these resource samples, though other views can still record. A closed desktop app alone cannot record. Brief spikes between samples can go unobserved.
 
 ## Related processes, services and sign-in
 
@@ -100,7 +102,7 @@ The NVIDIA app view queries the selected awake card on demand. Where available i
 
 QML lets the widget share Omarchy’s keyboard handling, theme and panel placement. Small JavaScript functions format readings. The helper runs in a separate Python process so that reading devices and grouping processes stay off the UI thread. The standard library handles procfs, sysfs, local filesystems and the optional NVIDIA driver interface without a package installer.
 
-Only the visible page of tasks crosses the pipe. The helper reuses one ordered listing while the selection moves. A fresh sample or a change to the window list, scope, search, grouping, expansion or sort invalidates that listing. The selected process must still be visible to become actionable.
+Only the visible page of tasks crosses the pipe, along with details for the selection. Within a filtered sample the helper remembers which window owns each process and defers formatting collapsed children until they are needed. A fresh sample or a change to the window list, scope, search, grouping, expansion or sort invalidates the ordered listing. The selected process must still be visible to become actionable.
 
 [The request benchmark](../tools/measure.py) measures time from writing a request to receiving a reply. It includes the helper’s JSON encoding and pipe transfer. It excludes startup, QML layout, rendering and real window discovery. Apps uses synthetic window associations. The [performance report](performance.md) covers the full desktop window, the background cost of a paused view and comparisons with terminal monitors.
 

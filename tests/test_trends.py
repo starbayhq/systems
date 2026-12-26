@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from engine import trends
 from engine.trends import RANGES, Trends
 
 
@@ -153,14 +154,40 @@ class TrendsTest(unittest.TestCase):
     def test_unrecognized_thermal_channel_keeps_history_unavailable(self):
         store = self.store()
         store.sample([meter(22)], 0, WALL, recording=True)
+        self.assertEqual(self.report(store, span=DAY)[-1]["peak"], 22)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE readings SET thermal=2")
         self.assertFalse(store.sample([], 1, WALL + 1, key="cpu", span=DAY)["available"])
 
+    def test_unchanged_chart_reuses_buckets_and_adds_pending_readings_once(self):
+        store = self.store()
+        self.report(store, span=30 * DAY, meters=[meter(10, 62)], recording=True)
+        with patch.object(trends, "_bucket", wraps=trends._bucket) as read:
+            pending = self.report(store, 2, span=30 * DAY, meters=[meter(70, 68)])[-1]
+            self.assertEqual((pending["count"], pending["average"], pending["tempAverage"]), (2, 40, 65))
+            self.assertEqual(self.report(store, 3, span=30 * DAY)[-1], pending)
+            read.assert_not_called()
+            # A newly published minute belongs to the same six-hour interval.
+            current = self.report(store, 60, span=30 * DAY, meters=[meter(40)])[-1]
+            self.assertEqual((current["count"], current["average"]), (3, 40))
+            self.assertTrue(read.called)
+        self.assertEqual(self.report(store, 61, span=30 * DAY, key="memory")[-1]["count"], 0)
+        self.assertEqual(self.report(store, 62, span=30 * DAY)[-1], current)
+        self.assertFalse(any(r["count"] for r in self.report(store, 63, span=30 * DAY, clear=True)))
+
+    def test_open_chart_sees_second_writer_and_external_clear_in_same_minute(self):
+        panel, window = self.store(), self.store()
+        self.report(panel, meters=[meter(20)], recording=True)
+        window.sample([meter(90)], 1, WALL + 1)
+        self.assertEqual(self.report(panel, 2)[-1]["average"], 55)
+        self.report(panel, 3, meters=[meter(40)])
+        self.assertTrue(window.sample([], 4, WALL + 4, clear=True)["cleared"])
+        self.assertEqual(self.report(panel, 5)[-1]["count"], 0)
+
     def test_interleaved_windows_merge_each_measured_second_once(self):
         panel, window = self.store(), self.store()
-        panel.sample([meter(20)], 0, WALL, recording=True)
-        panel.sample([meter(30, 60)], 1, WALL + 1)
+        self.report(panel, meters=[meter(20)], recording=True)
+        self.report(panel, 1, meters=[meter(30, 60)])
         window.sample([meter(30)], 1.3, WALL + 1.3)
         window.sample([meter(50, 70)], 2, WALL + 2)
         window.close()

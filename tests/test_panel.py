@@ -4,6 +4,7 @@ from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,20 +17,23 @@ from engine.gpu_apps import Clients
 
 class PanelTests(unittest.TestCase):
     def setUp(self):
-        self.devices = self.enterContext(patch.object(monitor, "Instruments")).return_value
+        self.devices = self.enterContext(patch("engine.instruments.Instruments")).return_value
         self.devices.read.return_value = []
-        self.work = self.enterContext(patch.object(monitor, "Workloads")).return_value
+        self.collector = self.enterContext(patch("engine.workloads.Workloads"))
+        self.work = self.collector.return_value
         self.work.poll.return_value = {"rows": []}
         self.panel = monitor.Panel()
 
     def test_overview_and_search_are_lightweight(self):
         self.panel.reply({"seq": 1})
+        self.collector.assert_not_called()
         self.work.poll.assert_not_called()
         self.panel.reply({"seq": 2, "query": {}})
         self.work.view.return_value = {"rows": [], "count": 0}
         result = self.panel.reply({"seq": 3, "op": "view", "query": {"search": "x"}})
         self.assertNotIn("meters", result)
         self.assertEqual(self.devices.read.call_count, 2)
+        self.collector.assert_called_once_with()
         self.work.poll.assert_called_once()
         self.work.view.assert_called_once_with({"search": "x"})
         self.panel.reply({"seq": 4})
@@ -44,6 +48,7 @@ class PanelTests(unittest.TestCase):
             result = self.panel.reply(dict(seq=2))
             self.assertEqual(result["health"]["issues"][0]["reason"], "waitCpu")
             self.assertFalse(self.panel.reply(dict(seq=3, op="restart"))["health"]["issues"])
+        self.collector.assert_not_called()
         self.work.inspect.assert_not_called()
         self.work.poll.assert_not_called()
         self.assertEqual(self.devices.read.call_count, 3)
@@ -189,6 +194,27 @@ class PanelTests(unittest.TestCase):
             trends.return_value.sample.assert_called_once()
             self.devices.close.assert_called_once()
 
+    def test_network_checkpoint_never_loads_live_panel_collectors(self):
+        # A fresh interpreter matches the five-minute bar process. In-process
+        # mocks already have the collectors imported before the test begins.
+        state = self.private_network()
+        probe = """
+import runpy, sys
+from functools import partial
+sys.path.insert(0, sys.argv[1])
+from engine import network, history
+network.Network.counters = lambda self: {"eth0": (12, 34)}
+history.History = partial(history.History, boot="fixture")
+sys.argv = ["monitor.py", "--baseline"]
+runpy.run_module("monitor", run_name="__main__")
+print(" ".join(sorted(sys.modules)))
+"""
+        result = subprocess.run([sys.executable, "-IBS", "-c", probe, str(Path(monitor.__file__).parent)],
+                                text=True, capture_output=True, check=True, timeout=5)
+        self.assertTrue((state / "systems/network-history.json").is_file())
+        excluded = {"engine.instruments", "engine.workloads", "engine.health", "engine.profile", "sqlite3"}
+        self.assertEqual(excluded.intersection(result.stdout.split()), set())
+
     def test_checkpoint_leaves_tasks_and_live_rates_untouched(self):
         self.work.poll.return_value = {"detail": dict(key="11:22", visible=True, canEnd=True)}
         self.panel.reply(dict(seq=1, query={"selected": "11:22"}))
@@ -291,7 +317,7 @@ class PanelTests(unittest.TestCase):
         clients = Clients({731: {"memory": 65536}}, query_failed=True)
         self.devices.gpu_apps.return_value = clients
         windows = [dict(app="Example", pid=731)]
-        with patch.object(monitor, "gpu_groups", return_value={"rows": [], "partial": True}) as groups:
+        with patch("engine.workloads.gpu_groups", return_value={"rows": [], "partial": True}) as groups:
             report = self.panel.reply(dict(seq=4, detail=key, gpuApps=True, windows=windows))
             self.devices.gpu_apps.assert_called_once_with(key, report["at"])
             groups.assert_called_once_with(clients.readings, windows)
@@ -325,7 +351,7 @@ class PanelTests(unittest.TestCase):
     def test_insights_do_not_expose_an_actionable_list(self):
         self.work.inspect.return_value = {"constraints": [], "leaders": {}}
         self.panel.reply({"seq": 1, "query": {}})
-        with patch.object(monitor, "profile", return_value=[]) as read:
+        with patch("engine.profile.profile", return_value=[]) as read:
             for seq in (2, 3):
                 report = self.panel.reply({"seq": seq, "insights": True})
                 self.assertIn("insights", report)
@@ -340,7 +366,7 @@ class PanelTests(unittest.TestCase):
 
     def test_profile_expires_and_refreshes_on_return_and_resume(self):
         self.work.inspect.return_value = {}
-        with patch.object(monitor, "profile", return_value=[]) as read, \
+        with patch("engine.profile.profile", return_value=[]) as read, \
              patch.object(monitor.time, "monotonic", side_effect=[1, 20, 31, 32, 33, 34]):
             for seq in range(6):
                 self.panel.reply(dict(seq=seq, op="restart" if seq == 5 else "tick", insights=seq != 3))

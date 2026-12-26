@@ -36,7 +36,8 @@ Ui.BarWidget {
 
     C.Translations { id: words; directory: Qt.resolvedUrl("i18n") }
     Local.DriveJob { id: driveJob }
-    // Network counters only. No resident worker or process scans while closed.
+    // Save network totals and any opted-in resource history, then exit.
+    // No resident worker or process scans while closed.
     Process {
         id: checkpoint
         command: ["/usr/bin/python3", "-IBS", decodeURIComponent(Qt.resolvedUrl("monitor.py").toString().slice(7)), "--baseline"]

@@ -5,10 +5,7 @@ import time
 from pathlib import Path
 
 from .network import Network
-from .storage import Storage
 from .video import Nvidia
-from .volumes import Volumes
-from .drive_health import DriveHealth
 
 
 def _text(path):
@@ -57,7 +54,7 @@ def _cpu_info(proc):
     return name, len(cores) or None
 
 
-def _cpu_times(proc):
+def _cpu_times(proc, *, aggregate=False):
     counters = {}
     for line in _text(proc / "stat").splitlines():
         if not line.startswith("cpu"):
@@ -72,10 +69,12 @@ def _cpu_times(proc):
             continue
         busy = sum(ticks[:3]) + sum(ticks[5:])
         counters[cpu] = (busy, sum(ticks))
+        if aggregate and cpu == "cpu":
+            break
     return counters
 
 
-def _memory(proc):
+def _memory(proc, *, history=False):
     amounts = {}
     for line in _text(proc / "meminfo").splitlines():
         fields = line.split()
@@ -85,6 +84,8 @@ def _memory(proc):
     swap, free = amounts.get("SwapTotal"), amounts.get("SwapFree")
     used = total - available if total and available is not None and available <= total else None
     value = 100 * used / total if used is not None else None
+    if history:
+        return _item("memory", value, [])
     facts = [["Used", used, "B"], ["Available", available, "B"], ["Total", total, "B"]]
     if swap is not None:
         swapped = swap - free if free is not None and free <= swap else None
@@ -245,7 +246,7 @@ class Instruments:
                  pci_ids=Path("/usr/share/hwdata/pci.ids")):
         self.proc, self.sys = proc, sys
         self._pci_ids = pci_ids
-        self.drive_health = DriveHealth(sys=sys)
+        self.drive_health = None
         self._nvidia = Nvidia()
         self.reset()
 
@@ -257,14 +258,14 @@ class Instruments:
         self._refresh = None
         self._names = {}
         self._selected_gpu = None
-        self.storage = Storage(self.proc, self.sys)
-        self.volumes = Volumes(self.proc, sys=self.sys)
+        self.storage = self.volumes = None
         self.network = Network(self.proc, self.sys)
 
     def close(self):
         self._selected_gpu = None
         self._nvidia.close()
-        self.drive_health.close()
+        if self.drive_health is not None:
+            self.drive_health.close()
 
     def gpu_apps(self, key, now):
         """Request process readings only for the GPU opened on this tick."""
@@ -286,7 +287,6 @@ class Instruments:
                 self._nvidia.close()
 
     def _discover(self):
-        self._name, self._physical = _cpu_info(self.proc)
         self._sensors = [p / "temp1_input" for p in (self.sys / "class/hwmon").glob("hwmon*")
                          if _text(p / "name") in {"coretemp", "k10temp", "zenpower", "cpu_thermal"}]
         if not self._sensors:
@@ -296,25 +296,28 @@ class Instruments:
         self._displays = {}
         self._names = {key: self._names[key] for key in self._devices if key in self._names}
 
-    def _cpu(self):
-        ticks = _cpu_times(self.proc)
+    def _cpu(self, *, history=False):
+        previous = self._ticks
+        ticks = self._ticks = _cpu_times(self.proc, aggregate=history)
 
         def load(cpu):
-            if cpu not in self._ticks or cpu not in ticks:
+            if cpu not in previous or cpu not in ticks:
                 return None
-            busy, total = (new - old for new, old in zip(ticks[cpu], self._ticks[cpu]))
+            busy, total = (new - old for new, old in zip(ticks[cpu], previous[cpu]))
             if total > 0 and busy >= 0:
                 return min(100, 100 * busy / total)
             return None
 
-        logical = sorted(int(key[3:]) for key in ticks if key != "cpu")
-        # Preserve CPU numbers if a logical processor goes offline.
-        cores = [load(f"cpu{i}") for i in range(logical[-1] + 1)] if logical else []
         value = load("cpu")
-        self._ticks = ticks
         temps = [_number(path, 1000) for path in self._sensors]
         temperature = max((v for v in temps if v is not None and -50 <= v <= 150), default=None)
-        facts = [["Temperature", temperature, "°C"], ["Logical CPUs", len(logical) or None, ""]]
+        facts = [["Temperature", temperature, "°C"]]
+        if history:
+            return _item("cpu", value, facts)
+        logical = [int(key[3:]) for key in ticks if key != "cpu"]
+        # Preserve CPU numbers if a logical processor goes offline.
+        cores = [load(f"cpu{i}") for i in range(max(logical, default=-1) + 1)]
+        facts.append(["Logical CPUs", len(logical) or None, ""])
         if self._physical:
             facts.append(["Physical cores", self._physical, ""])
         return _item("cpu", value, facts + _pressure(self.proc, "cpu"), self._name, cores=cores)
@@ -364,9 +367,9 @@ class Instruments:
 
     def history_sample(self):
         """A short sample for a closed panel. Skip storage, networks and idle GPUs."""
-        self._ticks = _cpu_times(self.proc)
+        self._ticks = _cpu_times(self.proc, aggregate=True)
         self._discover()
-        result = [_memory(self.proc)]
+        result = [_memory(self.proc, history=True)]
         for address, device in self._devices.items():
             if _text(device / "power/runtime_status") not in ("active", "unsupported"):
                 continue
@@ -385,7 +388,7 @@ class Instruments:
             result.append(_item("gpu", metrics.get("load"), [["Temperature", metrics.get("temperature"), "°C"]],
                                 key="gpu:" + address))
         time.sleep(.1)
-        result.append(self._cpu())
+        result.append(self._cpu(history=True))
         return result
 
     def read(self, now: float, *, detail=None, refresh_storage=False):
@@ -393,8 +396,18 @@ class Instruments:
         elapsed = now - self._last if self._last is not None else 0
         self._last = now
         if self._refresh is None or now >= self._refresh:
+            self._name, self._physical = _cpu_info(self.proc)
             self._discover()
             self._refresh = now + 30
+        # Closed-bar history reads never load the storage or disk service code.
+        if self.storage is None:
+            from .storage import Storage
+            from .volumes import Volumes
+            from .drive_health import DriveHealth
+            self.storage = Storage(self.proc, self.sys)
+            self.volumes = Volumes(self.proc, sys=self.sys)
+            if self.drive_health is None:
+                self.drive_health = DriveHealth(sys=self.sys)
         drives, net = self.storage.sample(now), self.network.sample(now)
         disks, links = self.storage.totals, self.network.totals
         disk = _traffic("disk", disks, self._disk, elapsed, ("Read", "Write", "Read total", "Write total"))

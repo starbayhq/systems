@@ -1,8 +1,27 @@
 # How much work does Systems do?
 
-On this workstation, the standalone window used under 1% of a single logical CPU on each page with the default two-second refresh. It used roughly 94–101 MiB of proportional memory. These are short local measurements. Other hardware, process counts, refresh settings and themes can change the results.
+On this workstation, the standalone window used under 1% of a single logical CPU on the pages tested at the default two-second refresh. These are short local measurements. Other hardware, process counts, refresh settings and themes can change the results.
 
-## The whole window
+## Local performance pass
+
+We alternated the previous build (`1ef9d79`) and the updated helper on the same workstation. Each row shows median CPU time for one operation. The two background checks run about once every five minutes. Changing the refresh setting in the open window leaves this schedule alone.
+
+| Operation | Paired samples | Previous | Updated |
+| --- | ---: | ---: | ---: |
+| Closed bar, network only | 16 | 43.86 ms | 18.59 ms |
+| Closed bar, network and resource history | 16 | 74.21 ms | 54.96 ms |
+| Apps refresh | 48 | 10.24 ms | 9.87 ms |
+| Processes refresh | 48 | 9.74 ms | 9.40 ms |
+| Filter and sort a saved process sample | 48 | 1.80 ms | 1.59 ms |
+| Refresh an open 30-day chart within the same minute | 28 | 13.81 ms | 0.07 ms |
+
+The bar runs used a fresh Python process per check with private temporary state. Starting the helper and receiving its first Overview reply took 52 ms of elapsed time, down from 63 ms. This excludes window creation. The task runs used live counters from about 710 processes, 96 synthetic window associations and the requests in [measure.py](../tools/measure.py). Selecting an app within a saved list took about 0.35 ms of CPU time on both builds.
+
+The chart test used the simulated month described below. It added readings two seconds apart and compared all 177 replies across four time ranges and minute changes. All matched. Opening the 30-day chart still took about 15 ms. A new minute or a database change also requires a fresh read. The repeat measurements exclude drawing.
+
+With the desktop window and helper together, the updated build used 0.20% of one core on Overview, 0.71% on Apps and 0.72% on Insights. A separate test ran 40 cycles of ten actions each, including page changes, pause and resume. After the first two cycles, combined proportional memory ranged from 108 to 111 MiB.
+
+## The whole window in 0.2.0
 
 The test ran the desktop app and its Python helper together in a disposable Sway session. It used live Linux readings and software rendering. The compositor and the benchmark driver are outside the measurement. Hyprland window discovery and activation were unavailable.
 
@@ -46,7 +65,7 @@ The reader now reuses directory paths from enumeration and parses just the neede
 
 ## Repeat the measurements
 
-Measured 26 December 2026 on Omarchy 4.6.3, Linux 7.3.10, Quickshell 0.3.2 and Python 3.14.10. The tables use the 0.2.0 release candidate. From the Systems checkout, with Deck alongside it, run each case separately.
+Measured 26 December 2026 on Omarchy 4.6.3, Linux 7.3.10, Quickshell 0.3.2 and Python 3.14.10. The original whole-window and terminal tables use the 0.2.0 release candidate. From the Systems checkout, with Deck alongside it, run each case separately.
 
 ```sh
 ../deck/tools/run-limited.sh --high 256M --max 512M --swap 0 --capacity

@@ -236,7 +236,20 @@ Item {
             history.months = networkHistory.months
         }
         meters = packet.meters
-        const row = {at:packet.at, time:Date.now(), values:{}, leaders:packet.insights?.leaders}
+        const time = Date.now(), start = packet.at - 300
+        if (packet.insights && inspecting) {
+            insights = packet.insights
+            if (insights.constraints.length || incidents.length) {
+                const active = insights.constraints.map(c => Object.assign({}, c, {at:packet.at, time}))
+                incidents = active.concat(incidents.filter(old => old.at >= start && !active.some(
+                    c => c.path === old.path && c.resource === old.resource && c.reason === old.reason))).slice(0,12)
+            }
+        }
+        // A fast follow-up request still updates the page, but doesn't need a
+        // second graph sample. Resume and retry both start with empty points.
+        const data = points
+        if (data.length && packet.at - data[data.length - 1].at <= 0.25) return
+        const row = {at:packet.at, time, values:{}, leaders:packet.insights?.leaders}
         if (trackApps && canTrack && packet.apps) row.apps = packet.apps
         for (const item of meters) {
             row.values[item.key] = item.value
@@ -246,16 +259,13 @@ Item {
                 for (const [name, value, unit] of item.facts)
                     if (unit === "B/s") row.values[name] = value
         }
-        const start = row.at - 300
-        if (packet.insights && inspecting) {
-            insights = packet.insights
-            const active = insights.constraints.map(c => Object.assign({},c,{at:row.at, time:Date.now()}))
-            incidents = active.concat(incidents.filter(old => old.at >= start && !active.some(
-                c => c.path === old.path && c.resource === old.resource && c.reason === old.reason))).slice(0,12)
-        }
-        const recent = points.filter(p => p.at >= start)
-        if (!recent.length || row.at - recent[recent.length - 1].at > 0.25)
-            points = recent.slice(-600).concat(row)
+        // Timestamps are monotonic. Drop only the expired prefix and notify
+        // bound charts once with the completed array.
+        let first = Math.max(0, data.length - 600)
+        while (first < data.length && data[first].at < start) ++first
+        const next = data.slice(first)
+        next.push(row)
+        points = next
     }
     function dispatch(op, extra = {}) {
         if (failed || !ready || (paused && op !== "view")) return

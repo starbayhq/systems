@@ -33,7 +33,7 @@ FocusScope {
     onResultsReadyChanged: if (resultsReady && firstRequested >= 0) Qt.callLater(pickFirst)
     readonly property int count: result.count || 0
     readonly property int offset: result.offset || 0
-    readonly property int selection: rows.findIndex(row => row.key === query.selected)
+    readonly property int selection: query.selected ? rows.findIndex(row => row.key === query.selected) : -1
     readonly property var selected: selection < 0 ? null : rows[selection]
     readonly property bool apps: query.mode === "apps"
     readonly property bool startup: query.mode === "startup"
@@ -164,9 +164,10 @@ FocusScope {
     }
 
     function revealSelection() {
-        // The pointer can select a row while the bar lacks keyboard focus.
-        // Respect focus within this scope, including a switch to the search field.
-        if (!resultsReady || !table.focus || !followSelection || table.moving || !query.selected) return
+        if (!resultsReady || !followSelection || table.moving || !query.selected) return
+        // A confirmation moves focus to Cancel. Keep its row in sight on
+        // resize, without taking focus back or paging to a different result.
+        if (!table.focus && !(inspector.confirming && selection >= 0)) return
         // A newly selected task can move to another page when a group folds
         // or a live sort changes. Never substitute a different row at its old index.
         if (selection < 0) {
@@ -339,7 +340,8 @@ FocusScope {
             anchors.leftMargin: heading.field === "name" ? root.nameInset : root.gap
             anchors.rightMargin: root.margin
             spacing: root.gap
-            Item { visible: heading.field !== "name"; Layout.fillWidth: true }
+            // Keep the column label on the same edge as its values when sorting.
+            layoutDirection: heading.field === "name" ? Qt.LeftToRight : Qt.RightToLeft
             Ink {
                 text: heading.label
                 font.bold: heading.current
@@ -348,13 +350,14 @@ FocusScope {
             Ink {
                 id: sortMark
                 visible: heading.current
+                Layout.minimumWidth: implicitWidth
                 text: root.query.asc ? "↑" : "↓"
                 color: root.accent
                 font.bold: true
                 font.pixelSize: Style.font.bodySmall
                 Accessible.ignored: true
             }
-            Item { visible: heading.field === "name"; Layout.fillWidth: true }
+            Item { Layout.fillWidth: true }
         }
         MouseArea {
             id: mouse
@@ -425,6 +428,8 @@ FocusScope {
         onMovementStarted: root.followSelection = false
         onActiveFocusChanged: if (activeFocus && root.followSelection && root.query.selected)
             Qt.callLater(root.revealSelection)
+        onHeightChanged: if (visible && root.followSelection && root.query.selected)
+            Qt.callLater(root.revealSelection)
         // Numeric model preserves scroll position and delegates across samples.
         model: root.rows.length
         currentIndex: -1
@@ -483,9 +488,9 @@ FocusScope {
             Accessible.expanded: !!itemRow.group && root.query.expanded === itemRow.key
             Accessible.description: [
                 itemRow.group ? inspector.processCount(itemRow.members) : itemRow.pid ? root.strings.t("work.pid") + " " + itemRow.pid : "",
-                root.strings.t("usage.cpu") + " " + Units.pretty(itemRow.cpu, "%"),
-                root.strings.t("usage.memory") + " " + Units.memory(itemRow.memory),
-                root.strings.t("usage.io") + " " + Units.friendly(itemRow.io, "B/s"),
+                root.strings.t("usage.cpu") + " " + cpuCell.text,
+                root.strings.t("usage.memory") + " " + memoryCell.text,
+                root.strings.t("usage.io") + " " + ioCell.text,
                 itemRow.group ? root.strings.t("work.toggle") : ""
             ].filter(value => !!value).join(". ")
             Accessible.onPressAction: root.pick(index, true)
@@ -550,17 +555,20 @@ FocusScope {
                 Cell {
                     visible: width > 0
                     width: root.pidWidth
-                    text: lineItem.itemRow.pid ? Commons.I18n.formatNumber(lineItem.itemRow.pid) : "–"
+                    text: visible && lineItem.itemRow.pid ? Commons.I18n.formatNumber(lineItem.itemRow.pid) : "–"
                 }
                 Cell {
+                    id: cpuCell
                     width: root.cpuWidth
                     text: Units.pretty(lineItem.itemRow.cpu, "%", root.compact && lineItem.itemRow.cpu >= 100 ? 0 : 1)
                 }
                 Cell {
+                    id: memoryCell
                     width: root.memoryWidth
                     text: Units.memory(lineItem.itemRow.memory)
                 }
                 Cell {
+                    id: ioCell
                     width: root.ioWidth
                     text: Units.friendly(lineItem.itemRow.io, "B/s")
                 }
@@ -627,7 +635,6 @@ FocusScope {
         availableHeight: pager.y - header.y - header.height - root.rowHeight * (confirming ? 1 : 2)
         session: root.session
         resultsReady: root.resultsReady
-        onHeightChanged: if (visible && root.followSelection) Qt.callLater(root.revealSelection)
         onReturnToList: table.forceActiveFocus()
         onToggle: root.pick(root.selection, true)
         onShowRelated: key => root.showProcess(key)

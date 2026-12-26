@@ -94,13 +94,14 @@ def _field(data, key):
 def _status(directory):
     before, _, after = _file(directory, "stat").rpartition(b")")
     comm = before.split(b"(", 1)[1]
-    fields = after.split()
+    # RSS is the last field we consume. Keep the rest of stat unsplit.
+    fields = after.split(None, 22)
     # /status can contain many unrelated lines. Parse the identity field
     # without allocating a copy of every subsequent line for each PID.
     status = _file(directory, "status")
     ids = list(map(int, _field(status, b"\nUid:").split()))
     kernel_thread = int(fields[6]) & 0x200000  # PF_KTHREAD
-    owned = ids == [os.getuid()] * 4 and ids[0] != 0 and not kernel_thread
+    owned = ids[0] != 0 and not kernel_thread and ids == [os.getuid()] * 4
     return comm, fields, ids[0], owned
 
 
@@ -262,14 +263,17 @@ def _windows(supplied):
 def _scope_apps(processes, windows):
     # Link a scope to a desktop ID only when its windows agree. Never assign
     # a sibling's window PID to a process that does not own that window.
-    aliases, leaders = {}, {}
+    aliases, leaders, owners = {}, {}, {}
     for process in processes.values():
+        window = windows.get(process.pid)
+        if window is not None:
+            owners[process.pid] = process.pid
         scope, name = _app_scope(process.cgroup)
         if not scope:
             continue
         key = process.uid, scope
-        if process.pid in windows:
-            app = _text(windows[process.pid].get("app")).casefold() or None
+        if window is not None:
+            app = _text(window.get("app")).casefold() or None
             if aliases.setdefault(key, app) != app:
                 aliases[key] = None
         if not name and process.comm != b"gtk-launch":
@@ -277,17 +281,24 @@ def _scope_apps(processes, windows):
             old = leaders.get(key)
             if old is None or (process.start, process.pid) < (old.start, old.pid):
                 leaders[key] = process
-    return aliases, leaders
+    return aliases, leaders, owners
 
 
-def _window(process, processes, windows):
-    if not windows:
+def _window(process, processes, owners):
+    # Each chain is valid only for this filtered snapshot. Remember both hits
+    # and misses so nested helpers don't repeatedly walk the same ancestors.
+    if not owners:
         return None
-    uid, seen = process.uid, set()
-    while process and process.uid == uid and process.pid not in seen:
-        if process.pid in windows:
-            return process.pid
-        seen.add(process.pid)
+    uid, path = process.uid, []
+    while process and process.uid == uid:
+        if process.pid in owners:
+            owner = owners[process.pid]
+            if owner is not None:
+                for pid in path:
+                    owners[pid] = owner
+            return owner
+        owners[process.pid] = None  # Also stops cycles.
+        path.append(process.pid)
         parent = processes.get(process.parent)
         if parent and parent.start > process.start:
             break  # The original parent exited and its PID was reused.
@@ -296,13 +307,13 @@ def _window(process, processes, windows):
 
 
 def _app_context(process, processes, windows, scopes):
-    owner = _window(process, processes, windows)
+    aliases, leaders, owners = scopes
+    owner = _window(process, processes, owners)
     leader = processes[owner] if owner else process
     desktop = _text(windows[owner].get("app")) if owner else ""
     scope, name = _app_scope(leader.cgroup)
     if not owner and not scope:
         return None, "", None
-    aliases, leaders = scopes
     key = process.uid, scope
     identity = desktop.casefold() or aliases.get(key) or scope.casefold() or leader.key
     return owner, desktop or name or leaders.get(key, leader).name, identity
@@ -447,7 +458,7 @@ def _group(key, members, label=None):
     return group
 
 
-def _window_owners(members, windows, app):
+def _window_owners(members, windows, app, processes):
     """Identify actual window owners, never descendants or scope aliases."""
     owners = {row["windowPid"] for row in members if row["windowPid"] is not None}
     if not owners or not app or not isinstance(windows, list):
@@ -462,7 +473,7 @@ def _window_owners(members, windows, app):
         elif _text(window.get("app")).casefold() == app.casefold():
             return []  # Another process also owns a window with this app ID.
     result = [dict(pid=row["pid"], key=row["key"], app=app) for row in members
-              if row["pid"] in owners and row["canEnd"]]
+              if row["pid"] in owners and processes[row["pid"]].actionable()]
     # One protected, missing or ambiguous owner disables the entire request.
     return sorted(result, key=lambda owner: owner["pid"]) if len(result) == len(owners) else []
 
@@ -587,32 +598,45 @@ class Workloads:
     def _rows(self, query, *, leaders_only=False):
         windows = _windows(query.get("windows"))
         apps = query.get("mode") == "apps"
+        # A window and its descendants share the same display metadata.
+        captions = {} if leaders_only else {
+            pid: (_text(window.get("workspace")), _text(window.get("title"))) for pid, window in windows.items()
+        }
+        search = bool(_text(query.get("search")))
+        expanded = query.get("expanded")
         processes = visible_processes(self._processes, mine=query.get("mine"), scope=query.get("scope"))
         roots, groups, labels = [], {}, {}
         scopes = _scope_apps(processes, windows)
         for process in processes.values():
             owner, app, identity = _app_context(process, processes, windows, scopes)
-            window = windows.get(owner, {})
             background = apps and not (owner or app)
+            key = None
+            if apps:
+                key = _BACKGROUND if background else f"app:{process.uid}:{identity}"
             if leaders_only:
                 # A blank process name falls back to its PID in the task list.
                 if background or (owner is not None and app == str(owner)):
                     continue
-            row = dict(cpu=process.cpu, memory=process.memory, io=process.io, threads=process.threads,
-                       windowPid=owner, app=app)
-            if not leaders_only:
-                row.update(key=process.key, pid=process.pid, name=process.name, user=_user(process.uid),
-                           uid=process.uid, canEnd=process.actionable(), group=False, child=apps,
-                           members=1, background=background, state=process.state, age=process.age,
-                           workspace=_text(window.get("workspace")), title=_text(window.get("title")))
+                row = dict(cpu=process.cpu, memory=process.memory, io=process.io, threads=process.threads,
+                           windowPid=owner, app=app)
+            else:
+                # Sorting needs a name, but only for processes that can appear
+                # in this listing. A search can match any collapsed child.
+                workspace, title = captions.get(owner, ("", ""))
+                row = dict(cpu=process.cpu, memory=process.memory, io=process.io, threads=process.threads,
+                           windowPid=owner, app=app, key=process.key, pid=process.pid, uid=process.uid,
+                           group=False, child=apps, members=1, background=background, workspace=workspace,
+                           title=title)
+                if not apps or search or expanded == key:
+                    row["name"] = process.name
+                if search:
+                    row["user"] = _user(process.uid)
             if not apps:
                 roots.append(row)
                 continue
-            if background:
-                groups.setdefault(_BACKGROUND, []).append(row)
-                continue
-            key = f"app:{process.uid}:{identity}"
             groups.setdefault(key, []).append(row)
+            if background:
+                continue
             # An AppImage launcher and its actual app can occupy separate
             # scopes. Use the app scope leader for spelling, never for identity.
             if not owner and process.cgroup.endswith(f"-{process.pid}.scope"):
@@ -621,7 +645,11 @@ class Workloads:
                         and parent.cgroup.endswith(f"-appimage-{parent.pid}.scope")
                         and _image_id(parent.cgroup) == app and not _image_id(process.cgroup)):
                     labels[key] = process.name
-        roots.extend(_group(key, members, labels.get(key)) for key, members in groups.items())
+        for key, members in groups.items():
+            group = _group(key, members, labels.get(key))
+            if not leaders_only and key != _BACKGROUND:
+                group["user"] = _user(group["uid"])
+            roots.append(group)
 
         return roots, groups
 
@@ -670,6 +698,16 @@ class Workloads:
                 rows.extend(ordered(children))
         return rows, groups, by_key, {row["key"]: index for index, row in enumerate(rows)}
 
+    def _complete_row(self, row):
+        # Fill in a process once per listing, when a page or selection needs
+        # it. Visibility and signal authorization are still checked per view.
+        process = self._processes[row["pid"]]
+        if "name" not in row:
+            row["name"] = process.name
+        if "user" not in row:
+            row["user"] = _user(process.uid)
+        row.update(state=process.state, age=process.age, canEnd=process.actionable())
+
     def view(self, query):
         """Reuse one ordered listing while moving through the latest sample."""
         if query.get("mode") in ("services", "startup"):
@@ -693,15 +731,23 @@ class Workloads:
         offset = max(0, _number(query.get("offset"), 0))
         if offset >= len(rows):
             offset = max(0, len(rows) - 1) // limit * limit
-        page = [row.copy() for row in rows[offset:offset + limit]]
-        self._visible = {r["key"]: self._processes.get(r["pid"]) if r["canEnd"] else None for r in page}
+        page, visible, processes = [], {}, self._processes
+        for row in rows[offset:offset + limit]:
+            if "canEnd" not in row:
+                self._complete_row(row)
+            visible[row["key"]] = processes[row["pid"]] if row["canEnd"] else None
+            page.append(row.copy())
+        self._visible = visible
         result = dict(rows=page, count=len(rows), offset=offset)
         if page and page[0]["child"]:
             result["parent"] = by_key[query["expanded"]].copy()
             result["parentOffset"] = positions[query["expanded"]] // limit * limit
         key = query.get("selected")
         if isinstance(key, str) and key in by_key:
-            result["detail"] = self._detail(by_key[key], groups, query)
+            selected = by_key[key]
+            if "canEnd" not in selected:
+                self._complete_row(selected)
+            result["detail"] = self._detail(selected, groups, query)
             if key not in self._visible and key in positions:
                 result["selectedOffset"] = positions[key] // limit * limit
         return result
@@ -721,7 +767,8 @@ class Workloads:
             paths = {self._processes[r["pid"]].cgroup for r in members}
             if visible and selected["uid"] == os.getuid() != 0:
                 if not frozen and not query.get("scope"):
-                    detail["windowOwners"] = _window_owners(members, query.get("windows"), selected["app"])
+                    detail["windowOwners"] = _window_owners(members, query.get("windows"), selected["app"],
+                                                            self._processes)
                 detail["canMeasureMemory"] = True
                 if query.get("pss") == selected["key"]:
                     # Window metadata can regroup processes within one snapshot.

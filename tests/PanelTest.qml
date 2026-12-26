@@ -191,6 +191,25 @@ ShellRoot {
         return followed && ignored
     }
 
+    function checkRollingSamples(session) {
+        // Keep the exact five-minute boundary, ignore a rapid second request,
+        // then simulate a long sleep without advancing the test clock.
+        const data = []
+        for (let i = 0; i <= 600; ++i)
+            data.push({at:i / 2, time:0, values:{memory:75}})
+        session.points = data
+        const packet = {meters:session.meters, uptime:session.uptime, trends:session.trends, at:300.25}
+        session.record(packet)
+        if (session.points !== data) return false
+        packet.at = 300.5
+        session.record(packet)
+        if (session.points.length !== 601 || session.points[0].at !== 0.5
+            || session.points[600].values.memory !== 75 || data[0].at !== 0) return false
+        packet.at = 601
+        session.record(packet)
+        return session.points.length === 1 && session.points[0].at === 601
+    }
+
     function pinHint(desk) {
         const pinned = desk.strings.t("graph.pinned")
         return findVisible(desk, item => (item.label === pinned && item.keyText === "Esc")
@@ -325,6 +344,11 @@ ShellRoot {
                 if (session.points.length < 2 || session.waiting) return
                 const graph = test.findVisible(desk, item => item.channel === "memory" && item.ready)
                 if (!graph || graph.nearest(graph.xAt(graph.start)).at !== graph.start) return test.finish(false)
+                const last = graph.end
+                graph.opacity = 0
+                if (graph.series.length || graph.readings.length) return test.finish(false)
+                graph.opacity = 1
+                if (!graph.ready || graph.end !== last || graph.high !== 75) return test.finish(false)
                 if (session.trackApps) {
                     if (!session.points[session.points.length - 1].apps) return
                     if (!test.findVisible(desk, item => typeof item.text === "string" && item.text.includes("Reader"))
@@ -354,7 +378,11 @@ ShellRoot {
                 const group = session.tasks.rows[0]
                 if (!group.group || !group.background || group.members !== 2 || group.canEnd || test.literal(desk))
                     return test.finish(false)
-                session.change({ sort: "memory", asc: false, selected: group.key })
+                const memorySort = test.findVisible(desk, item => item.field === "memory" && item.sortable)
+                if (!memorySort) return test.finish(false)
+                memorySort.sort()
+                if (!memorySort.current || session.query.asc) return test.finish(false)
+                session.change({ selected: group.key })
                 break
             case 6:
                 if (!session.tasks.detail || session.waiting) return
@@ -915,7 +943,73 @@ ShellRoot {
                     return test.finish(false)
                 desk.back()
                 if (page.pinned >= 0 || !session.trendSpan) return test.finish(false)
+                if (!test.checkRollingSamples(session)) return test.finish(false)
                 panel.close()
+                tile.width = 462
+                tile.height = 424
+                tile.active = true
+                break
+            }
+            case 74: {
+                const source = tile.item.session
+                if (!source.meters.length || source.waiting) return
+                source.paused = true
+                const cards = [1, 2].map(i => ({kind:"gpu", key:"gpu:" + i, name:"Card " + i, value:0, facts:[]}))
+                source.meters = source.meters.slice(0, 2).concat(cards, source.meters.slice(2))
+                break
+            }
+            case 75: {
+                const list = test.findVisible(tile.item, item => item instanceof Local.Readouts)
+                if (list?.count !== 6 || list.contentHeight > list.height || list.rowSize >= list.preferredRowSize)
+                    return test.finish(false)
+                tile.height = 380
+                break
+            }
+            case 76: {
+                const list = test.findVisible(tile.item, item => item instanceof Local.Readouts)
+                if (!list || list.contentHeight <= list.height) return test.finish(false)
+                list.currentIndex = list.count - 1
+                list.choose()
+                if (tile.item.channel !== "network") return test.finish(false)
+                tile.width = 1104
+                tile.height = 680
+                tile.item.go("tasks")
+                tile.item.session.change({mode:"processes", selected:"731:77"})
+                break
+            }
+            case 77: {
+                const source = tile.item.session
+                if (source.waiting || !source.tasks?.detail) return
+                source.intervalMs = 5000
+                // Put the fixture task near the bottom of a full page. The
+                // prompt must keep the original row and Cancel in view.
+                const detail = Object.assign({}, source.tasks.detail, {canEnd:true})
+                const rows = Array.from({length:50}, (_, i) =>
+                    Object.assign({}, detail, {key:(900 + i) + ":77", pid:900 + i}))
+                rows[45] = detail
+                source.tasks = {count:51, offset:0, rows, detail}
+                test.findVisible(tile.item, item => item instanceof Local.Worklist).focusRows()
+                break
+            }
+            case 78: {
+                const inspector = test.findVisible(tile.item, item => item instanceof Local.WorkInspector)
+                inspector.ask(false)
+                if (!inspector.valid) return test.finish(false)
+                break
+            }
+            case 79:
+                tile.width = 440
+                tile.height = 380
+                break
+            case 80: {
+                const list = test.findVisible(tile.item, item => item instanceof ListView && item.count === 50)
+                const row = list?.itemAtIndex(45)
+                const cancel = test.findVisible(tile.item, item => item.text === tile.item.strings.t("work.cancel") && item.focus)
+                if (row?.itemRow?.key !== "731:77" || !cancel) return test.finish(false)
+                const y = row.mapToItem(list, 0, 0).y
+                if (y < 0 || y + row.height > list.height) return test.finish(false)
+                cancel.clicked()
+                tile.active = false
                 return test.finish(true)
             }
             }

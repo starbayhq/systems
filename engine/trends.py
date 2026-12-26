@@ -135,18 +135,29 @@ def _bucket(db, key, start, end):
         yield thermal, count, total, peak
 
 
-def _history(db, pending, key, span, minute):
+def _history(db, pending, key, span, minute, cache):
     if (type(span) is not int or span not in RANGES or not isinstance(key, str)
             or not _RESOURCE.fullmatch(key)):
+        cache.clear()
         return None
     step = RANGES[span]
     start = minute // step * step - span + step
     totals = {}
     if db is not None:
-        for at in range(start, start + span, step):
-            end = min(at + step - 60, minute)
-            for thermal, count, total, peak in _bucket(db, key, at, end):
-                totals[at, thermal] = count, total, peak
+        # Read the version inside the same transaction as the settings and
+        # buckets. data_version sees other writers, total_changes sees ours.
+        # Keep just one chart, and never cache the pending overlay below.
+        version = db.execute("PRAGMA data_version").fetchone()[0]
+        snapshot = key, span, minute, version, db.total_changes
+        if snapshot in cache:
+            totals = cache[snapshot].copy()
+        else:
+            for at in range(start, start + span, step):
+                end = min(at + step - 60, minute)
+                for thermal, count, total, peak in _bucket(db, key, at, end):
+                    totals[at, thermal] = count, total, peak
+            cache.clear()
+            cache[snapshot] = totals.copy()
 
         # Include this window's unpublished readings without writing just
         # because someone opened history or switched ranges.
@@ -179,12 +190,14 @@ class Trends:
         self._default = path is None
         self._db = self._identity = self._revision = self._published = None
         self._pending = {}
+        self._chart = {}
 
     def _reset(self):
         if self._db is not None:
             self._db.close()
         self._db = self._identity = self._revision = self._published = None
         self._pending.clear()
+        self._chart.clear()
 
     def _file(self, create):
         if not self.path.is_absolute():
@@ -277,7 +290,7 @@ class Trends:
                 if db is None:
                     return dict(available=True, recording=False, revision="", cleared=clear and initial,
                                 conflict=changing and not initial,
-                                history=_history(None, {}, key, span, minute))
+                                history=_history(None, {}, key, span, minute, self._chart))
                 due = self._published is None or minute != self._published
                 with db:
                     writing = changing or (due and (meters or self._pending))
@@ -293,7 +306,7 @@ class Trends:
                     if changing and expected_revision not in (None, revision):
                         return dict(available=True, recording=enabled, revision=revision,
                                     cleared=False, conflict=True,
-                                    history=_history(db, self._pending, key, span, minute))
+                                    history=_history(db, self._pending, key, span, minute, self._chart))
                     pending = self._pending
                     if clear or (recording is not None and recording != enabled):
                         if clear:
@@ -313,7 +326,7 @@ class Trends:
                         self._observe(pending, meters, minute, int(wall) % 60)
                     if enabled and due and pending:
                         _publish(db, pending, minute)
-                    history = _history(db, pending, key, span, minute)
+                    history = _history(db, pending, key, span, minute, self._chart)
                 if due:
                     self._published = minute if pending or not enabled else None
                     self._pending.clear()
@@ -321,6 +334,8 @@ class Trends:
                 return dict(available=True, recording=enabled, revision=revision,
                             cleared=clear, conflict=False, history=history)
         except _ERRORS:
+            # A failed COMMIT can roll back rows just read by this window.
+            self._chart.clear()
             return dict(available=False, recording=None, revision="", cleared=False, conflict=False, history=None)
 
     def close(self):

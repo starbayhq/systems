@@ -17,7 +17,7 @@ from pathlib import Path
 from functools import partial
 from time import monotonic_ns
 from . import history, instruments, workloads, network, profile
-from . import drive, app_network, startup
+from . import drive, drive_health, volumes, app_network, startup
 startup.Startup.sample = lambda self, now: dict(entries=[
     dict(name="Notes", source="xdg"), dict(name="Audio", source="systemd")], partial=True)
 
@@ -40,7 +40,7 @@ def simulated_health(self, now, devices, *, refresh=True):
         "sda":dict(status="stale", stale=True, protocol="ata", temperature=53, updated=1798123000),
         "sdb":dict(status="warning", protocol="ata", pending=3, updated=1798270000)}
     return [dict(device, health=status.get(device["name"],dict(status="unavailable"))) for device in devices]
-instruments.DriveHealth.sample = simulated_health
+drive_health.DriveHealth.sample = simulated_health
 
 data = Path(__file__).parent / 'sample'
 instruments.Instruments = partial(instruments.Instruments, proc=data, sys=data)
@@ -67,7 +67,7 @@ def disk_space(self, now, **kwargs):
         volumes.append(dict(path="/media/Spare", fs="ext4", home=False, root=False,
                             available=124<<30, total=500<<30, used=376<<30, percent=75.2))
     return volumes
-instruments.Volumes.sample = disk_space
+volumes.Volumes.sample = disk_space
 # The independent, isolated action process also imports this fixture.
 # Replace the entire action entry point. Never contact the host disk service.
 def simulated_action(op, token):

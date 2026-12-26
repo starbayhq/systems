@@ -7,14 +7,10 @@ import time
 if sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from engine.instruments import Instruments
 from engine.network import Network
-from engine.workloads import Workloads, gpu_groups
 from engine.traffic import Traffic
 from engine.history import History
 from engine.trends import RANGES, Trends
-from engine.health import Health
-from engine.profile import profile
 
 
 def checkpoint(traffic, history):
@@ -32,6 +28,7 @@ def resource_checkpoint():
     trends = Trends()
     try:
         if trends.enabled():
+            from engine.instruments import Instruments
             devices = Instruments()
             try:
                 wall = time.time()
@@ -45,13 +42,17 @@ def resource_checkpoint():
 
 class Panel:
     def __init__(self, persist=False):
+        # The closed bar also runs this module for short-lived checkpoints.
+        # Keep the live panel and task collectors off that path.
+        from engine.instruments import Instruments
+        from engine.health import Health
         self.devices = Instruments()
         self.traffic = Traffic(persist=persist, follow=True)
         self.history = History(follow=True) if persist else None
         self.trends = Trends() if persist else None
         self.profile = None
         self.next_profile = 0
-        self.work = Workloads()
+        self.work = None
         self.health = Health()
         self.app_network = None
         self.network_cycle = None
@@ -111,7 +112,8 @@ class Panel:
         if operation == "restart":
             self.app_network = None
             self.devices.reset()
-            self.work.clear()
+            if self.work is not None:
+                self.work.clear()
             self.health.clear()
             self.listing = False
             self.inspecting = False
@@ -146,6 +148,7 @@ class Panel:
             clients = self.devices.gpu_apps(detail, now)
             report = None
             if clients is not None:
+                from engine.workloads import gpu_groups
                 report = gpu_groups(clients.readings, message.get("windows", []))
                 if clients.query_failed:
                     report["queryFailed"] = True
@@ -176,9 +179,13 @@ class Panel:
         if self.trends:
             self.resources(message, result, not inspect and query is None, wall)
         result["uptime"] = int(time.clock_gettime(time.CLOCK_BOOTTIME))
+        if self.work is None and (inspect or query is not None or track):
+            from engine.workloads import Workloads
+            self.work = Workloads()
         if inspect:
             result["insights"] = self.work.inspect(now)
             if not self.inspecting or now >= self.next_profile:
+                from engine.profile import profile
                 self.profile = profile()
                 self.next_profile = now + 30
             result["insights"]["profile"] = self.profile

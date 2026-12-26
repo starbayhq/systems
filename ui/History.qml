@@ -10,10 +10,36 @@ Canvas {
     property bool miniature: false
     property color tint: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
     property int span: 60
-    readonly property real end: samples[samples.length - 1]?.at ?? 0
-    readonly property var series: samples.filter(p => p.at >= end - span)
+    // Hidden list delegates stay alive as the window changes width. Disconnect
+    // this binding from the live samples until their graph can be seen again.
+    readonly property bool displayed: visible && opacity > 0
+    readonly property var series: {
+        if (!displayed) return []
+        const data = samples
+        if (!data.length) return data
+        const cutoff = data[data.length - 1].at - span
+        if (data[0].at >= cutoff) return data
+        // The session appends samples in timestamp order.
+        let low = 0, high = data.length - 1
+        while (low < high) {
+            const mid = (low + high) >> 1
+            if (data[mid].at < cutoff) low = mid + 1
+            else high = mid
+        }
+        return data.slice(low)
+    }
+    readonly property real end: series[series.length - 1]?.at ?? 0
     readonly property real start: series[0]?.at ?? 0
-    readonly property var readings: series.map(p => p.values[channel]).filter(v => Number.isFinite(v))
+    readonly property var readings: {
+        // Percent sparklines always span 0–100 and have no summary labels.
+        if (miniature && !rate) return []
+        const data = series, key = channel, values = []
+        for (let i = 0; i < data.length; ++i) {
+            const value = data[i].values[key]
+            if (Number.isFinite(value)) values.push(value)
+        }
+        return values
+    }
     readonly property real high: readings.length ? Math.max(...readings) : 0
     property bool rate: channel === "network" || channel === "disk"
     readonly property real maxY: {
@@ -27,13 +53,14 @@ Canvas {
     readonly property color foreground: C.Color.menu.text
     readonly property bool mirrored: C.I18n.rightToLeft
 
-    onSeriesChanged: requestPaint()
-    onChannelChanged: requestPaint()
-    onWidthChanged: requestPaint()
-    onHeightChanged: requestPaint()
-    onTintChanged: requestPaint()
-    onForegroundChanged: requestPaint()
-    onMirroredChanged: requestPaint()
+    function redraw() { if (displayed) requestPaint() }
+    onSeriesChanged: redraw()
+    onChannelChanged: redraw()
+    onWidthChanged: redraw()
+    onHeightChanged: redraw()
+    onTintChanged: redraw()
+    onForegroundChanged: redraw()
+    onMirroredChanged: redraw()
     function xAt(timestamp) {
         const offset = 2 + (width - 4) * (timestamp - start) / duration
         return mirrored ? width - offset : offset
@@ -62,30 +89,36 @@ Canvas {
         pen.lineWidth = miniature ? 1.5 : 2
         pen.lineJoin = "round"
         pen.strokeStyle = tint
-        pen.fillStyle = Qt.alpha(tint, 0.10)
-        let line = []
-        function finish() {
-            if (!line.length) return
-            const from = line[0], to = line[line.length-1]
-            if (line.length > 1) {
-                pen.beginPath()
-                pen.moveTo(from[0], from[1])
-                for (let i=1; i<line.length; i++) pen.lineTo(line[i][0], line[i][1])
+        const fill = Qt.alpha(tint, 0.10)
+        const data = series, key = channel
+        // Stream each run into the path. A gap or the end of the buffer
+        // closes its fill, leaving isolated samples visible as single dots.
+        let count = 0, firstX = 0, x = 0, y = 0
+        for (let i = 0; i <= data.length; ++i) {
+            const point = data[i]
+            const value = point ? point.values[key] : undefined
+            if (Number.isFinite(value)) {
+                x = xAt(point.at)
+                y = yAt(value)
+                if (!count) {
+                    pen.beginPath()
+                    pen.moveTo(x, y)
+                    firstX = x
+                } else pen.lineTo(x, y)
+                ++count
+                continue
+            }
+            if (!count) continue
+            if (count > 1) {
                 pen.stroke()
-                pen.lineTo(to[0], height)
-                pen.lineTo(from[0], height)
+                pen.lineTo(x, height)
+                pen.lineTo(firstX, height)
+                pen.fillStyle = fill
                 pen.fill()
             }
             pen.fillStyle = tint
-            pen.fillRect(to[0]-1.5, to[1]-1.5, 3, 3)
-            pen.fillStyle = Qt.alpha(tint, 0.10)
-            line = []
+            pen.fillRect(x - 1.5, y - 1.5, 3, 3)
+            count = 0
         }
-        for (const sample of series) {
-            const y = sample.values[channel]
-            if (Number.isFinite(y)) line.push([xAt(sample.at), yAt(y)])
-            else finish()
-        }
-        finish()
     }
 }

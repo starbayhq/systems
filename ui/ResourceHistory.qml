@@ -19,8 +19,9 @@ ColumnLayout {
     readonly property var rows: history?.rows || []
     readonly property bool canChange: !!settings?.available && !session.failed && !session.paused
                                       && !session.pausePending && !session.trendChange
-    readonly property bool hasTemperature: meter?.kind !== "memory" && (
-        !!meter?.facts?.some(f => f[0] === "Temperature" && Number.isFinite(f[1])) || rows.some(r => r.tempCount))
+    readonly property bool recordedTemperature: rows.some(r => r.tempCount > 0)
+    readonly property bool hasTemperature: meter?.kind !== "memory" && (recordedTemperature ||
+        !!meter?.facts?.some(f => f[0] === "Temperature" && Number.isFinite(f[1])))
     property bool thermal: false
     property string clearRevision: ""
     readonly property color accent: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
@@ -29,8 +30,8 @@ ColumnLayout {
     readonly property string unit: thermal ? "°C" : "%"
     readonly property bool narrow: width < C.Style.space(420)
     readonly property bool compact: viewportHeight < C.Style.space(345)
-    readonly property var points: rows.map(r => thermal
-        ? {at:r.at, count:r.tempCount, average:r.tempAverage, peak:r.tempPeak} : r)
+    readonly property var points: thermal
+        ? rows.map(r => ({at:r.at, count:r.tempCount, average:r.tempAverage, peak:r.tempPeak})) : rows
     readonly property var measured: points.filter(p => p.count > 0)
     readonly property var overall: {
         let sum = 0, count = 0, peak = -Infinity
@@ -108,7 +109,7 @@ ColumnLayout {
     Ui.ButtonGroup {
         id: kind
         visible: panel.thermal || (panel.hasTemperature && (panel.settings?.recording || !!panel.overall
-                 || panel.rows.some(r => r.tempCount > 0)))
+                 || panel.recordedTemperature))
         value: panel.thermal ? "temp" : "load"
         fontFamily: C.Style.font.menuFamily
         fontSize: C.Style.font.bodySmall
@@ -174,31 +175,37 @@ ColumnLayout {
                     const fraction = (index + .5) / Math.max(1, values.length)
                     return (mirrored ? 1 - fraction : fraction) * width
                 }
-                onValuesChanged: requestPaint()
-                onMirroredChanged: requestPaint()
-                onWidthChanged: requestPaint()
-                onHeightChanged: requestPaint()
-                onInkChanged: requestPaint()
-                onHighlightChanged: requestPaint()
+                function redraw() { if (visible) requestPaint() }
+                onVisibleChanged: redraw()
+                onValuesChanged: redraw()
+                onMirroredChanged: redraw()
+                onWidthChanged: redraw()
+                onHeightChanged: redraw()
+                onInkChanged: redraw()
+                onHighlightChanged: redraw()
                 onPaint: {
                     const ctx = getContext("2d")
                     ctx.clearRect(0,0,width,height)
-                    if (!values.length) return
+                    const data = values
+                    if (!data.length) return
                     const top = 3, bottom = height - top
-                    const step = width / values.length
+                    const step = width / data.length
                     const bar = Math.max(1, Math.round(step * .68))
+                    const peakTint = Qt.alpha(highlight, .36)
                     const scale = (bottom - top) / (chart.ceiling - chart.floorValue)
                     const y = n => bottom - (n - chart.floorValue) * scale
                     ctx.fillStyle = Qt.alpha(ink, .13)
                     for (let i = 0; i <= 4; ++i)
                         ctx.fillRect(0, Math.round(top + (bottom - top) * i / 4), width, 1)
-                    for (let i = 0; i < values.length; ++i) {
-                        const entry = values[i]
+                    for (let i = 0; i < data.length; ++i) {
+                        const entry = data[i]
                         if (!entry.count) continue
                         const x = Math.round(center(i) - bar / 2)
                         const high = y(entry.peak), avg = y(entry.average)
-                        ctx.fillStyle = Qt.alpha(highlight, .36)
-                        ctx.fillRect(x, high, bar, Math.max(0, avg - high))
+                        if (high < avg) {
+                            ctx.fillStyle = peakTint
+                            ctx.fillRect(x, high, bar, avg - high)
+                        }
                         ctx.fillStyle = highlight
                         ctx.fillRect(x, avg - 1, bar, Math.max(2, bottom - avg + 1))
                         // A solid cap keeps a short spike visible on light themes.
@@ -213,7 +220,9 @@ ColumnLayout {
                 }
                 Rectangle {
                     visible: !!panel.probe
-                    width: Math.max(2, plot.width / Math.max(1, panel.points.length))
+                    // Keep space inside the outline for the selected bar on
+                    // narrow tiles, even when each interval is only 1–2 px.
+                    width: Math.max(5, plot.width / Math.max(1, panel.points.length))
                     height: plot.height
                     x: plot.center(panel.selected >= 0 ? panel.selected : panel.hovered) - width / 2
                     color: Qt.alpha(C.Color.menu.text, .16)

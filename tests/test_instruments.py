@@ -115,10 +115,19 @@ class InstrumentsTest(unittest.TestCase):
         for n, state in enumerate(("suspended", "suspending", "resuming", "")):
             dev = self.gpu(f"0000:0{n+4}:00.0", "0x10de", "nvidia")
             self.write(dev / "power/runtime_status", state)
-        with patch.object(self.monitor._nvidia, "read") as nvml, patch.object(self.monitor.storage, "sample") as disks:
+        self.write("sys/class/hwmon/hwmon2/name", "coretemp")
+        self.write("sys/class/hwmon/hwmon2/temp1_input", 62250)
+        with patch.object(self.monitor._nvidia, "read") as nvml, patch("engine.storage.Storage") as disks, \
+                patch("engine.instruments._pressure") as pressure, patch("engine.instruments._cpu_info") as info:
             readings = self.monitor.history_sample()
             nvml.assert_not_called()
             disks.assert_not_called()
+            pressure.assert_not_called()
+            info.assert_not_called()
+        self.assertIsNone(self.monitor.drive_health)
+        cpu = next(r for r in readings if r["key"] == "cpu")
+        self.assertEqual(facts(cpu), {"Temperature": (62.25, "°C")})
+        self.assertNotIn("cores", cpu)
         self.assertEqual({r["key"]: r["value"] for r in readings}, {
             "cpu":25, "memory":50, "gpu:0000:03:00.0":18})
 
