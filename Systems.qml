@@ -12,19 +12,32 @@ Ui.BarWidget {
     moduleName: Product.desktopId
     implicitWidth: knob.implicitWidth
     implicitHeight: knob.implicitHeight
-    property string entry: ""
+    property string entry: "overview"
+    property bool requested: false
     readonly property bool locked: bar?.sessionLocked ?? false
-    readonly property bool opened: entry !== "" && !locked
-    readonly property var desk: mount.item
+    readonly property bool opened: requested && !locked
+    readonly property var desk: opened ? mount.item : null
 
     function show(view) {
         if (locked) return
         if (desk && desk.page === view) close()
         else if (desk) desk.go(view)
-        else entry = view
+        else {
+            // A second click can arrive before the previous fade finishes.
+            mount.active = false
+            entry = view
+            mount.active = true
+            requested = true
+        }
     }
     function open() { if (!opened) show("overview") }
-    function close() { entry = "" }
+    function close() {
+        requested = false
+        // Release input and the sampler immediately. Omarchy still draws
+        // the last page until the panel has finished fading out.
+        if (locked || !popup.visible) mount.active = false
+        else mount.item?.session.retire()
+    }
     function togglePanel() { opened ? close() : open() }
     onLockedChanged: if (locked) close()
 
@@ -66,14 +79,18 @@ Ui.BarWidget {
         bar: host.bar
         open: host.opened
         yielding: !!driveJob.active
+        // KeyboardPanel checks its target as it opens. The loader is
+        // already populated before the open binding changes.
         focusTarget: mount.item
-        contentWidth: fittedContentWidth(C.Style.space(mount.item?.page === "overview" ? 464 : 1072))
+        onVisibleChanged: if (!visible && !host.opened) mount.active = false
+        contentWidth: fittedContentWidth(C.Style.space((mount.item?.page || host.entry) === "overview" ? 464 : 1072))
         contentHeight: fittedContentHeight(mount.item?.implicitHeight || C.Style.space(340))
 
         Loader {
             id: mount
             anchors.fill: parent
-            active: host.opened
+            active: false
+            enabled: host.opened
             focus: true
             sourceComponent: Local.Desk {
                 firstPage: host.entry

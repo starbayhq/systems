@@ -59,6 +59,31 @@ ShellRoot {
     Local.CheckpointTimer { id: schedule; enabled: false }
     property var firstSessionWords
 
+    // Omarchy leaves the surface mapped during its closing animation. Check
+    // every visible frame, including the instant before the opacity changes.
+    FrameAnimation {
+        id: fade
+        property var popup: null
+        property Item view: null
+        property size dimensions
+        property string page
+        running: !!popup?.visible
+        function checkClose(desk, dismiss) {
+            const window = desk.QsWindow.window
+            dimensions = Qt.size(window.contentWidth, window.contentHeight)
+            page = desk.page
+            view = desk
+            dismiss()
+            popup = window
+            return !panel.opened && !panel.desk && !host.activePopout && stable()
+        }
+        function stable() {
+            return !popup.visible || (view && view.page === page && !view.enabled && !view.session.ready
+                && popup.contentWidth === dimensions.width && popup.contentHeight === dimensions.height)
+        }
+        onTriggered: if (!stable()) test.finish(false)
+    }
+
     function literal(item) {
         if (item.text === "<b>lark</b>" && item.textFormat === Text.PlainText && item.visible) return true
         for (const child of item.children)
@@ -313,6 +338,9 @@ ShellRoot {
             case 1:
                 if (!session?.meters.length || !session.points.length) return
                 if (desk.page !== "overview" || session.tasks) return test.finish(false)
+                // The private display can have no keyboard. Both focus scopes
+                // must still be ready for Escape before the first click.
+                if (!desk.focus || !desk.parent.focus) return test.finish(false)
                 if (!test.oneMark(desk) || !test.checkCursor(desk)) return test.finish(false)
                 if (!test.checkOverview(desk.strings) || !test.checkTheme()) return test.finish(false)
                 test.firstSessionWords = desk.strings
@@ -1010,8 +1038,42 @@ ShellRoot {
                 if (y < 0 || y + row.height > list.height) return test.finish(false)
                 cancel.clicked()
                 tile.active = false
-                return test.finish(true)
+                panel.open()
+                break
             }
+            case 81: {
+                if (!session?.meters.length || session.waiting) return
+                const close = test.findVisible(desk, item => item instanceof Local.Press && item.text === "×")
+                if (!close || !fade.checkClose(desk, () => pointerEvents.mouseClick(
+                    close, close.width / 2, close.height / 2, Qt.LeftButton, 0, 0))) return test.finish(false)
+                break
+            }
+            case 82:
+                if (fade.popup.visible || fade.view) return
+                fade.popup = null
+                panel.show("tasks")
+                break
+            case 83: {
+                if (!session?.tasks || session.waiting) return
+                const popup = desk.QsWindow.window
+                if (!fade.checkClose(desk, () => popup.close())) return test.finish(false)
+                fade.popup = null
+                // Reopen before the outgoing Tasks surface can unmap.
+                panel.open()
+                if (!panel.opened || panel.desk?.page !== "overview" || panel.desk === desk)
+                    return test.finish(false)
+                break
+            }
+            case 84:
+                if (!session?.meters.length || session.waiting) return
+                if (!desk.focus || !desk.parent.focus) return test.finish(false)
+                if (!fade.checkClose(desk, () => panel.togglePanel())) return test.finish(false)
+                fade.popup = null
+                host.sessionLocked = true
+                break
+            case 85:
+                if (fade.view || panel.desk || panel.opened) return test.finish(false)
+                return test.finish(true)
             }
             test.stage++
         }

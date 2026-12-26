@@ -390,6 +390,16 @@ Item {
         deadline.stop()
         source.running = false
     }
+    function retire() {
+        // Keep the last readings for the closing animation. Closing stdin
+        // gives the helper a chance to flush history and exit normally.
+        ready = false
+        tick.stop()
+        edit.stop()
+        deadline.stop()
+        clearNotice.stop()
+        source.stdinEnabled = false
+    }
     function retry() {
         if (!failed || source.running) return
         failed = paused = hasSnapshot = fresh = false
@@ -451,12 +461,13 @@ Item {
         command: ["/usr/bin/python3", "-IBS", decodeURIComponent(Qt.resolvedUrl("../monitor.py").toString().slice(7)), "--bar"]
         stdinEnabled: true
         onStarted: {
+            if (!stdinEnabled) return
             model.ready = true
             if (model.listing) Hyprland.refreshToplevels()
             model.dispatch("tick")
         }
-        onRunningChanged: if (!running && !model.failed) model.fault()
-        stdout: SplitParser { onRead: line => model.receive(line) }
+        onRunningChanged: if (!running && stdinEnabled && !model.failed) model.fault()
+        stdout: SplitParser { onRead: line => { if (model.ready) model.receive(line) } }
     }
     Component.onCompleted: {
         deadline.start()
