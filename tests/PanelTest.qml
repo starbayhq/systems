@@ -598,8 +598,17 @@ ShellRoot {
                 session.dispatch("tick")
                 break
             case 28:
-                if (session.waiting || session.tasks?.offset !== 1 || !session.tasks.detail?.visible) return
-                if (session.tasks.rows[0]?.key !== "732:77" || session.query.selected !== "732:77")
+                if (session.waiting || session.sentRevision !== session.revision) return
+                if (session.query.limit === 1) {
+                    if (session.tasks?.offset !== 1 || !session.tasks.detail?.visible) return
+                    if (session.tasks.rows[0]?.key !== "732:77" || session.query.selected !== "732:77")
+                        return test.finish(false)
+                    // Request a page that no longer exists. The next refresh
+                    // should start on the page the helper actually returned.
+                    session.change({limit:50, offset:50, selected:""})
+                    return
+                }
+                if (session.tasks.offset !== 0 || session.query.offset !== 0 || session.query.selected)
                     return test.finish(false)
                 desk.back()
                 break

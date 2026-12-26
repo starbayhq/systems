@@ -446,7 +446,13 @@ def gpu_groups(readings, windows):
 
 
 def _group(key, members, label=None):
-    row = next((item for item in members if item["windowPid"]), members[0])
+    # A change in procfs scan order must not switch an app's title or window.
+    row = members[0]
+    if key != _BACKGROUND and len(members) > 1:
+        for item in members:
+            owner = item["windowPid"]
+            if owner and (not row["windowPid"] or owner < row["windowPid"]):
+                row = item
     group = dict(row, key=key, pid=None, group=True, child=False, members=len(members),
                  name=row["app"] if row["windowPid"] else label or row["app"],
                  canEnd=False, state="", age=None,
@@ -748,8 +754,17 @@ class Workloads:
             if "canEnd" not in selected:
                 self._complete_row(selected)
             result["detail"] = self._detail(selected, groups, query)
-            if key not in self._visible and key in positions:
-                result["selectedOffset"] = positions[key] // limit * limit
+            if key not in self._visible:
+                if key in positions:
+                    result["selectedOffset"] = positions[key] // limit * limit
+                elif selected["child"]:
+                    # A window change can move a process into a collapsed group.
+                    # Only search for its parent on this uncommon path, and never
+                    # direct the UI to a group excluded by the current filter.
+                    for parent, members in groups.items():
+                        if parent in positions and any(member is selected for member in members):
+                            result["selectedParent"] = parent
+                            break
         return result
 
     def _detail(self, selected, groups, query):

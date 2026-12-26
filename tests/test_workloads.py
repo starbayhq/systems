@@ -351,6 +351,23 @@ class WorkloadTests(unittest.TestCase):
         self.open_pid.assert_not_called()
         self.send.assert_not_called()
 
+    def test_group_window_is_stable_across_process_scan_order(self):
+        self.task(20, "editor")
+        self.task(21, "helper", parent=22)
+        self.task(22, "editor")
+        query = dict(mode="apps", windows=[
+            dict(pid=22, app="Editor", title="Notes", workspace="2"),
+            dict(pid=20, app="Editor", title="Draft", workspace="1")])
+        for now, order in enumerate(((20, 21, 22), (22, 21, 20)), 1):
+            snapshot = {pid: jobs._read_process(pid) for pid in order}
+            with patch.object(jobs, "_snapshot", return_value=snapshot):
+                row, = self.jobs.poll(now, query)["rows"]
+            query.setdefault("selected", row["key"])
+            detail = self.jobs.view(query)["detail"]
+            for item in (row, detail):
+                self.assertEqual((item["windowPid"], item["title"], item["workspace"]), (20, "Draft", "1"))
+                self.assertEqual(item["members"], 3)
+
     def test_nested_windows_walk_each_parent_once_within_snapshot(self):
         class Processes(dict):
             lookups = 0
@@ -752,6 +769,7 @@ class WorkloadTests(unittest.TestCase):
         self.assertTrue(detail["background"] and detail["canEnd"])
         for search in ("", "kworker"):
             result = self.jobs.view(dict(query, selected=target, search=search))
+            self.assertEqual(result.get("selectedParent"), None if search else key)
             self.assertFalse(result["detail"]["canEnd"])
             self.assertEqual(self.jobs.signal(target, True), "missing")
         result = self.jobs.view(dict(query, search="DAEM"))
@@ -836,6 +854,7 @@ class WorkloadTests(unittest.TestCase):
         query.update(expanded=roots[-1]["key"], selected=child["key"], offset=3)
         page = self.jobs.view(query)
         self.assertEqual(page["parent"], roots[-1])
+        self.assertEqual(page["selectedParent"], mine["key"])
         self.assertEqual(page["rows"][0]["pid"], 22)
         self.assertEqual(page["detail"]["pid"], 20)
         self.assertFalse(page["detail"]["visible"] or page["detail"]["canEnd"])
@@ -915,6 +934,41 @@ class WorkloadTests(unittest.TestCase):
         self.assertTrue(page["detail"]["canEnd"])
         self.assertNotIn("selectedOffset", page)
         self.open_pid.assert_not_called()
+
+    def test_selected_child_moves_to_another_app_then_its_pid_is_reused(self):
+        self.task(20, "editor")
+        self.task(21, "helper", parent=20)
+        query = dict(mode="apps", sort="name", windows=[dict(pid=20, app="Editor")])
+        editor, = self.jobs.poll(1, query)["rows"]
+        query.update(expanded=editor["key"], selected=f"21:{jobs._HZ}")
+        self.assertTrue(self.jobs.view(query)["detail"]["canEnd"])
+
+        query["windows"].append(dict(pid=21, app="Viewer"))
+        moved = self.jobs.poll(2, query)
+        viewer = next(row["key"] for row in moved["rows"] if row["name"] == "Viewer")
+        self.assertEqual(moved["selectedParent"], viewer)
+        self.assertNotIn("selectedOffset", moved)
+        self.assertFalse(moved["detail"]["visible"] or moved["detail"]["canEnd"])
+        self.assertEqual(self.jobs.signal(query["selected"], False), "missing")
+        filtered = self.jobs.view(dict(query, search="Editor"))
+        self.assertNotIn("selectedParent", filtered)
+        self.assertNotIn("selectedOffset", filtered)
+
+        query.update(expanded=viewer, limit=1)
+        first = self.jobs.view(query)
+        self.assertNotIn("selectedParent", first)
+        self.assertFalse(first["detail"]["visible"] or first["detail"]["canEnd"])
+        found = self.jobs.view(dict(query, offset=first["selectedOffset"]))
+        self.assertNotIn("selectedParent", found)
+        self.assertTrue(found["detail"]["visible"] and found["detail"]["canEnd"])
+
+        self.task(21, "replacement", parent=20, start=2 * jobs._HZ)
+        gone = self.jobs.poll(3, dict(query, expanded=editor["key"]))
+        self.assertNotIn("detail", gone)
+        self.assertNotIn("selectedParent", gone)
+        self.assertNotIn("selectedOffset", gone)
+        self.open_pid.assert_not_called()
+        self.send.assert_not_called()
 
     def test_cached_collapsed_app_cannot_signal_a_previously_visible_child(self):
         self.task(20, "editor")

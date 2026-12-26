@@ -108,12 +108,14 @@ Memory and graphics memory use binary units such as GiB. Storage and transfers u
 | ↑ and ↓ | Select tasks across pages |
 | Page Up and Page Down | Move through tasks one screen at a time |
 | ← and → | Explore a graph or navigate between an app and its processes |
-| Home and End | Select the oldest or latest reading on a graph |
+| Home and End | Select the first or last task on the current page, or the oldest or latest reading on a graph |
 | Space | Expand or collapse the selected group |
 | Ctrl+P | Pause or resume readings |
 | Ctrl+, | Show or hide options |
 | Esc | Unpin a reading, cancel a confirmation, clear a search, go back or close the panel |
 | Ctrl+Q | Quit the standalone window |
+
+In **Tasks**, the list follows your selection as live readings change the order. Scroll away to look around without getting pulled back. If the selected task is out of sight, ↓ starts at the first fully visible row and ↑ starts at the last. Enter selects a visible row before it can switch windows.
 
 Use the menu to sample every 1, 2 or 5 seconds and show 30 seconds, 1 minute or 5 minutes of history. Live graphs and refresh settings last for the open session. Resuming starts a fresh graph. Switching into or out of Tasks or Insights also resumes sampling.
 

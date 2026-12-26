@@ -106,6 +106,8 @@ QML lets the widget share Omarchy’s keyboard handling, theme and panel placeme
 
 Only the visible page of tasks crosses the pipe, along with details for the selection. Within a filtered sample the helper remembers which window owns each process and defers formatting collapsed children until they are needed. A fresh sample or a change to the window list, scope, search, grouping, expansion or sort invalidates the ordered listing. The selected process must still be visible to become actionable.
 
+While the task list has focus, it follows the selected process by PID and start time. A process that moves can supply a destination page or a matching collapsed group. The list stops following after a manual scroll. If the last page disappears, the session keeps the offset returned for the current query. A pending page turn only selects an edge row if the requested page still exists.
+
 [The request benchmark](../tools/measure.py) measures time from writing a request to receiving a reply. It includes the helper’s JSON encoding and pipe transfer. It excludes startup, QML layout, rendering and real window discovery. Apps uses synthetic window associations. The [performance report](performance.md) covers the full desktop window, the background cost of a paused view and comparisons with terminal monitors.
 
 ## Local checks
@@ -129,7 +131,7 @@ omarchy plugin validate .
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 40 -- /usr/bin/python3 -IBS tests/check_window.py
 ```
 
-The graphical tests use disposable headless sessions. The panel test sends pointer events during a refresh, uses synthetic processes and guards against sending signals. The curve test renders the bar icon at 100%, 125%, 160% and 200% with Mesa OpenGL and checks the edges for intermediate shades. The desktop test launches the packaged app twice, checks that a single window remains, resizes it, navigates with the keyboard and quits. Real Hyprland window activation, process termination and hardware sleep transitions still need separate testing. The current interface is in English.
+The graphical tests use disposable headless sessions. The panel test sends pointer events during a refresh, uses synthetic processes and guards against sending signals. The curve test renders the bar icon at 100%, 125%, 160% and 200% with Mesa OpenGL and checks the edges for intermediate shades. The desktop test launches the packaged app twice, checks that a single window remains, resizes it, navigates with the keyboard and quits. It also checks [keyboard and wheel navigation](../tests/TaskNavigation.qml) as tasks move between pages and groups, services change leaders and startup entries move. Real Hyprland window activation, process termination and hardware sleep transitions still need separate testing. The current interface is in English.
 
 ## Screenshot tour
 

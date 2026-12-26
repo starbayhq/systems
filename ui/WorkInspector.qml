@@ -21,9 +21,22 @@ Flickable {
     readonly property string selectedKey: query.selected || ""
     property bool detailsOpen: false
     readonly property bool technical: !apps || detailsOpen
+    // Drop the previous task's actions immediately, but keep its space
+    // while the helper looks up the new selection. Otherwise the list can
+    // gain several rows for one frame, then scroll back on the reply.
+    property real reservedHeight: 0
+    function reserveSpace() {
+        if (visible && !confirming && height > gap) reservedHeight = height
+    }
     onSelectedKeyChanged: {
+        if (selectedKey && session.tasks?.detail) reserveSpace()
         detailsOpen = false
         contentY = 0
+    }
+    FrameAnimation {
+        // Let the next frame lay out the new facts before giving back space.
+        running: inspector.visible && inspector.resultsReady && inspector.reservedHeight > 0
+        onTriggered: if (currentFrame >= 2) inspector.reservedHeight = 0
     }
     readonly property var detail: selectedKey && session.tasks?.detail?.key === selectedKey ? session.tasks.detail : null
     readonly property bool listed: !!detail && detail.visible !== false
@@ -64,6 +77,7 @@ Flickable {
         if (pending) cancel()
     }
     onVisibleChanged: if (!visible) {
+        reservedHeight = 0
         queued = false
         pending = null
         stopRequest = null
@@ -138,7 +152,7 @@ Flickable {
     // On short panels leave room to see the selected task above its details.
     contentWidth: width
     contentHeight: query.selected ? content.implicitHeight + 3 * gap : gap
-    height: Math.min(contentHeight, Math.max(0, availableHeight))
+    height: Math.min(reservedHeight || contentHeight, Math.max(0, availableHeight))
     clip: true
     boundsBehavior: Flickable.StopAtBounds
     ScrollEdge { id: edge; viewport: inspector; enabled: !inspector.confirming }
@@ -174,7 +188,10 @@ Flickable {
             color: inspector.activeFocus ? Commons.Color.menu.selectedText : Util.alpha(Commons.Color.menu.text, 0.38)
         }
     }
-    onConfirmingChanged: contentY = 0
+    onConfirmingChanged: {
+        reservedHeight = 0
+        contentY = 0
+    }
     onContentHeightChanged: if (contentY > 0) contentY = Math.min(contentY, Math.max(0, contentHeight - height))
     onWidthChanged: if (visible && selectedKey) Qt.callLater(revealFocused)
     onHeightChanged: if (visible && selectedKey) Qt.callLater(revealFocused)
@@ -239,7 +256,8 @@ Flickable {
                 }
                 Ink {
                     visible: inspector.detail !== null && !inspector.listed
-                    text: inspector.strings.t("work.offPage")
+                    text: inspector.strings.t(inspector.session.tasks?.selectedOffset !== undefined ? "work.offPage"
+                        : inspector.session.tasks?.selectedParent ? "work.grouped" : "work.filtered")
                 }
             }
             GridLayout {

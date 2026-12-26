@@ -90,6 +90,35 @@ Item {
         model.tasks = {detail:Object.assign({}, detail, {key:"101:23"})}
         model.replyProcessed("")
         if (inspector.pending || model.ended.length) return false
+
+        // A same-revision refresh can invalidate a queued End even without
+        // PID reuse. A collapsed child has no destination page.
+        const hidden = Object.assign({}, detail, {visible:false, canEnd:false})
+        for (const next of [
+            {detail:hidden, selectedOffset:0},
+            {detail:Object.assign({}, hidden, {child:true})},
+            {},
+            {detail:Object.assign({}, detail, {canEnd:false})}
+        ]) {
+            const child = !!next.detail?.child
+            const current = {detail:Object.assign({}, detail, {child})}
+            model.query = {mode:child ? "apps" : "processes", selected:detail.key}
+            model.tasks = current
+            inspector.ask(false)
+            model.dispatch("tick")
+            inspector.confirm()
+            if (!inspector.queued) return false
+            model.waiting = false
+            model.tasks = next
+            model.replyProcessed("")
+            if (inspector.pending || inspector.queued || inspector.actionable || inspector.stopRequest
+                    || model.ended.length) return false
+            // Returning to the old page must not revive the confirmation.
+            model.tasks = current
+            inspector.confirm()
+            if (model.ended.length) return false
+        }
+        model.query = {mode:"processes", selected:detail.key}
         model.tasks = {detail}
         inspector.ask(false)
         model.waiting = true

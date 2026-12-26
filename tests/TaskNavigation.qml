@@ -1,0 +1,219 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtTest as Testing
+import Quickshell
+import qs.Commons as C
+import "plugin/ui" as Local
+
+ShellRoot {
+    id: test
+    C.Translations { id: words; directory: Qt.resolvedUrl("plugin/i18n") }
+    Testing.TestEvent { id: events }
+
+    // Publish snapshots independently of keyboard events. No process or
+    // window action can leave this fixture.
+    QtObject {
+        id: model
+        property var strings: words
+        property bool ready: true
+        property bool failed: false
+        property bool listing: true
+        property bool paused: false
+        property bool pausePending: false
+        property bool waiting: false
+        property int revision: 0
+        property int sentRevision: 0
+        property var tasks: null
+        property var query: ({mode:"processes", selected:"100:8", scope:"", offset:0, limit:50,
+                              search:"", expanded:"", sort:"cpu", mine:false, asc:false})
+        property int visited: 0
+        function endTask(key, force) { test.fail("unexpected signal") }
+        function visit(pid) { visited = pid }
+        function change(patch) {
+            query = Object.assign({}, query, patch)
+            ++revision
+        }
+        signal replyProcessed(string effect)
+        function publish(result) {
+            sentRevision = revision
+            tasks = result
+            replyProcessed("")
+        }
+    }
+    FloatingWindow {
+        visible: true
+        implicitWidth: 920
+        implicitHeight: 484
+        Local.Worklist { id: work; width: 920; height: 484; session: model; focus: true }
+    }
+
+    property int step: 0
+    property var table
+    property var inspector
+    property var sources
+    property int listHeight: 0
+    function find(item, match) {
+        if (match(item)) return item
+        for (const child of item.children) {
+            const found = find(child, match)
+            if (found) return found
+        }
+        return null
+    }
+    function task(pid) {
+        return {key:pid + ":8", pid, name:"Task " + pid, uid:1000, user:"sample", canEnd:true,
+                cpu:1, memory:1e6, io:0, members:1, windowPid:pid, unit:"task" + pid + ".service"}
+    }
+    function sample(index, extra = {}) {
+        const rows = Array.from({length:50}, (_, i) => task(101 + i))
+        const detail = Object.assign(task(100), {visible:index >= 0, canEnd:index >= 0, facts:[["Threads", 3]]})
+        if (index >= 0) rows[index] = detail
+        model.publish(Object.assign({rows, detail, count:100, offset:model.query.offset}, extra))
+    }
+    function press(key) { events.keyClick(key, 0, 0) }
+    function fail(reason) { console.log("NAV_FAIL", step, reason); Qt.quit() }
+    function inView(list, index) {
+        const row = list.itemAtIndex(index)
+        return row && row.y >= list.contentY && row.y + row.height <= list.contentY + list.height
+    }
+    function checkDetached() {
+        // Leave half a row showing at each edge. Scrolling must not let
+        // Enter or Delete act on the earlier selection above the viewport.
+        const last = 20 + Math.floor(table.height / work.rowHeight) - 1
+        for (const [key, expected] of [[Qt.Key_Down, 21], [Qt.Key_Up, last], [Qt.Key_PageDown, last],
+                                        [Qt.Key_PageUp, 21], [Qt.Key_Return, 21], [Qt.Key_Space, 21]]) {
+            work.followSelection = false
+            model.change({selected:"100:8"})
+            sample(1)
+            table.contentY = table.originY + 20.5 * work.rowHeight
+            press(Qt.Key_Delete)
+            if (inspector.confirming) return false
+            press(key)
+            if (work.selection !== expected || model.visited) return false
+        }
+        return true
+    }
+
+    Timer {
+        running: true
+        interval: 60
+        repeat: true
+        onTriggered: {
+            switch (test.step) {
+            case 0:
+                test.sample(0)
+                work.focusRows()
+                break
+            case 1:
+                test.table = test.find(work, item => item instanceof ListView && item.count === 50)
+                test.inspector = test.find(work, item => item instanceof Local.WorkInspector)
+                if (!test.table?.activeFocus || !test.inspector) return test.fail("focus")
+                events.mouseWheel(test.table, 80, 75, 0, 0, 0, -720, 0)
+                break
+            case 2:
+                if (test.table.moving) return
+                if (work.followSelection || test.inView(test.table, 1)) return test.fail("wheel")
+                test.sample(1)
+                break
+            case 3:
+                if (!test.listHeight) {
+                    test.listHeight = test.table.height
+                    if (test.inView(test.table, 1) || !test.checkDetached()) return test.fail("detached selection")
+                    return // Delay the reply until the loading state has been drawn.
+                }
+                if (test.table.height !== test.listHeight || test.inspector.detail || test.inspector.actionable)
+                    return test.fail("pending selection")
+                model.change({mode:"apps", selected:"100:8"})
+                test.sample(42)
+                break
+            case 4:
+                if (!test.inView(test.table, 42)) return test.fail("live sort")
+                test.press(Qt.Key_Return)
+                if (model.visited !== 100) return test.fail("visit")
+                test.sample(-1, {selectedParent:"app:editor"})
+                break
+            case 5:
+                if (model.query.expanded !== "app:editor" || test.inspector.actionable) return test.fail("regroup")
+                test.sample(-1, {selectedOffset:50})
+                break
+            case 6:
+                if (model.query.offset !== 50 || model.query.selected !== "100:8") return test.fail("new page")
+                test.sample(49, {count:150})
+                break
+            case 7:
+                if (test.inspector.reservedHeight) return
+                if (!test.inView(test.table, 49)) return test.fail("last row")
+                test.listHeight = test.table.height
+                test.press(Qt.Key_Down)
+                if (model.query.offset !== 100 || model.query.selected) return test.fail("page turn")
+                break
+            case 8:
+                if (test.table.height !== test.listHeight) return test.fail("pending page")
+                // The last page disappeared while the request was in flight.
+                model.query = Object.assign({}, model.query, {offset:50})
+                model.publish({rows:model.tasks.rows, offset:50, count:100})
+                break
+            case 9:
+                if (model.query.selected || work.selection !== -1) return test.fail("replacement row")
+                model.change({mode:"services", selected:"", expanded:"", offset:0})
+                work.width = 460
+                model.publish({services:{rows:Array.from({length:32}, (_, i) => test.task(100 + i))}})
+                work.focusRows()
+                break
+            case 10:
+                test.sources = test.find(work, item => item instanceof Local.TaskSources)
+                test.sources.focusFirst()
+                work.focusSearch()
+                model.publish({services:{rows:model.tasks.services.rows.slice().reverse()}})
+                break
+            case 11:
+                if (test.sources.activeFocus) return test.fail("search lost focus")
+                work.focusRows()
+                break
+            case 12: {
+                const list = test.find(test.sources, item => item instanceof ListView)
+                if (test.sources.currentKey !== "100:8" || !test.inView(list, 31)) return test.fail("service moved")
+                events.mouseWheel(list, 80, 75, 0, 0, 0, 480, 0)
+                break
+            }
+            case 13: {
+                const list = test.find(test.sources, item => item instanceof ListView)
+                if (list.moving) return
+                test.press(Qt.Key_Up)
+                const at = test.sources.selectedIndex
+                if (at <= 0 || at >= 31 || !test.inView(list, at) || test.inView(list, at + 1))
+                    return test.fail("service edge")
+                const key = test.sources.currentKey
+                test.press(Qt.Key_Return)
+                if (model.query.mode !== "processes" || model.query.selected !== key) return test.fail("service target")
+                model.change({mode:"services", selected:""})
+                model.publish({services:{rows:[test.task(100)]}})
+                work.focusRows()
+                break
+            }
+            case 14:
+                test.sources = test.find(work, item => item instanceof Local.TaskSources)
+                test.sources.focusFirst()
+                model.publish({services:{rows:[Object.assign(test.task(100), {key:"100:9"})]}})
+                test.press(Qt.Key_Return)
+                if (model.query.mode !== "services" || test.sources.selection) return test.fail("reused PID")
+                model.change({mode:"startup"})
+                model.publish({startup:{entries:[{source:"xdg", name:"B"}, {source:"xdg", name:"B"}]}})
+                break
+            case 15:
+                test.sources.pick(1)
+                model.publish({startup:{entries:[{source:"xdg", name:"A"}, ...model.tasks.startup.entries]}})
+                if (test.sources.selectedIndex !== 2) return test.fail("startup order")
+                work.focusSearch()
+                model.change({search:"missing"})
+                model.publish({startup:model.tasks.startup})
+                test.press(Qt.Key_Down)
+                if (test.sources.activeFocus || test.sources.rows.length) return test.fail("empty search")
+                console.log("NAV_PASS")
+                Qt.quit()
+                break
+            }
+            ++test.step
+        }
+    }
+}

@@ -24,7 +24,11 @@ FocusScope {
         const changed = displayedRevision !== session.sentRevision
         displayedRevision = session.tasks ? session.sentRevision : -1
         if (pageMove) Qt.callLater(pickPageEdge)
-        else if (changed && query.selected) Qt.callLater(revealSelection)
+        // A task can move between collapsed groups or pages without ever
+        // occupying a row in this page. Its local index stays -1 throughout.
+        else if (followSelection && query.selected
+                 && (changed || result.selectedOffset !== undefined || result.selectedParent))
+            Qt.callLater(revealSelection)
     }
     readonly property bool resultsReady: !!session.tasks && session.sentRevision === session.revision
         && (!session.waiting || displayedRevision === session.revision)
@@ -122,11 +126,13 @@ FocusScope {
     }
 
     function page(direction, selectEdge = false) {
-        const next = offset + direction * query.limit
-        if (!resultsReady || next >= count || (next < 0 && !offset)) return
+        const next = Math.max(0, offset + direction * query.limit)
+        if (!resultsReady || next >= count || next === offset) return
         inspector.cancel()
-        session.change({ offset: Math.max(0, next), selected: "" })
-        pageMove = selectEdge ? { revision: session.revision, direction } : null
+        // Turning a page by keyboard clears the key until the edge row arrives.
+        if (selectEdge) inspector.reserveSpace()
+        session.change({ offset: next, selected: "" })
+        pageMove = selectEdge ? { revision: session.revision, direction, offset: next } : null
         if (!selectEdge || direction > 0) table.positionViewAtBeginning()
         table.forceActiveFocus()
     }
@@ -135,7 +141,7 @@ FocusScope {
         const move = pageMove
         pageMove = null
         if (!move || !table.activeFocus || !resultsReady || move.revision !== displayedRevision
-            || offset !== query.offset || query.selected) return
+            || offset !== move.offset || query.selected) return
         pick(move.direction > 0 ? 0 : rows.length - 1, false)
     }
 
@@ -153,6 +159,7 @@ FocusScope {
     function pick(index, toggle) {
         const row = rows[index]
         if (!resultsReady || !row) return
+        if (table.flicking) table.cancelFlick()
         inspector.cancel()
         table.forceActiveFocus()
         followSelection = true
@@ -171,8 +178,11 @@ FocusScope {
         // A newly selected task can move to another page when a group folds
         // or a live sort changes. Never substitute a different row at its old index.
         if (selection < 0) {
-            if (result.detail?.key === query.selected && result.selectedOffset !== undefined)
+            if (result.detail?.key !== query.selected) return
+            if (result.selectedOffset !== undefined && result.selectedOffset !== query.offset)
                 session.change({ offset: result.selectedOffset })
+            else if (apps && result.selectedParent && result.selectedParent !== query.expanded)
+                session.change({ expanded: result.selectedParent })
             return
         }
         if (childrenShown) table.positionViewAtIndex(selection + 1, ListView.Contain)
@@ -180,15 +190,19 @@ FocusScope {
     }
 
     function move(step, byScreen = false) {
-        let index = selection
-        const firstVisible = Math.floor((table.contentY - table.originY) / rowHeight)
+        if (!resultsReady || !rows.length || !table.height) return
+        // After a manual scroll the inspector still describes the last pick.
+        // Start at the visible edge instead of jumping back to that task.
+        if (!table.selectionVisible) {
+            const fromEnd = byScreen ? step > 0 : step < 0 && !followSelection
+            const edge = fromEnd ? table.lastFull : table.firstFull
+            return pick(Math.max(0, Math.min(rows.length - 1, edge)), false)
+        }
         // Page keys move through the visible list even when there are fewer
         // than 50 matches. Cross the data page only after reaching its edge.
+        if (selection + step < 0 || selection + step >= rows.length) return page(step, true)
         const stride = byScreen ? Math.max(1, Math.floor(table.height / rowHeight) - 1) : 1
-        if (index < 0) index = firstVisible + (byScreen && step > 0 ? stride : 0)
-        else if (index + step < 0 || index + step >= rows.length) return page(step, true)
-        else index += step * stride
-        pick(Math.max(0, Math.min(rows.length - 1, index)), false)
+        pick(Math.max(0, Math.min(rows.length - 1, selection + step * stride)), false)
     }
 
     Keys.onPressed: function(event) {
@@ -425,6 +439,10 @@ FocusScope {
         activeFocusOnTab: true
         keyNavigationEnabled: false
         boundsBehavior: Flickable.StopAtBounds
+        readonly property int firstFull: Math.ceil((contentY - originY) / root.rowHeight)
+        readonly property int lastFull: Math.floor((contentY - originY + height) / root.rowHeight) - 1
+        readonly property bool selectionVisible: root.selection >= 0
+            && root.selection >= firstFull && root.selection <= lastFull
         onMovementStarted: root.followSelection = false
         onActiveFocusChanged: if (activeFocus && root.followSelection && root.query.selected)
             Qt.callLater(root.revealSelection)
@@ -438,12 +456,12 @@ FocusScope {
 
         Keys.onPressed: function(event) {
             const key = Util.readingKey(event)
-            const row = root.selected
+            const row = table.selectionVisible ? root.selected : null
             if (key === Qt.Key_Down || key === Qt.Key_Up) root.move(key === Qt.Key_Down ? 1 : -1)
             else if (key === Qt.Key_Home) root.pick(0, false)
             else if (key === Qt.Key_End) root.pick(root.rows.length - 1, false)
             else if (key === Qt.Key_PageDown || key === Qt.Key_PageUp) root.move(key === Qt.Key_PageDown ? 1 : -1, true)
-            else if (key === Qt.Key_Left && (row?.child || (!row && root.result.parent))) root.returnToGroup()
+            else if (key === Qt.Key_Left && (row?.child || (!root.query.selected && root.result.parent))) root.returnToGroup()
             else if (row?.group && (key === Qt.Key_Left || key === Qt.Key_Right)) {
                 const expanded = root.query.expanded === row.key
                 if ((key === Qt.Key_Right) !== expanded) root.pick(root.selection, true)
@@ -457,8 +475,9 @@ FocusScope {
                 else if (key !== Qt.Key_Space && row.windowPid && !row.background && !root.session.paused)
                     root.session.visit(row.windowPid)
                 else if (row.group) root.pick(root.selection, true)
-            } else if (key === Qt.Key_Delete && !event.isAutoRepeat) inspector.ask(false)
-            else return
+            } else if (key === Qt.Key_Delete && !event.isAutoRepeat) {
+                if (row) inspector.ask(false)
+            } else return
             event.accepted = true
         }
 
@@ -621,7 +640,7 @@ FocusScope {
     }
 
     Rectangle {
-        visible: table.visible && table.activeFocus && !root.selected
+        visible: table.visible && table.activeFocus && !table.selectionVisible
         anchors.fill: table
         color: "transparent"
         border.color: root.accent

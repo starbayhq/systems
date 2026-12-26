@@ -350,7 +350,14 @@ Item {
             if (refreshingDrive && refreshTicket === packet.seq) refreshingDrive = null
             if (packet.jobs && listing) {
                 hasSnapshot = true
-                if (revision === sentRevision && !fresh) tasks = packet.jobs
+                if (revision === sentRevision && !fresh) {
+                    // When a page disappears, keep the page actually shown.
+                    // Otherwise the next poll can jump back as new tasks start.
+                    const offset = packet.jobs.offset
+                    if (Number.isInteger(offset) && offset >= 0 && offset !== query.offset)
+                        query = Object.assign({}, query, {offset})
+                    tasks = packet.jobs
+                }
             }
             if (historyChange?.ticket === serial) historyChange = null
             else if (historyChange) applyHistoryChange()

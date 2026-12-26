@@ -116,7 +116,21 @@ def check(folder, log):
         wait_for(lambda: current(title), f"Window did not navigate to {title}.")
     keypress("q")
     wait_for(lambda: not windows() and not Path(f"/proc/{first['pid']}").exists(), "Ctrl+Q did not exit.")
-    if re.search(rb"TypeError|ReferenceError|Binding loop|Unable to assign", Path(log.name).read_bytes()):
+
+    # Give Qt a keyboard seat on this private display. The test injects
+    # events into its own window while rearranging synthetic process rows.
+    shutil.copyfile(SOURCE / "tests/TaskNavigation.qml", folder / "shell.qml")
+    private_runtime()
+    keyboard = subprocess.Popen(["wtype", "-s", "10000"], cwd=folder, env=env, stderr=log)
+    try:
+        run("/usr/bin/qs", "--no-color", "-p", folder)
+    finally:
+        keyboard.terminate()
+        keyboard.wait(timeout=2)
+    output = Path(log.name).read_bytes()
+    if b"NAV_PASS" not in output or b"NAV_FAIL" in output:
+        raise SystemExit("Task navigation failed.")
+    if re.search(rb"TypeError|ReferenceError|Binding loop|Unable to assign", output):
         raise SystemExit("Unexpected QML diagnostics.")
 
 
@@ -127,7 +141,7 @@ if __name__ == "__main__":
         try:
             with log.open("wb") as stream:
                 check(root, stream)
-        except (subprocess.CalledProcessError, SystemExit):
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, SystemExit):
             print(log.read_text(errors="replace")[-3000:], file=sys.stderr)
             raise
         print("Desktop launcher, single instance, narrow layout, keyboard navigation and exit passed.")

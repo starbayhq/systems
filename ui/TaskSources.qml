@@ -24,8 +24,17 @@ FocusScope {
         const items = (startup ? report?.entries : report?.rows) || []
         // Service names and unit identifiers are normalized and searched
         // before the top-32 limit. Only the static sign-in list is local.
-        if (!startup || !search) return items
-        return items.filter(item => {
+        if (!startup) return items
+        // A new startup entry may sort above the cursor. Distinguish
+        // identical neighbours by their order within the run of duplicates.
+        let copy = 0
+        const entries = items.map((item, i) => {
+            const prev = items[i - 1]
+            copy = prev && prev.source === item.source && prev.name === item.name ? copy + 1 : 0
+            return {name:item.name, source:item.source, key:"entry:" + item.source + ":" + copy + ":" + item.name}
+        })
+        if (!search) return entries
+        return entries.filter(item => {
             const fields = [item.name, item.source, sourceName(item.source)]
             return fields.some(field => (field || "").toLowerCase().includes(search))
         })
@@ -43,12 +52,12 @@ FocusScope {
     // A service can move or acquire a new leader during the next reading.
     // Follow the exact PID and start tick, never the replacement at its index.
     property string selection: ""
-    readonly property int selectedIndex: !selection ? -1 : rows.findIndex((item, i) => identity(item, i) === selection)
+    readonly property int selectedIndex: !selection ? -1 : rows.findIndex(item => item.key === selection)
     readonly property string currentKey: !startup && selectedIndex >= 0 ? selection : ""
     onSelectedIndexChanged: if (selectedIndex >= 0 && list.activeFocus) Qt.callLater(reveal)
+    onRowsChanged: if (selection && !rows.some(item => item.key === selection)) selection = ""
     onModeChanged: reset()
     onSearchChanged: reset()
-    onRowsChanged: if (selection && selectedIndex < 0) selection = ""
 
     function sourceName(source) {
         if (source === "xdg" || source === "systemd" || source === "omarchy")
@@ -65,34 +74,54 @@ FocusScope {
         return notes.join(" ")
     }
 
-    function identity(item, index) {
-        return startup ? "entry:" + index : item?.key || ""
-    }
     function reset() {
         selection = ""
         if (list) list.positionViewAtBeginning()
     }
     function focusFirst() {
-        list.forceActiveFocus()
+        if (!rows.length) return
+        list.positionViewAtBeginning()
         pick(0)
+        list.forceActiveFocus()
     }
     function pick(index) {
         if (index < 0 || index >= rows.length) return
-        selection = identity(rows[index], index)
+        if (list.flicking) list.cancelFlick()
+        selection = rows[index].key || ""
         reveal()
     }
     function reveal() {
         if (!list.activeFocus || selectedIndex < 0 || list.moving) return
-        if (selectedIndex === 0) list.positionViewAtBeginning()
         list.positionViewAtIndex(selectedIndex, ListView.Contain)
+    }
+    function visibleRows() {
+        // The header scrolls with the list and compact rows can be taller.
+        // Inspect only the delegates in view, and only on keyboard navigation.
+        const top = list.contentY
+        const bottom = top + list.height
+        const start = Math.max(0, list.indexAt(inset, top))
+        let first = -1, last = -1
+        for (let index = start; index < rows.length; ++index) {
+            const row = list.itemAtIndex(index)
+            if (!row || row.y >= bottom) break
+            if (row.y < top || row.y + row.height > bottom) continue
+            if (first < 0) first = index
+            last = index
+        }
+        // A short tile may show only part of a single row.
+        if (first < 0) first = last = Math.max(start, list.indexAt(inset, (top + bottom) / 2))
+        return {first, last}
     }
     function move(direction, page) {
         if (!rows.length) return
-        const first = Math.max(0, list.indexAt(inset, list.contentY + 1))
-        const from = selectedIndex < 0 ? first : selectedIndex
-        const height = list.itemAtIndex(from)?.height || C.Style.space(48)
-        const step = page ? Math.max(1, Math.floor(list.height / height) - 1) : selectedIndex < 0 ? 0 : 1
-        pick(Math.max(0, Math.min(rows.length - 1, from + direction * step)))
+        if (list.flicking) list.cancelFlick()
+        const range = page || selectedIndex < 0 ? visibleRows() : null
+        if (selectedIndex < 0) {
+            const fromBottom = page ? direction > 0 : direction < 0
+            return pick(fromBottom ? range.last : range.first)
+        }
+        const step = page ? Math.max(1, range.last - range.first) : 1
+        pick(Math.max(0, Math.min(rows.length - 1, selectedIndex + direction * step)))
     }
     function canJump(item) {
         return visible && enabled && mode === "services" && resultsReady && !session.paused && !session.pausePending
@@ -162,7 +191,10 @@ FocusScope {
         Accessible.role: Accessible.List
         Accessible.name: root.words.t(root.startup ? "work.startup" : "work.services")
         onMovementStarted: root.selection = ""
-        onActiveFocusChanged: if (activeFocus && root.selectedIndex < 0) root.pick(0)
+        onActiveFocusChanged: if (activeFocus) {
+            if (root.selectedIndex >= 0) root.reveal()
+            else root.move(1, false)
+        }
         // Width changes can wrap a service row or move readings below its name.
         onWidthChanged: if (activeFocus && root.selection) Qt.callLater(root.reveal)
         onHeightChanged: if (activeFocus && root.selection) Qt.callLater(root.reveal)
@@ -173,7 +205,7 @@ FocusScope {
                 root.move(key === Qt.Key_Up ? -1 : 1, false)
             else if (key === Qt.Key_PageUp || key === Qt.Key_PageDown || (root.startup && key === Qt.Key_Space))
                 root.move(key === Qt.Key_PageUp ? -1 : 1, true)
-            else if (key === Qt.Key_Home) root.pick(0)
+            else if (key === Qt.Key_Home) root.focusFirst()
             else if (key === Qt.Key_End) root.pick(root.rows.length - 1)
             else if (!root.startup && [Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space].includes(key)) {
                 if (!event.isAutoRepeat) root.follow(root.selectedIndex, root.currentKey)
@@ -253,6 +285,10 @@ FocusScope {
                 ? root.words.t("work.oneProcess") : root.words.t("work.processCount").arg(Units.number(record.members || 0, 0))
             width: list.width - root.gap
             height: details.implicitHeight + root.gap * 3
+            // Qt can focus row zero on a model reset even with built-in
+            // navigation disabled. The list owns the keyboard selection.
+            Keys.enabled: false
+            onFocusChanged: if (focus) focus = false
             activeFocusOnTab: false
             stripe: selected ? root.selectedFill : "transparent"
             border.width: selected || activeFocus ? 1 : 0
