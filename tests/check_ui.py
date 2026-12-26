@@ -133,7 +133,8 @@ def stage(folder):
     (data / "stat").write_text("cpu 10 20 30 40\ncpu0 10 20 30 40\n")
     (data / "pressure").mkdir()
     (data / "pressure/cpu").write_text("some avg10=6.20 avg60=0.25\n")
-    (data / "meminfo").write_text("MemTotal: 2048 kB\nMemAvailable: 512 kB\n")
+    (data / "meminfo").write_text("MemTotal: 2048 kB\nMemAvailable: 512 kB\n"
+                                  "SwapTotal: 1024 kB\nSwapFree: 768 kB\n")
     (data / "uptime").write_text("90 70\n")
     (data / "net").mkdir()
     (data / "net/dev").write_text("eth0: 1024 0 0 0 0 0 0 0 512 0 0 0 0 0 0 0\n")

@@ -22,6 +22,7 @@ Flickable {
     readonly property bool supportsHistory: !!session.trends && ["cpu","memory","gpu"].includes(kind)
     readonly property bool historical: supportsHistory && session.trendSpan > 0
     onHistoricalChanged: {
+        revealAfterLayout.stop()
         contentY = 0
         if (historical) graph.pinned = null
     }
@@ -74,6 +75,7 @@ Flickable {
         policy: view.contentHeight > view.height ? Controls.ScrollBar.AlwaysOn : Controls.ScrollBar.AlwaysOff
     }
     onChannelChanged: {
+        revealAfterLayout.stop()
         technical = false
         direction = ""
         contentY = 0
@@ -87,7 +89,20 @@ Flickable {
         if (unit === "B" && (kind === "memory" || kind === "gpu")) return Units.memory(value)
         return Units.friendly(value, unit)
     }
-    Timer { id: revealAfterLayout; interval: 0; onTriggered: view.scrollBy(actions.y - view.gap - view.contentY) }
+    Timer {
+        id: revealAfterLayout
+        interval: 0
+        onTriggered: {
+            if (!disclosure.visible) return
+            stack.ensurePolished()
+            // Keep the control in reach, including when collapsing a long list.
+            if (view.technical) view.scrollBy(factDivider.y - view.gap - view.contentY)
+            else {
+                view.scrollBy(0)
+                view.reveal(disclosure)
+            }
+        }
+    }
     function scrollBy(n) { contentY = Math.min(Math.max(contentHeight-height, 0), Math.max(0, contentY+n)) }
     function scrollByKey(n) {
         scrollBy(n)
@@ -308,7 +323,8 @@ Flickable {
                     // Leave room for the two attribution lines even before a
                     // sample is pointed at. The graph must not move under the cursor.
                     const fixed = headline.implicitHeight + explanation.implicitHeight + stats.implicitHeight
-                        + actions.implicitHeight + factsGrid.implicitHeight + 9 * stack.spacing + ranges.implicitHeight
+                        + actions.implicitHeight + factDivider.implicitHeight + factsGrid.implicitHeight
+                        + 9 * stack.spacing + ranges.implicitHeight
                         + C.Style.font.body + C.Style.font.bodySmall
                     return Math.max(base, Math.floor(view.height - fixed))
                 }
@@ -508,23 +524,30 @@ Flickable {
                 }
             }
         }
-        Flow {
+        GridLayout {
             id: actions
+            readonly property bool stacked: stack.width < inspect.implicitWidth + tracking.implicitWidth + 2 * columnSpacing
             Layout.fillWidth: true
-            visible: !view.historical && (!!view.column || view.hasDetails)
-            spacing: C.Style.space(8)
+            Layout.minimumWidth: 0
+            visible: !view.historical && !!view.column
+            columns: stacked ? 1 : 3
+            columnSpacing: C.Style.space(7)
+            rowSpacing: C.Style.space(6)
             Press {
                 id: inspect
-                visible: !!view.column
+                Layout.alignment: Qt.AlignLeft | Qt.AlignVCenter
+                Layout.maximumWidth: stack.width
                 enabled: !view.session.paused
                 opacity: enabled ? 1 : 0.48
                 onActiveFocusChanged: if (inspect.activeFocus) view.reveal(inspect)
                 text: view.column ? view.words.t("inspect." + view.column) : ""
                 onClicked: view.inspectJobs(view.column)
             }
+            Item { visible: !actions.stacked; Layout.fillWidth: true }
             Setting {
                 id: tracking
-                visible: !!view.column
+                Layout.alignment: (actions.stacked ? Qt.AlignLeft : Qt.AlignRight) | Qt.AlignVCenter
+                Layout.maximumWidth: stack.width
                 enabled: !view.session.paused
                 opacity: tracking.enabled ? 1 : 0.48
                 checked: view.session.trackApps
@@ -536,28 +559,17 @@ Flickable {
                     view.session.trackApps = !view.session.trackApps
                 }
             }
-            Press {
-                id: disclosure
-                visible: view.hasDetails
-                onActiveFocusChanged: if (disclosure.activeFocus) view.reveal(disclosure)
-                text: view.words.t(view.technical ? "hideTechnicalDetails" : "technicalDetails")
-                onClicked: {
-                    view.technical = !view.technical
-                    if (view.technical) {
-                        // Reveal the new readings while keeping the toggle in reach.
-                        revealAfterLayout.restart()
-                    }
-                }
-            }
         }
-        // Keep the controls in place as the pointer moves across recorded samples.
+        // An untracked sample has nothing to show unless tracking is on.
+        // Moving across an ordinary graph should leave the controls in place.
         ColumnLayout {
             id: attribution
             readonly property var point: visible ? graph.probe || graph.series[graph.series.length - 1] : null
             readonly property var app: point?.apps?.[view.column]
             readonly property var process: point?.leaders?.[view.column]
             readonly property string unit: ({cpu:"%", memory:"B", io:"B/s"})[view.column] ?? ""
-            visible: !view.historical && !!view.column && (view.session.trackApps || !!graph.probe)
+            visible: !view.historical && !!view.column
+                && (view.session.trackApps || !!graph.probe?.apps || !!graph.probe?.leaders)
             Layout.fillWidth: true
             spacing: C.Style.space(4)
             Ink {
@@ -596,13 +608,53 @@ Flickable {
                 font.features: ({ "tnum": 1 })
             }
         }
-        Ui.PanelSeparator { Layout.fillWidth: true; visible: factsGrid.visible }
+        RowLayout {
+            id: factDivider
+            Layout.fillWidth: true
+            visible: !view.historical && (view.hasDetails || factsGrid.visible)
+            spacing: C.Style.space(6)
+            Ui.PanelSeparator { Layout.fillWidth: true; Layout.minimumWidth: 0 }
+            Press {
+                id: disclosure
+                visible: view.hasDetails
+                bordered: false
+                text: view.words.t(view.technical ? "hideTechnicalDetails" : "technicalDetails")
+                implicitWidth: Math.ceil(disclosureBody.implicitWidth) + 2 * horizontalPadding
+                Layout.minimumWidth: implicitWidth
+                Accessible.expandable: true
+                Accessible.expanded: view.technical
+                contentItem: RowLayout {
+                    id: disclosureBody
+                    spacing: C.Style.space(8)
+                    Ink {
+                        text: disclosure.text
+                        font.pixelSize: C.Style.font.bodySmall
+                        Layout.minimumWidth: implicitWidth
+                    }
+                    Ink {
+                        text: "›"
+                        rotation: view.technical ? -90 : 90
+                        font.pixelSize: C.Style.font.heading
+                        font.bold: true
+                        Accessible.ignored: true
+                    }
+                }
+                onActiveFocusChanged: if (activeFocus) view.reveal(disclosure)
+                onClicked: {
+                    view.technical = !view.technical
+                    revealAfterLayout.restart()
+                }
+            }
+        }
         GridLayout {
             id: factsGrid
+            // Keep Used, Available and Total together in a small desktop tile.
+            readonly property bool memoryFits: view.kind === "memory"
+                && stack.width >= 3 * C.Style.space(112) + 2 * columnSpacing
             Layout.fillWidth: true
             visible: !view.historical && (view.displayed.length > 0 || !!view.graphicsMemory)
             columns: view.graphicsMemory ? (view.slim || !view.displayed.length ? 1 : 2)
-                : Math.min(view.slim ? 2 : 3, Math.max(1, view.displayed.length))
+                : Math.min(view.slim && !memoryFits ? 2 : 3, Math.max(1, view.displayed.length))
             rowSpacing: view.gap
             columnSpacing: view.gap
             Repeater {

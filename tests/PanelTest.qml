@@ -292,6 +292,39 @@ ShellRoot {
         return true
     }
 
+    // Let the layout and scroll position settle between opening and closing.
+    property int memoryStep: 0
+    function checkMemoryControls(desk, step) {
+        const view = findVisible(desk, item => item instanceof Local.Details)
+        const tasks = label(desk, "inspect.memory")
+        const tracking = label(desk, "graph.trackApps")
+        const expanded = step === 1
+        const toggle = label(desk, expanded ? "hideTechnicalDetails" : "technicalDetails")
+        if (!view || !(tasks instanceof Local.Press) || !(tracking instanceof Local.Setting)
+            || !(toggle instanceof Local.Press) || !toggle.enabled || !toggle.Accessible.expandable
+            || toggle.Accessible.expanded !== expanded || tasks.nextItemInFocusChain(true) !== tracking
+            || !!label(desk, "Swap used") !== expanded || tracking.nextItemInFocusChain(true) !== toggle) return false
+        const box = item => item.mapToItem(view, 0, 0, item.width, item.height)
+        const a = box(tasks), b = box(tracking)
+        if (tasks.implicitWidth + tracking.implicitWidth + view.gap <= view.width - 2 * view.gap) {
+            const centers = (a.y + a.height / 2) - (b.y + b.height / 2)
+            if (Math.floor(Math.abs(centers)) || a.x + a.width > b.x
+                || Math.round(b.x + b.width) !== Math.round(view.width - view.gap)) return false
+        } else if (b.y < a.y + a.height) return false
+        if (box(toggle).y <= Math.max(a.y + a.height, b.y + b.height)
+            || toggle.contentItem.implicitWidth > toggle.availableWidth + 1) return false
+        // Keep the basic figures on a single row, even in the narrow tile.
+        const values = ["Used", "Available", "Total"].map(key => label(desk, key))
+        if (values.some(item => !item || box(item).y !== box(values[0]).y)) return false
+        if (step === 0) {
+            toggle.forceActiveFocus()
+            view.reveal(toggle)
+        }
+        if (!toggle.inView()) return false
+        if (step < 2) toggle.clicked()
+        return true
+    }
+
     // All requests in this fixture go to simulated drives or disposable history.
     // Exercise a keyboard scroll and then clipping without a focus change (e.g.
     // a wheel scroll). A hidden activation may reveal but must never submit.
@@ -669,12 +702,16 @@ ShellRoot {
                 if (!tile.item.splitOverview) return test.finish(false)
                 tile.item.inspect("memory")
                 tile.item.session.trackApps = true
+                tile.item.session.dispatch("tick")
                 tile.item.session.dismiss()
-                tile.width = 460
                 break
             case 42:
-                if (test.dismissed || tile.item.summary || !tile.item.session.trackApps
-                    || tile.item.channel !== "memory") return test.finish(false)
+                if (tile.item.session.waiting) return
+                if (test.dismissed || tile.item.summary !== (test.memoryStep < 3) || !tile.item.session.trackApps
+                    || tile.item.channel !== "memory" || !test.checkMemoryControls(tile.item, test.memoryStep % 3))
+                    return test.finish(false)
+                if (++test.memoryStep === 3) tile.width = 460
+                if (test.memoryStep < 6) return
                 tile.item.go("tasks")
                 tile.width = 1104
                 break
