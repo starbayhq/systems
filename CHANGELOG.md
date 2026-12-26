@@ -1,5 +1,9 @@
 # Systems for Deck
 
+## 0.1.2 · 26 December 2026
+
+Overview now highlights sustained waits, low free space, and other measured concerns. Open a finding for a practical next step. System health in Insights separates recent group limits from current machine-wide conditions.
+
 ## 0.1.1 · 26 December 2026
 
 The window title bar, launcher, header, footer and project icon now use the same cream wave, pink edge and green arc. The monochrome bar control continues to follow your theme.

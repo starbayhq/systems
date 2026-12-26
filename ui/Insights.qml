@@ -11,6 +11,7 @@ import "Overview.js" as Overview
 Flickable {
     id: report
     required property var session
+    signal inspect(string key)
     signal inspectJobs(string field, string scope, string name)
     signal inspectProcess(string field, string key)
     readonly property var words: session.strings
@@ -214,7 +215,7 @@ Flickable {
         if (!snapshot) return words.t("loading")
         if (!snapshot.observed) return words.t("notMeasured")
         const parts = []
-        if (!recent.length) {
+        if (!recent.length && expanded) {
             const fullWindow = lastReading - firstReading >= 300000
             parts.push(words.t(readings < 2 ? "checking" : fullWindow ? "insights.clearFive" : "nothingFound"))
         }
@@ -288,7 +289,7 @@ Flickable {
                 Heading {
                     Layout.minimumWidth: 0
                     elide: Text.ElideRight
-                    text: report.words.t(report.session.paused ? "paused" : "insights.now")
+                    text: report.words.t("health.title")
                 }
                 Press {
                     id: details
@@ -297,7 +298,14 @@ Flickable {
                     onClicked: report.expanded = !report.expanded
                 }
             }
+            HealthNotes {
+                session: report.session
+                expanded: report.expanded
+                onInspect: key => report.inspect(key)
+                onReveal: item => report.reveal(item)
+            }
             Ui.PanelSectionHeader {
+                visible: report.recent.length > 0 || report.expanded
                 fontFamily: C.Style.font.menuFamily
                 fontSize: C.Style.font.body
                 color: C.Color.menu.text
@@ -338,6 +346,11 @@ Flickable {
                         wrapMode: Text.Wrap
                         text: !finding.event ? "" : report.words.t("finding." +
                             (finding.event.reason === "pressure" ? finding.event.resource : finding.event.reason))
+                    }
+                    Note {
+                        visible: !!text
+                        text: finding.event ? report.words.t(finding.event.reason === "pressure"
+                            ? "health.groupWait" : "health.tip." + finding.event.reason) : ""
                     }
                     Note { visible: report.expanded; text: report.evidence(finding.event) }
                     Note {

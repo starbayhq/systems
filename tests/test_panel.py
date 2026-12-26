@@ -37,6 +37,17 @@ class PanelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.panel.reply({"seq": 5, "op": "view", "query": {}})
 
+    def test_health_uses_live_snapshot_and_resets_on_resume(self):
+        self.devices.read.return_value = [dict(kind="cpu", key="cpu", facts=[["Pressure (10s)", 9, "%"]])]
+        with patch.object(monitor.time, "monotonic", side_effect=[5, 7, 8]):
+            self.assertFalse(self.panel.reply(dict(seq=1))["health"]["issues"])
+            result = self.panel.reply(dict(seq=2))
+            self.assertEqual(result["health"]["issues"][0]["reason"], "waitCpu")
+            self.assertFalse(self.panel.reply(dict(seq=3, op="restart"))["health"]["issues"])
+        self.work.inspect.assert_not_called()
+        self.work.poll.assert_not_called()
+        self.assertEqual(self.devices.read.call_count, 3)
+
     def test_only_request_extra_sensors_for_the_open_device(self):
         self.panel.reply({"seq": 1})
         self.assertEqual(self.devices.read.call_args.kwargs["detail"], "")

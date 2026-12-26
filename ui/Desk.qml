@@ -4,7 +4,7 @@ import QtQuick.Layouts
 import qs.Commons as C
 import qs.Ui as Ui
 import "Units.js" as Units
-import "Overview.js" as Overview
+import "Health.js" as Health
 import "Product.js" as Product
 import "Tone.js" as Tone
 
@@ -193,25 +193,50 @@ FocusScope {
         }
         JumpRow {
             id: status
-            readonly property var message: Overview.status(engine.meters, desk.strings)
+            objectName: "health-link"
+            readonly property var issue: engine.health?.issues?.[0]
+            readonly property color warning: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.warning)
             Layout.fillWidth: true
             Layout.leftMargin: desk.inset
             Layout.rightMargin: desk.inset
-            visible: desk.summary && !engine.failed && !!message.text
-            implicitHeight: headline.implicitHeight + C.Style.space(8)
-            target: message.target
-            description: message.text
-            onFollow: key => desk.inspect(key)
+            visible: desk.summary && !engine.failed && engine.meters.length > 0
+            implicitHeight: Math.max(headline.implicitHeight, indicator.height) + C.Style.space(10)
+            target: issue?.target && issue.target !== desk.channel ? issue.target : "insights"
+            description: Health.summary(engine.health, desk.strings)
+            Accessible.description: desk.strings.t("health.title")
+            onFollow: key => key === "insights" ? desk.go("insights") : desk.inspect(key)
+            Rectangle {
+                id: indicator
+                x: status.inset
+                anchors.verticalCenter: parent.verticalCenter
+                width: C.Style.space(7)
+                height: width
+                radius: width / 2
+                color: status.issue ? status.warning : engine.health?.status === "clear"
+                    ? desk.accent
+                    : Qt.alpha(C.Color.menu.text, .45)
+            }
+            Ink {
+                id: destination
+                anchors.right: parent.right
+                anchors.rightMargin: status.endInset
+                anchors.verticalCenter: parent.verticalCenter
+                visible: status.width >= C.Style.space(620)
+                color: desk.accent
+                font.pixelSize: C.Style.font.bodySmall
+                text: desk.strings.t(status.target === "insights" ? "health.title"
+                    : status.target.startsWith("gpu:") ? "gpu" : status.target)
+            }
             Ink {
                 id: headline
                 anchors.fill: parent
-                anchors.leftMargin: status.inset
-                anchors.rightMargin: status.endInset
-                text: (status.actionable ? "⚠  " : "") + status.message.text
-                wrapMode: Text.WordWrap
+                anchors.leftMargin: indicator.x + indicator.width + C.Style.space(8)
+                anchors.rightMargin: status.endInset + (destination.visible ? destination.implicitWidth + desk.gap : 0)
+                text: status.description
+                wrapMode: Text.Wrap
                 maximumLineCount: 3
-                font.bold: status.actionable
-                opacity: status.actionable ? 1 : .85
+                font.bold: !!status.issue
+                opacity: status.issue ? 1 : .9
             }
         }
         GridLayout {
@@ -344,6 +369,7 @@ FocusScope {
                 focus: active
                 sourceComponent: Insights {
                     session: engine
+                    onInspect: key => desk.inspect(key)
                     onInspectJobs: (field, scope, name) => desk.showBy(field, scope, name)
                     onInspectProcess: (field, key) => desk.showBy(field, "", "", key)
                 }

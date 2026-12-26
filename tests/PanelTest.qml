@@ -5,6 +5,7 @@ import Quickshell
 import "plugin" as Plugin
 import "plugin/ui" as Local
 import "plugin/ui/Overview.js" as Overview
+import "plugin/ui/Health.js" as Health
 import "plugin/ui/Product.js" as Product
 import "plugin/ui/Tone.js" as Tone
 import "plugin/ui/Units.js" as Units
@@ -108,32 +109,18 @@ ShellRoot {
             || Units.memory(256 * 1024 ** 2) !== "256 MiB" || Units.memory(null) !== "—"
             || Units.friendly(500e9, "B") !== "500 GB"
             || Units.friendly(500e6, "B/s") !== "500 MB/s") return false
-        function matches(text, key = "") {
-            const status = Overview.status(meters, words)
-            return status.text === text && status.target === key
-        }
-        if (!matches(words.t("wait.clear"))) return false
-        for (const meter of meters.slice(0, 3)) {
-            meter.facts[0][1] = 5
-            if (!matches(words.t("wait." + meter.kind), meter.key)) return false
-            meter.facts[0][1] = 0
-        }
-        meters[0].facts = []
-        if (!matches(words.t("wait.unknown"))) return false
-        gpu.facts = [["Heat limiting clocks", true, ""]]
-        if (!matches(words.t("heatWarning"), gpu.key)) return false
-        gpu.facts = []
-        const home = {home: true, total: 20e9, available: 500e6}
-        meters[2].volumes = [{home: false, available: 1, total: 20e9}, home]
-        if (!matches(words.t("spaceLow").arg("500 MB"), "disk")) return false
+        if (Health.summary({status:"clear"}, words) !== words.t("health.clear")
+            || Health.summary({status:"limited"}, words) !== words.t("health.limited")
+            || Health.summary(null, words) !== words.t("health.checking")
+            || Health.headline({reason:"heat"}, words) !== words.t("heatWarning")
+            || Health.headline({reason:"space", value:500e6, name:"Archive"}, words)
+                !== words.t("health.space").arg("500 MB").arg("Archive")) return false
         const fullness = (percent, available) => Overview.value({kind:"disk",
             volumes:[{home:true, percent, available}]}, words, false)
         if (fullness(99.88, 1.2e9) !== words.t("spaceFull").arg(">99%")
             || fullness(100, 0) !== words.t("spaceFull").arg("100%")
             || fullness(0.4, 996e9) !== words.t("spaceFull").arg("<1%")) return false
-        home.available = null
-        return matches(words.t("wait.unknown"))
-            && Overview.value(meters[0], words, true) === words.t("measure")
+        return Overview.value(meters[0], words, true) === words.t("measure")
             && Overview.value(meters[0], words, false) === words.t("noReading")
             && Overview.value({kind: "gpu", value: null}, words, false) === words.t("noReading")
             && Overview.subtitle(meters[1], words) === words.t("noReading")
@@ -290,9 +277,12 @@ ShellRoot {
                 test.firstSessionWords = desk.strings
                 if (!closeTest.run(desk.strings)) return test.finish(false)
                 test.firstSession = session
+                // Simulate an already confirmed wait without a wall-clock sleep.
+                session.health = {status:"attention", issues:[{reason:"waitCpu", target:"cpu", value:6.2}], missing:[]}
                 const warning = test.findVisible(desk, item => item.target === "cpu" && item.actionable)
                 if (!warning || warning.description !== desk.strings.t("wait.cpu")) return test.finish(false)
                 warning.activate()
+                if (!test.label(desk, "health.tip.waitCpu")) return test.finish(false)
                 break
             case 2:
                 if (desk?.page !== "detail" || desk.selected !== "cpu" || test.firstSession !== session) return test.finish(false)
@@ -459,7 +449,8 @@ ShellRoot {
                 break
             case 23:
                 if (!session.insights || session.waiting) return
-                if (!test.checkLinks(desk, "insights")) return test.finish(false)
+                if (!test.checkLinks(desk, "insights") || !test.label(desk, "health.title"))
+                    return test.finish(false)
                 if (session.incidents[0]?.path !== "/build.slice" || session.incidents[0]?.pressure !== 8.2)
                     return test.finish(false)
                 desk.showBy("memory", session.incidents[0].path, session.incidents[0].name)

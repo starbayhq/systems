@@ -143,6 +143,11 @@ Flickable {
                 font.features: ({ "tnum": 1 })
             }
         }
+        HealthNotes {
+            session: view.session
+            channel: view.channel
+            expanded: view.technical
+        }
         // The figure that brought the user here is cumulative or about space.
         // Keep it separate from the live rate measured by the graph.
         TrafficHistory {

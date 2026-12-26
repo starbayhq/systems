@@ -39,6 +39,7 @@ Item {
     }
     readonly property int mode: page === "tasks" ? 1 : page === "insights" ? 2 : 0
     property var insights: null
+    property var health: null
     property var incidents: []
     property bool paused: false
     property int intervalMs: 2000
@@ -162,6 +163,7 @@ Item {
         dispatch("tick", {recordHistory:historyChange.enabled})
     }
     function record(packet) {
+        health = packet.health || null
         uptime = packet.uptime
         if (showGpuApps && packet.gpuReport?.key === detailKey) gpuReport = packet.gpuReport
         // Compact replies include live totals. Keep the last full calendar for
@@ -303,6 +305,7 @@ Item {
         failed = paused = hasSnapshot = fresh = false
         points = []
         meters = []
+        health = null
         tasks = null
         insights = null
         incidents = []

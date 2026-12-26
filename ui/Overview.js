@@ -67,30 +67,6 @@ function spaceFull(volume, words) {
     return words.t("spaceFull").arg(amount)
 }
 
-// PSI "some" indicates observed wait time. Load alone says nothing about delays.
-function status(meters, words) {
-    if (!meters.length) return {text: "", target: ""}
-    const disk = meters.find(m => m.kind === "disk")
-    const home = disk?.volumes?.find(v => v.home)
-    if (home?.total > 0 && Number.isFinite(home.available) && home.available < Math.min(home.total * .05, 10e9))
-        return {text: words.t("spaceLow").arg(Units.friendly(home.available, "B")), target: disk.key}
-    const hot = meters.find(m => m.kind === "gpu" && fact(m, "Heat limiting clocks") === true)
-    if (hot) return {text: words.t("heatWarning"), target: hot.key}
-    let highest = 0
-    let worst = ""
-    let complete = true
-    for (const kind of ["cpu", "memory", "disk"]) {
-        const pressure = fact(meters.find(m => m.kind === kind), "Pressure (10s)")
-        if (!Number.isFinite(pressure)) complete = false
-        else if (pressure > highest) {
-            highest = pressure
-            worst = kind
-        }
-    }
-    if (highest >= 5) return {text: words.t("wait." + worst), target: worst}
-    return {text: words.t(complete ? "wait.clear" : "wait.unknown"), target: ""}
-}
-
 function value(meter, words, measuring) {
     if (!meter) return ""
     if (meter.sleeping) return words.t("sleep")

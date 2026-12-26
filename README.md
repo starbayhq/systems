@@ -16,7 +16,7 @@
 
 ## Try it
 
-[Install Systems 0.1.1](INSTALL.md) on Omarchy. Open Hatchway or the Omarchy launcher and type **Systems**. You can also search for **system monitor**, **activity monitor** or **task manager**. Click the wave in the bar for Overview or right-click it for Tasks.
+[Install Systems 0.1.2](INSTALL.md) on Omarchy. Open Hatchway or the Omarchy launcher and type **Systems**. You can also search for **system monitor**, **activity monitor** or **task manager**. Click the wave in the bar for Overview or right-click it for Tasks.
 
 Choose **Open window** in the panel or press **Ctrl+O** to open or focus the desktop app. The two views have their own graphs and selections and share one network history. Open **···** to see the running version. Both views follow your shell theme.
 
@@ -27,6 +27,12 @@ Choose **Open window** in the panel or press **Ctrl+O** to open or focus the des
 - **Insights** explains delays Linux has measured. For example, a video export can reach its own memory limit even when other apps have plenty of memory available. **See live tasks** shows what is running in that group now. **Busiest tasks** shows up to three processes each for processor, memory and disk activity. Select a row to find the process in Tasks. It might have exited since the reading.
 
 **This computer** in Insights shows your hardware, operating system, last startup and display settings when available. In Overview, open a graphics card to see how many displays it drives and how much graphics memory is in use. A card without an active display can still be used by an app.
+
+## What’s slowing me down?
+
+The first line of **Overview** shows the most pressing condition Systems can see. Select a warning to inspect the affected resource. **Insights → System health** explains what to try and which readings are missing. **Technical details** adds measured wait time, group limits and the duration of the observation.
+
+A busy processor can be doing useful work. A wait means tasks actually had to stop and let the processor, memory or storage catch up. The busiest app is one place to investigate. Systems never ends a task in response to a warning.
 
 ## Take a closer look
 

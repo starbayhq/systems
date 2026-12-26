@@ -12,6 +12,7 @@ from engine.network import Network
 from engine.workloads import Workloads, gpu_groups
 from engine.traffic import Traffic
 from engine.history import History
+from engine.health import Health
 from engine.profile import profile
 
 
@@ -33,6 +34,7 @@ class Panel:
         self.profile = None
         self.next_profile = 0
         self.work = Workloads()
+        self.health = Health()
         self.listing = False
         self.inspecting = False
         self.tracking = False
@@ -66,6 +68,7 @@ class Panel:
             self.devices.close()
             self.devices = Instruments()
             self.work.clear()
+            self.health.clear()
             self.listing = False
             self.inspecting = False
             self.tracking = False
@@ -125,6 +128,7 @@ class Panel:
             result["apps"] = self.work.app_leaders(now, message.get("windows", []))
         elif self.listing or self.inspecting or self.tracking:
             self.work.clear()
+        result["health"] = self.health.sample(now, result["meters"], result.get("insights"))
         self.tracking = track
         self.inspecting = inspect
         self.listing = query is not None

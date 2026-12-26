@@ -26,6 +26,12 @@ After confirmation a [separate job](../ui/DriveJob.qml) runs the [drive helper](
 
 The sampling process has no mount command. It invalidates the capacity cache after each request. Tests use fake block metadata and simulated operations, so they never request changes to the workstation.
 
+## Health checks
+
+[Health](../engine/health.py) uses existing meter readings, plus limits and leading processes when Insights is open. A host wait needs a ten-second pressure average of at least 5% in readings at least two seconds apart. A confirmed wait clears below 3%. Low available memory must stay below both 5% and 1 GiB. Resuming or a gap over twelve seconds starts a fresh assessment. Direct evidence such as a heat-limited GPU can appear on the first reading.
+
+For space, Systems checks measured writable volumes, preferring Home and then the system drive. It warns below both 5% and 10 GB free. It skips startup and tiny utility partitions. It uses reported charge while discharging for low battery alerts. A missing core reading is shown as incomplete. These checks cover current conditions and cannot rule out faults that have no visible counters.
+
 ## Network history
 
 [History](../engine/history.py) stores a private checkpoint in `$XDG_STATE_HOME/systems/network-history.json`, normally `~/.local/state/systems/network-history.json`. The file contains the latest per-interface counters, a boot identifier, timestamps, total bytes received and sent, and aggregate counts for up to 90 recorded days and 24 recorded months. Only the current user can read it. A single writer owns the checkpoint, and each save replaces the file atomically.
@@ -99,8 +105,8 @@ Use [the installation guide](../INSTALL.md) to test the bar and desktop from the
 
 ```sh
 mkdir -p dist
-/usr/bin/python3 -IBS tools/release.py dist/0.1.1
-(cd dist/0.1.1 && sha256sum --check SHA256SUMS)
+/usr/bin/python3 -IBS tools/release.py dist/0.1.2
+(cd dist/0.1.2 && sha256sum --check SHA256SUMS)
 ```
 
 The tool takes one committed tree and creates the source archive, an Omarchy bundle with the packaged widget and desktop installer, and SHA256SUMS. It omits Git metadata and normalizes archive timestamps and ownership. Extract each archive in a private folder. Rebuild from source and compare the result with the packaged widget. Validate the manifest and install the bundle into a disposable XDG data directory before updating a live installation. Checksums detect changed files. Publishing and signing are separate steps.
