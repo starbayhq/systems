@@ -16,7 +16,7 @@
 
 ## Try it
 
-[Install Systems 0.1.4](INSTALL.md) on Omarchy. Open Hatchway or the Omarchy launcher and type **Systems**. You can also search for **system monitor**, **activity monitor** or **task manager**. Click the wave in the bar for Overview or right-click it for Tasks.
+[Install Systems 0.1.5](INSTALL.md) on Omarchy. Open Hatchway or the Omarchy launcher and type **Systems**. You can also search for **system monitor**, **activity monitor** or **task manager**. Click the wave in the bar for Overview or right-click it for Tasks.
 
 Choose **Open window** in the panel or press **Ctrl+O** to open or focus the desktop app. The two views have their own graphs and selections and share one network history. Open **···** to see the running version. Both views follow your shell theme.
 
@@ -44,6 +44,10 @@ A busy processor can be doing useful work. A wait means tasks actually had to st
 - On supported NVIDIA cards, **Graphics → Apps using this card** shows up to eight of your apps, ordered by graphics memory. The card total also includes other accounts. When activity readings are available, each percentage shows the busiest measured process within that app. A dash means the driver didn't provide that reading.
 
 ## Mount or unmount a drive
+
+On **Storage**, check the line below each drive for its temperature and any warnings. Open **Details** on a drive for its last SMART report, power-on time, error counts and the manufacturer’s estimate of how much SSD endurance you’ve used. The available fields depend on the drive. A missing or old report can’t tell you the current condition of the drive.
+
+### Connect a data volume
 
 In **Overview → Storage**, choose **Mount** beside a data volume to make its files available. Check the drive and partition in the confirmation. Your desktop may ask for permission. After the operation, Systems checks available space again.
 

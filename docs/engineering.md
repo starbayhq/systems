@@ -40,6 +40,12 @@ Each minute can include up to one reading per second per metric across all open 
 
 The bar takes a short sample on startup, about every five minutes when closed and near midnight. It checks CPU activity over a brief interval, memory and active graphics cards, without scanning processes or drives. A paused view skips these samples, though other views can still record. A closed desktop app alone cannot record. Brief spikes between samples can go unobserved.
 
+## Drive health
+
+[DriveHealth](../engine/drive_health.py) reads existing UDisks2 SMART reports on Storage and Insights. A background thread gives each call up to 250 ms and each batch a three-second deadline. These checks never start the service, ask for permission, enable SMART, start a test or request an update. Additional attributes are requested only for active devices. A Linux temperature reading may be available for an active NVMe controller even without SMART data.
+
+Reports are cached in memory for two minutes per device name, capacity and Linux disk sequence. A report over 15 minutes old is shown with its timestamp. Recent active warnings also appear in System Health. A historical error count or estimated endurance of 100% alone does not trigger a critical warning. Counters vary by controller. Drive serial numbers stay out of the UI and saved history.
+
 ## Live app speeds
 
 [AppNetwork](../engine/app_network.py) requests established TCP counters from the local Linux kernel while the Network switch is on. It compares received and acknowledged bytes for connections present in two successive readings. Idle sockets do not trigger a process scan. Only the current user's sockets are eligible. The helper uses an internal socket identifier to associate activity with verified process owners. It never requests packet contents or saves addresses, ports, app names or rates. Switching away, pausing or toggling the control discards the comparison baseline.
@@ -119,8 +125,8 @@ Use [the installation guide](../INSTALL.md) to test the bar and desktop from the
 
 ```sh
 mkdir -p dist
-/usr/bin/python3 -IBS tools/release.py dist/0.1.4
-(cd dist/0.1.4 && sha256sum --check SHA256SUMS)
+/usr/bin/python3 -IBS tools/release.py dist/0.1.5
+(cd dist/0.1.5 && sha256sum --check SHA256SUMS)
 ```
 
 The tool takes one committed tree and creates the source archive, an Omarchy bundle with the packaged widget and desktop installer, and SHA256SUMS. It omits Git metadata and normalizes archive timestamps and ownership. Extract each archive in a private folder. Rebuild from source and compare the result with the packaged widget. Validate the manifest and install the bundle into a disposable XDG data directory before updating a live installation. Checksums detect changed files. Publishing and signing are separate steps.

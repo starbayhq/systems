@@ -630,6 +630,16 @@ ShellRoot {
                 break
             case 46: {
                 if (session.waiting) return
+                const health = test.storageItem(desk, "health-toggle-nvme0n1")
+                if (!health?.enabled || !test.storageItem(desk, "health-nvme0n1")?.text.includes("41")
+                    || test.storageItem(desk, "health-sda")?.text.includes("°C")
+                    || !test.storageItem(desk, "health-sda")?.text.includes(desk.strings.t("driveHealth.stale"))
+                    || !test.label(desk, "driveHealth.backup") || test.storageItem(desk, "health-toggle-sdc"))
+                    return test.finish(false)
+                health.clicked()
+                if (!test.storageItem(desk, "health-report-nvme0n1")?.text.includes("NVMe")
+                    || test.storageItem(desk, "health-wear-nvme0n1")?.value !== "7%") return test.finish(false)
+                health.clicked()
                 const mount = test.storageItem(desk, "mount-sdb2")
                 if (!mount?.enabled || test.storageItem(desk, "mount-sdc") || test.storageItem(desk, "unmount-nvme0n1"))
                     return test.finish(false)

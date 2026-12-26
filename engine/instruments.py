@@ -8,6 +8,7 @@ from .network import Network
 from .storage import Storage
 from .video import Nvidia
 from .volumes import Volumes
+from .drive_health import DriveHealth
 
 
 def _text(path):
@@ -252,11 +253,13 @@ class Instruments:
         self._nvidia = Nvidia()
         self.storage = Storage(proc, sys)
         self.volumes = Volumes(proc, sys=sys)
+        self.drive_health = DriveHealth(sys=sys)
         self.network = Network(proc, sys)
 
     def close(self):
         self._selected_gpu = None
         self._nvidia.close()
+        self.drive_health.close()
 
     def gpu_apps(self, key, now):
         """Request process readings only for the GPU opened on this tick."""
@@ -382,7 +385,7 @@ class Instruments:
         disk["drives"] = drives
         disk["volumes"] = self.volumes.sample(now, viewing=detail == "disk",
                                               changed=refresh_storage or disks.keys() != self._disk.keys())
-        disk["devices"] = self.volumes.devices
+        disk["devices"] = self.drive_health.sample(now, self.volumes.devices, refresh=detail in ("disk", "insights"))
         disk["facts"].extend(_pressure(self.proc, "io"))
         network = _traffic("network", links, self._net, elapsed, ("Download", "Upload", "Received", "Sent"))
         network.update(net)

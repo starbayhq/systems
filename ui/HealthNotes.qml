@@ -16,7 +16,8 @@ ColumnLayout {
     readonly property var health: session.health
     readonly property bool all: !channel
     readonly property var issues: (health?.issues || []).filter(issue =>
-        (all || issue.target === channel) && !["oomKill", "max", "high", "throttled"].includes(issue.reason))
+        (all || (issue.target === channel && issue.reason !== "drive"))
+        && !["oomKill", "max", "high", "throttled"].includes(issue.reason))
     readonly property color warning: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.warning)
     signal inspect(string key)
     signal reveal(Item item)

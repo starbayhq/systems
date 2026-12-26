@@ -162,6 +162,12 @@ class Health:
                          and charge <= (17 if self._battery else 15))
         event = self._recent_event(insights)
         issues = []
+        for device in by_kind.get("disk", {}).get("devices", ()):
+            report = device.get("health") or {}
+            if not report.get("stale") and report.get("status") in ("warning", "failing"):
+                name = device.get("model") or device.get("name")
+                issues.append(_issue("drive", "disk", None, "", name))
+                break
         if event and event["reason"] == "oomKill":
             issues.append(event)
         if self._battery:

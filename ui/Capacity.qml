@@ -286,6 +286,11 @@ ColumnLayout {
                     }
                 }
             }
+            DriveHealth {
+                storage: capacity
+                device: drive.device
+                title: driveTitle.text
+            }
         }
     }
     Feedback {

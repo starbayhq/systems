@@ -1,5 +1,9 @@
 # Systems for Deck
 
+## 0.1.5 · 26 December 2026
+
+Storage now shows a drive’s latest health report and temperature when available. Expand the report for power-on time, wear estimates and error counts. Older reports are dated and marked as stale. Systems reads these details without requesting a test or changing a drive setting.
+
 ## 0.1.4 · 26 December 2026
 
 On Network, opt in to live download and upload speeds for your apps. Systems shows activity from established TCP connections in your account and flags incomplete readings. Leaving Network stops the check. App speeds stay out of saved history.

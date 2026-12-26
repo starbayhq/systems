@@ -7,6 +7,7 @@ function headline(issue, words) {
     if (!issue) return ""
     const value = issue.value
     switch (issue.reason) {
+    case "drive": return issue.name ? words.t("health.drive").arg(issue.name) : words.t("driveHealth.warning")
     case "space": {
         const location = issue.name === "/" ? words.t("volumeSystem") : issue.name || words.t("volumeHome")
         return words.t("health.space").arg(Units.friendly(value, "B")).arg(location)

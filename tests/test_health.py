@@ -46,6 +46,16 @@ class HealthTests(unittest.TestCase):
     def reasons(self, now, insights=None):
         return [issue["reason"] for issue in self.read(now, insights)["issues"]]
 
+    def test_surface_only_fresh_reported_drive_warnings(self):
+        report = dict(status="failing")
+        self.disk["devices"] = [dict(model="Storage SSD", name="sda", health=report)]
+        issue, = self.read(0)["issues"]
+        self.assertEqual((issue["target"], issue["reason"], issue["name"]), ("disk", "drive", "Storage SSD"))
+        report["stale"] = True
+        self.assertFalse(self.reasons(1))
+        report.update(status="ok", stale=False, wear=100)
+        self.assertFalse(self.reasons(2))
+
     def test_startup_and_busy_resources_without_waits(self):
         self.meters.extend([meter("gpu", sleeping=True), meter("network", value=10**9)])
         self.assertEqual(self.read(0)["status"], "checking")

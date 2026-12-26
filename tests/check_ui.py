@@ -29,6 +29,17 @@ def simulated_apps(self, now, windows):
                       dict(name="Lark", download=0, upload=87000)])
 app_network.AppNetwork.sample = simulated_apps
 
+def simulated_health(self, now, devices, *, refresh=True):
+    if not refresh:
+        return devices
+    status = {
+        "nvme0n1":dict(status="ok", temperature=41, protocol="nvme", updated=1798270000,
+                       hours=1234, wear=7, mediaErrors=0, unsafeShutdowns=2),
+        "sda":dict(status="stale", stale=True, protocol="ata", temperature=53, updated=1798123000),
+        "sdb":dict(status="warning", protocol="ata", pending=3, updated=1798270000)}
+    return [dict(device, health=status.get(device["name"],dict(status="unavailable"))) for device in devices]
+instruments.DriveHealth.sample = simulated_health
+
 data = Path(__file__).parent / 'sample'
 instruments.Instruments = partial(instruments.Instruments, proc=data, sys=data)
 network.Network = partial(network.Network, proc=data, sys=data)
