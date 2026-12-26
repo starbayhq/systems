@@ -17,7 +17,17 @@ from pathlib import Path
 from functools import partial
 from time import monotonic_ns
 from . import history, instruments, workloads, network, profile
-from . import drive
+from . import drive, app_network
+
+def simulated_apps(self, now, windows):
+    assert all(set(win) <= {"app", "pid"} for win in windows)
+    if self._last is None:
+        self._last = now
+        return dict(available=True, warming=True, partial=False, rows=[], total=0, flows=0)
+    return dict(available=True, warming=False, partial=True, total=2, flows=3,
+                rows=[dict(name="Atlas", download=2596000, upload=53500),
+                      dict(name="Lark", download=0, upload=87000)])
+app_network.AppNetwork.sample = simulated_apps
 
 data = Path(__file__).parent / 'sample'
 instruments.Instruments = partial(instruments.Instruments, proc=data, sys=data)

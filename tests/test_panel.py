@@ -99,6 +99,31 @@ class PanelTests(unittest.TestCase):
         panel.history.boot = "fixture"
         return panel
 
+    def test_app_bandwidth_is_opt_in_scoped_and_fresh_after_toggling(self):
+        request = dict(seq=1, op="tick", detail="network", networkApps=True, networkCycle=1,
+                       windows=[dict(pid=323, app="Atlas")])
+        with patch("engine.app_network.AppNetwork") as counter:
+            for extra in (dict(detail="cpu"), dict(networkApps=1), dict(query={}),
+                          dict(insights=True), dict(networkCycle=False)):
+                self.assertNotIn("networkApps", self.panel.reply(request | extra))
+            counter.assert_not_called()
+            counter.return_value.sample.return_value = dict(warming=True)
+            for i in range(2):
+                result = self.panel.reply(request)
+                self.assertTrue(result["networkApps"]["warming"])
+                counter.return_value.sample.assert_called_with(result["at"], request["windows"])
+            self.assertEqual(counter.call_count, 1)
+            self.panel.reply(request | dict(networkCycle=3))
+            self.assertEqual(counter.call_count, 2)
+            self.panel.reply(dict(seq=2))
+            self.assertIsNone(self.panel.app_network)
+            self.panel.reply(request)
+            self.panel.reply(request | dict(op="restart"))
+            self.assertEqual(counter.call_count, 4)
+            with patch.object(monitor, "checkpoint"):
+                self.panel.reply(dict(seq=3, op="checkpoint"))
+            self.assertIsNone(self.panel.app_network)
+
     def test_window_and_bar_share_one_network_writer(self):
         self.private_network()
         owner = self.persistent_panel()

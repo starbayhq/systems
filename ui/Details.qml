@@ -223,6 +223,16 @@ Flickable {
             onReveal: item => view.reveal(item)
         }
         Ui.PanelSeparator { Layout.fillWidth: true; visible: view.kind === "network" || capacity.visible }
+        Loader {
+            active: view.kind === "network"
+            visible: active
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            sourceComponent: NetworkApps {
+                session: view.session
+                onReveal: target => view.reveal(target)
+            }
+        }
         GridLayout {
             visible: view.transfers
             Layout.fillWidth: true

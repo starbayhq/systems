@@ -724,6 +724,24 @@ ShellRoot {
                     return test.finish(false)
                 desk.back()
                 if (session.trendSpan || desk.channel !== "memory") return test.finish(false)
+                desk.inspect("network")
+                break
+            case 57:
+                if (session.networkAppsEnabled || !test.press(desk, "networkApps.toggle"))
+                    return test.finish(false)
+                break
+            case 58:
+                if (session.waiting || session.networkApps?.warming) return
+                if (!session.networkApps?.partial || !test.findVisible(desk, item => item.objectName === "network-apps-status"
+                        && item.text.includes(desk.strings.t("networkApps.partial")))
+                        || !test.findVisible(desk, item => item.objectName === "network-apps-name-0" && item.text === "Atlas")
+                        || session.points.some(point => point.networkApps)) return test.finish(false)
+                session.dispatch("tick")
+                desk.inspect("memory")
+                break
+            case 59:
+                if (session.waiting) return
+                if (session.networkApps || session.networkAppsEnabled) return test.finish(false)
                 panel.close()
                 return test.finish(true)
             }

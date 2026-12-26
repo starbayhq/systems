@@ -4,7 +4,7 @@ The desktop app and bar widget work independently. You can install either one or
 
 ## Choose your package
 
-The **Omarchy bundle** includes a ready-to-use widget and a desktop installer. Open a terminal inside the extracted `systems-0.1.3-omarchy` directory. Start with the validation command below.
+The **Omarchy bundle** includes a ready-to-use widget and a desktop installer. Open a terminal inside the extracted `systems-0.1.4-omarchy` directory. Start with the validation command below.
 
 If you have the **source archive** or a checkout instead, open a terminal in its root and build the same widget first. Choose a fresh output directory each time.
 

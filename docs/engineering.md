@@ -40,6 +40,12 @@ Each minute can include up to one reading per second per metric across all open 
 
 The bar takes a short sample on startup, about every five minutes when closed and near midnight. It checks CPU activity over a brief interval, memory and active graphics cards, without scanning processes or drives. A paused view skips these samples, though other views can still record. A closed desktop app alone cannot record. Brief spikes between samples can go unobserved.
 
+## Live app speeds
+
+[AppNetwork](../engine/app_network.py) requests established TCP counters from the local Linux kernel while the Network switch is on. It compares received and acknowledged bytes for connections present in two successive readings. Idle sockets do not trigger a process scan. Only the current user's sockets are eligible. The helper uses an internal socket identifier to associate activity with verified process owners. It never requests packet contents or saves addresses, ports, app names or rates. Switching away, pausing or toggling the control discards the comparison baseline.
+
+Counters include local transfers. UDP and QUIC, short-lived connections, kernel traffic and other accounts are outside coverage. Up to 96 busy connections are matched to apps and the busiest eight apps are returned. Ambiguous owners are skipped. Cached ownership is rechecked on each active reading and refreshed at least every ten seconds during activity. A newly shared connection can be attributed to its previous owner until then. **Some app traffic couldn’t be measured** indicates a limit, missing access, changing counters or incomplete attribution.
+
 ## Network history
 
 [History](../engine/history.py) stores a private checkpoint in `$XDG_STATE_HOME/systems/network-history.json`, normally `~/.local/state/systems/network-history.json`. The file contains the latest per-interface counters, a boot identifier, timestamps, total bytes received and sent, and aggregate counts for up to 90 recorded days and 24 recorded months. Only the current user can read it. A single writer owns the checkpoint, and each save replaces the file atomically.
@@ -113,8 +119,8 @@ Use [the installation guide](../INSTALL.md) to test the bar and desktop from the
 
 ```sh
 mkdir -p dist
-/usr/bin/python3 -IBS tools/release.py dist/0.1.3
-(cd dist/0.1.3 && sha256sum --check SHA256SUMS)
+/usr/bin/python3 -IBS tools/release.py dist/0.1.4
+(cd dist/0.1.4 && sha256sum --check SHA256SUMS)
 ```
 
 The tool takes one committed tree and creates the source archive, an Omarchy bundle with the packaged widget and desktop installer, and SHA256SUMS. It omits Git metadata and normalizes archive timestamps and ownership. Extract each archive in a private folder. Rebuild from source and compare the result with the packaged widget. Validate the manifest and install the bundle into a disposable XDG data directory before updating a live installation. Checksums detect changed files. Publishing and signing are separate steps.

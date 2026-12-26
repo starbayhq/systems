@@ -1,5 +1,9 @@
 # Systems for Deck
 
+## 0.1.4 · 26 December 2026
+
+On Network, opt in to live download and upload speeds for your apps. Systems shows activity from established TCP connections in your account and flags incomplete readings. Leaving Network stops the check. App speeds stay out of saved history.
+
 ## 0.1.3 · 26 December 2026
 
 Processor, Memory and Graphics now offer local activity history over an hour, a day, a week or 30 days. Supported temperature readings have their own chart. Recording starts when you turn it on and can be stopped or cleared separately from network totals.

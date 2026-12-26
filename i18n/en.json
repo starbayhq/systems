@@ -422,5 +422,24 @@
   "trends.off": "No saved readings for this period. Recording is off.",
   "trends.unavailable": "Can’t read saved history. Live readings still work.",
   "trends.changed": "History settings changed in another window. Check them and try again.",
-  "trends.failed": "Couldn’t change resource history settings."
+  "trends.failed": "Couldn’t change resource history settings.",
+  "networkApps.toggle": "Live app speeds",
+  "networkApps.privacy": "Your apps only. App speeds aren’t saved.",
+  "networkApps.scope": "Shows TCP transfers seen in two readings, including local traffic. Brief transfers can be missed. UDP and QUIC aren’t counted.",
+  "networkApps.hint": "Check ongoing network transfers for your account while this view is open.",
+  "networkApps.app": "App",
+  "networkApps.download": "Download",
+  "networkApps.upload": "Upload",
+  "networkApps.warming": "Measuring app speeds…",
+  "networkApps.unavailable": "Per-app speeds are unavailable.",
+  "networkApps.quiet": "No activity on the connections measured.",
+  "networkApps.none": "No ongoing TCP connections measured.",
+  "networkApps.partial": "Some app traffic couldn’t be measured.",
+  "networkApps.busiest": "Top %1 of %2 active apps",
+  "networkApps.more": "Show more",
+  "networkApps.less": "Show fewer",
+  "networkApps.count": {
+    "one": "%1 active app",
+    "other": "%1 active apps"
+  }
 }

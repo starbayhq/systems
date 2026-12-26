@@ -26,10 +26,23 @@ Item {
         }
     }
     property bool trackApps: false
+    property bool networkAppsEnabled: false
+    property var networkApps: null
+    property int networkCycle: 0
+    property int networkTicket: 0
+    onNetworkAppsEnabledChanged: {
+        networkApps = null
+        networkCycle++
+        networkTicket = 0
+        if (networkAppsEnabled) Hyprland.refreshToplevels()
+        if (ready && !failed && !paused && !pausePending)
+            dispatch("tick")
+    }
     property bool showGpuApps: false
     property var gpuReport: null
     onDetailKeyChanged: {
         trendSpan = 0
+        networkAppsEnabled = false
         showGpuApps = false
         if (detailKey === "disk" && ready && !paused && !pausePending) dispatch("tick")
     }
@@ -203,6 +216,8 @@ Item {
             trendReadAt = Date.now()
         }
         if (showGpuApps && packet.gpuReport?.key === detailKey) gpuReport = packet.gpuReport
+        if (networkAppsEnabled && networkTicket === packet.seq && detailKey === "network")
+            networkApps = packet.networkApps || null
         // Compact replies include live totals. Keep the last full calendar for
         // the same local date, even if the user pauses before opening Network.
         const history = packet.meters.find(m => m.kind === "network")?.history
@@ -262,6 +277,11 @@ Item {
         if (listing) {
             if (op !== "view") lastWindows = windows()
             payload.query = Object.assign({}, query, {windows:lastWindows, frozen:paused})
+        } else if (networkAppsEnabled && detailKey === "network" && !inspecting) {
+            payload.networkApps = true
+            payload.networkCycle = networkCycle
+            payload.windows = windows(false)
+            networkTicket = payload.seq
         } else if (trackApps && canTrack) {
             payload.trackApps = true
             payload.windows = windows(false)
@@ -301,7 +321,8 @@ Item {
             }
             if (packet.effect) announce(packet.effect)
             const poll = sentOp !== "view"
-            const warmingUp = trackApps && canTrack && !points[points.length - 1]?.apps
+            const warmingUp = (trackApps && canTrack && !points[points.length - 1]?.apps)
+                || (networkAppsEnabled && !!packet.networkApps?.warming)
             if (poll && !paused && !fresh) record(packet)
             if (refreshingDrive && refreshTicket === packet.seq) refreshingDrive = null
             if (packet.jobs && listing) {
@@ -333,6 +354,7 @@ Item {
     }
     function fault() {
         failed = true
+        networkAppsEnabled = false
         trendChange = trends = trendData = null
         trendSpan = 0
         refreshingDrive = null
@@ -381,6 +403,7 @@ Item {
         else if (ready) {
             fresh = true
             points = []
+            networkApps = null
             gpuReport = null
             incidents = []
             insights = null

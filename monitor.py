@@ -53,6 +53,8 @@ class Panel:
         self.next_profile = 0
         self.work = Workloads()
         self.health = Health()
+        self.app_network = None
+        self.network_cycle = None
         self.listing = False
         self.inspecting = False
         self.tracking = False
@@ -97,6 +99,7 @@ class Panel:
         if operation == "checkpoint":
             if len(message) != 2:
                 raise ValueError("unexpected checkpoint options")
+            self.app_network = None
             checkpoint(self.traffic, self.history)
             return {"seq": seq, "checkpoint": True}
         if operation == "view":
@@ -104,6 +107,7 @@ class Panel:
                 return {"seq": seq, "jobs": self.present(self.work.view(query))}
             raise ValueError("no workload snapshot")
         if operation == "restart":
+            self.app_network = None
             self.devices.close()
             self.devices = Instruments()
             self.work.clear()
@@ -156,6 +160,17 @@ class Panel:
                     meter["historyReadOnly"] = self.history.read_only
                     if recording is not None and self.history.recording is not recording:
                         result["effect"] = "traffic.settingFailed"
+        if (message.get("networkApps") is True and detail == "network" and not inspect and query is None
+                and type(message.get("networkCycle")) is int):
+            # A rapid off/on can arrive as a single request. Discard the
+            # previous baseline even when no disabled tick was sent.
+            if self.app_network is None or self.network_cycle != message["networkCycle"]:
+                from engine.app_network import AppNetwork
+                self.app_network = AppNetwork()
+                self.network_cycle = message["networkCycle"]
+            result["networkApps"] = self.app_network.sample(now, message.get("windows", []))
+        else:
+            self.app_network = None
         if self.trends:
             self.resources(message, result, not inspect and query is None, wall)
         result["uptime"] = int(time.clock_gettime(time.CLOCK_BOOTTIME))
@@ -178,6 +193,7 @@ class Panel:
         return result
 
     def close(self):
+        self.app_network = None
         if self.trends:
             self.trends.close()
         if self.history:
