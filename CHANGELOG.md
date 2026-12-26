@@ -1,5 +1,9 @@
 # Systems for Deck
 
+## 0.1.6 · 26 December 2026
+
+Tasks now shows which processes started others, which background services are busiest and what is configured to start at sign-in. Jump from a service or related process to its exact entry. Startup is a read-only view and never runs a command.
+
 ## 0.1.5 · 26 December 2026
 
 Storage now shows a drive’s latest health report and temperature when available. Expand the report for power-on time, wear estimates and error counts. Older reports are dated and marked as stale. Systems reads these details without requesting a test or changing a drive setting.

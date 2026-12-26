@@ -17,7 +17,9 @@ from pathlib import Path
 from functools import partial
 from time import monotonic_ns
 from . import history, instruments, workloads, network, profile
-from . import drive, app_network
+from . import drive, app_network, startup
+startup.Startup.sample = lambda self, now: dict(entries=[
+    dict(name="Notes", source="xdg"), dict(name="Audio", source="systemd")], partial=True)
 
 def simulated_apps(self, now, windows):
     assert all(set(win) <= {"app", "pid"} for win in windows)
@@ -98,6 +100,10 @@ network._links = moving_links
 # selection by growing the other process. Neither PID changes.
 poll = workloads.Workloads.poll
 def moving_processes(self, now, query):
+    if query.get("mode") == "services":
+        (data / "732/cgroup").write_text("0::/system.slice/pipewire.service")
+        path = data / "732/stat"
+        path.write_text(path.read_text().replace(") R 1 ", ") R 731 "))
     reply = poll(self, now, query)
     if query.get("limit") == 1 and query.get("selected") == "732:77":
         stat = data / "731/stat"

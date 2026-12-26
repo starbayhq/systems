@@ -12,6 +12,7 @@ import signal
 import time
 
 from .constraints import Constraints
+from .task_context import relationships, services
 
 _PROC = Path("/proc")
 _CGROUP = Path("/sys/fs/cgroup")
@@ -505,6 +506,7 @@ class Workloads:
         self.clear()
 
     def clear(self):
+        self._startup = self._login_items = None
         self._processes = {}
         self._listing = None
         self._visible = {}
@@ -515,6 +517,16 @@ class Workloads:
 
     def poll(self, now, query):
         self.constraints.clear()
+        if query.get("mode") == "startup":
+            # A sign-in inventory doesn't need window titles, process scans,
+            # disk counters or a target that could still receive a signal.
+            if self._startup is None:
+                from .startup import Startup
+                self.clear()
+                self._startup = Startup()
+            self._login_items = self._startup.sample(now)
+            return self.view(query)
+        self._startup = self._login_items = None
         self._sample(now)
         return self.view(query)
 
@@ -664,6 +676,16 @@ class Workloads:
 
     def view(self, query):
         """Reuse one ordered listing while moving through the latest sample."""
+        if query.get("mode") in ("services", "startup"):
+            self._visible = {}
+            result = dict(rows=[], count=0, offset=0)
+            if query["mode"] == "startup":
+                result["startup"] = self._login_items
+            else:
+                result["services"] = services(self._processes, mine=query.get("mine"),
+                                              scope=query.get("scope"), limit=32,
+                                              search=_text(query.get("search")))
+            return result
         fields = ("mode", "windows", "mine", "scope", "search", "sort", "asc", "expanded")
         options = {key: query[key] for key in fields if key in query}
         if self._listing is None or self._listing[0] != options:
@@ -718,7 +740,11 @@ class Workloads:
             facts.insert(0, ["State", process.state, ""])
             if process.age is not None:
                 facts.append(["Age", process.age, "s"])
-            facts.append(["Parent PID", process.parent, ""])
+            if visible:
+                detail["relations"] = relationships(self._processes, selected["key"],
+                                                     mine=query.get("mine"), scope=query.get("scope"))
+            if not query.get("mine") and not query.get("scope") and not detail.get("relations", {}).get("parent"):
+                facts.append(["Parent PID", process.parent, ""])
         if len(paths) == 1:
             path = paths.pop()
             if path not in self._facts and not frozen:

@@ -51,6 +51,50 @@ class WorkloadTests(unittest.TestCase):
             (folder / "io").write_text(f"read_bytes: {disk}\nwrite_bytes: {disk}\n")
         return folder
 
+    def test_service_search_before_ranking_and_related_jump(self):
+        for n in range(35):
+            self.task(50 + n, pages=140, group=f"/system.slice/worker-{n}.service")
+        self.task(20, group="/system.slice/pipewire.service", start=1)
+        self.task(21, parent=20, pages=7, group="/system.slice/pipewire.service", start=2)
+        first = self.jobs.poll(1, dict(mode="services"))
+        self.assertEqual(len(first["services"]["rows"]), 32)
+        self.assertEqual(first["services"]["total"], 36)
+        self.assertEqual(first["rows"], [])
+        match, = self.jobs.view(dict(mode="services", search="pipewire"))["services"]["rows"]
+        self.assertEqual((match["key"], match["members"]), ("21:2", 2))
+        self.assertFalse(self.jobs._visible)
+        child = self.jobs.view(dict(mode="processes", selected=match["key"]))["detail"]
+        self.assertEqual(child["relations"]["parent"]["key"], "20:1")
+        parent = self.jobs.view(dict(mode="processes", selected="20:1"))["detail"]
+        self.assertEqual(parent["relations"]["children"][0]["key"], "21:2")
+        self.assertFalse(self.jobs.view(dict(mode="services", selected="20:1")).get("detail"))
+        self.assertFalse(self.jobs._visible)
+
+    def test_hidden_parent_has_no_pid_or_jump(self):
+        self.task(20, uid=2)
+        self.task(21, parent=20, start=1000)
+        child = self.jobs.poll(1, dict(selected="21:1000", mine=True))["detail"]
+        self.assertIsNone(child["relations"]["parent"])
+        self.assertNotIn("Parent PID", [row[0] for row in child["facts"]])
+
+    def test_startup_avoids_process_scan_and_drops_previous_action(self):
+        self.task(20, start=1)
+        self.jobs.poll(1, dict(mode="processes", selected="20:1"))
+        self.assertIn("20:1", self.jobs._visible)
+        report = dict(entries=[dict(name="Atlas", source="xdg")], partial=False)
+        with patch("engine.startup.Startup.sample", return_value=report) as lookup, patch.object(jobs, "_snapshot") as scan:
+            result = self.jobs.poll(2, dict(mode="startup", selected="20:1"))
+            self.assertNotIn("detail", result)
+            self.assertIs(result["startup"], report)
+            self.assertFalse(self.jobs._visible)
+            self.assertFalse(self.jobs._processes)
+            self.assertEqual(self.jobs.view(dict(mode="startup", search="a"))["startup"], report)
+            scan.assert_not_called()
+            lookup.assert_called_once_with(2)
+        resumed = self.jobs.poll(3, dict(mode="processes"))
+        self.assertEqual(resumed["rows"][0]["key"], "20:1")
+        self.assertIsNone(resumed["rows"][0]["cpu"])
+
     def test_io_counters_use_exact_keys_and_require_both_directions(self):
         folder = self.task(20)
         io = folder / "io"

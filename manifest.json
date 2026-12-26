@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "starbay.systems",
   "name": "Systems for Deck",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "author": "Starbay",
   "license": "MIT",
   "description": "Check free space, network traffic, hardware activity and what is slowing down your work.",

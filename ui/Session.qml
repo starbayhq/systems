@@ -156,10 +156,18 @@ Item {
         clearNotice.restart()
     }
     function change(patch) {
+        const sourceChanged = patch.mode && (patch.mode === "startup") !== (query.mode === "startup")
         if ("selected" in patch && patch.selected !== query.selected) patch.pss = ""
         query = Object.assign({}, query, patch)
         revision++
         if (listing) {
+            if (sourceChanged && !paused) {
+                edit.stop()
+                hasSnapshot = false
+                tasks = null
+                dispatch("tick")
+                return
+            }
             edit.interval = "search" in patch ? 95 : 0
             edit.restart()
         }
@@ -275,8 +283,9 @@ Item {
                 && networkHistory.days && networkHistory.months)
             payload.historyDay = networkHistory.day
         if (listing) {
-            if (op !== "view") lastWindows = windows()
-            payload.query = Object.assign({}, query, {windows:lastWindows, frozen:paused})
+            const usesWindows = !["services", "startup"].includes(query.mode)
+            if (op !== "view") lastWindows = usesWindows ? windows() : []
+            payload.query = Object.assign({}, query, {windows:usesWindows ? lastWindows : [], frozen:paused})
         } else if (networkAppsEnabled && detailKey === "network" && !inspecting) {
             payload.networkApps = true
             payload.networkCycle = networkCycle

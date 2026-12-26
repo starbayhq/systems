@@ -752,6 +752,59 @@ ShellRoot {
             case 59:
                 if (session.waiting) return
                 if (session.networkApps || session.networkAppsEnabled) return test.finish(false)
+                desk.go("tasks")
+                break
+            case 60: {
+                if (session.waiting || !session.tasks) return
+                const tabs = test.findVisible(desk, item => item.objectName === "task-modes")
+                if (!tabs) return test.finish(false)
+                tabs.changed("startup")
+                break
+            }
+            case 61: {
+                if (session.waiting || !session.tasks?.startup) return
+                const sources = test.findVisible(desk, item => item.objectName === "taskSources")
+                if (!sources || sources.rows.length !== 2 || session.tasks.detail || session.lastWindows.length)
+                    return test.finish(false)
+                session.change({search:"systemd"})
+                break
+            }
+            case 62: {
+                if (session.waiting) return
+                const sources = test.findVisible(desk, item => item.objectName === "taskSources")
+                if (sources?.rows.length !== 1 || sources.rows[0].name !== "Audio") return test.finish(false)
+                test.findVisible(desk, item => item.objectName === "task-modes").changed("services")
+                break
+            }
+            case 63: {
+                if (session.waiting || !session.tasks?.services) return
+                const services = test.findVisible(desk, item => item.objectName === "taskSources")
+                services.focusFirst()
+                if (services.currentKey !== "732:77" || services.rows[0].unit !== "pipewire.service")
+                    return test.finish(false)
+                for (let column = 0; column < 3 && !services.stacked; ++column) {
+                    const label = test.findVisible(services, item => item.objectName === "service-heading-" + column)
+                    const value = test.findVisible(services, item => item.objectName === "service-value-" + column)
+                    if (!label || !value || Math.abs(label.mapToItem(desk, label.width, 0).x
+                            - value.mapToItem(desk, value.width, 0).x) > 1) return test.finish(false)
+                }
+                services.follow(0, "732:1")
+                if (session.query.mode !== "services") return test.finish(false)
+                services.follow(0, services.currentKey)
+                break
+            }
+            case 64: {
+                if (session.waiting || !session.tasks?.detail) return
+                const parent = test.findVisible(desk, item => item.target === "731:77" && !!item.activate)
+                if (!parent || session.query.mode !== "processes" || session.query.selected !== "732:77")
+                    return test.finish(false)
+                parent.activate()
+                break
+            }
+            case 65:
+                if (session.waiting) return
+                if (session.query.selected !== "731:77" || session.tasks?.detail?.relations?.children[0]?.key !== "732:77")
+                    return test.finish(false)
                 panel.close()
                 return test.finish(true)
             }

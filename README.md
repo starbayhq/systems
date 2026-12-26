@@ -16,7 +16,7 @@
 
 ## Try it
 
-[Install Systems 0.1.5](INSTALL.md) on Omarchy. Open Hatchway or the Omarchy launcher and type **Systems**. You can also search for **system monitor**, **activity monitor** or **task manager**. Click the wave in the bar for Overview or right-click it for Tasks.
+[Install Systems 0.1.6](INSTALL.md) on Omarchy. Open Hatchway or the Omarchy launcher and type **Systems**. You can also search for **system monitor**, **activity monitor** or **task manager**. Click the wave in the bar for Overview or right-click it for Tasks.
 
 Choose **Open window** in the panel or press **Ctrl+O** to open or focus the desktop app. The two views have their own graphs and selections and share one network history. Open **···** to see the running version. Both views follow your shell theme.
 
@@ -60,6 +60,12 @@ Systems offers these controls for supported data volumes it can identify safely.
 Open **Processor**, **Memory** or **Storage** and turn on **Track apps**. After a few readings, hover over a spike or use the arrow keys to see which of your apps had the highest measured usage then. This can give you a lead when something slows down. Background tasks and apps Systems can’t identify are excluded.
 
 Tracking starts when you turn it on and stops when you leave these graphs. Previous readings stay in memory for up to five minutes, until you resume after pausing or close the panel. You can’t act on a past reading. Use the Tasks button for the current list.
+
+### What starts on its own?
+
+Open **Tasks → Startup** to see apps and services configured to start when you sign in. Search by name or source. The list is read-only. An entry can be configured without actually running, and some startup scripts can’t be interpreted safely.
+
+**Tasks → Services** ranks background services by processor use. Each row adds together the visible processes in that service. Select a service to inspect its busiest process. In **Processes**, choose a parent or child to follow the relationship. **Only my tasks** and group filters still apply when you follow a link.
 
 ### Which apps are using the network?
 

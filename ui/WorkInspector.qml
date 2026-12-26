@@ -14,6 +14,7 @@ Flickable {
     signal returnToList()
     signal toggle()
     signal showOwner(string key)
+    signal showRelated(string key)
     readonly property var strings: session.strings
     readonly property var query: session.query
     readonly property bool apps: query.mode === "apps"
@@ -351,6 +352,16 @@ Flickable {
                     return inspector.strings.t("work.pssTotal").arg(size)
                 }
             }
+        }
+        TaskRelations {
+            width: parent.width
+            processKey: inspector.selectedKey
+            words: inspector.strings
+            relations: inspector.technical && inspector.listed && !inspector.confirming && !inspector.detail?.group
+                ? inspector.detail?.relations : null
+            enabled: inspector.resultsReady && !inspector.session.paused && !inspector.session.pausePending
+            onReveal: item => Qt.callLater(inspector.reveal, item)
+            onJump: key => inspector.showRelated(key)
         }
         GridLayout {
             id: factGrid

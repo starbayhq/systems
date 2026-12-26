@@ -36,6 +36,8 @@ FocusScope {
     readonly property int selection: rows.findIndex(row => row.key === query.selected)
     readonly property var selected: selection < 0 ? null : rows[selection]
     readonly property bool apps: query.mode === "apps"
+    readonly property bool startup: query.mode === "startup"
+    readonly property bool sources: startup || query.mode === "services"
     readonly property bool childrenShown: !!selected?.group && !!rows[selection + 1]?.child
     onSelectionChanged: if (followSelection && query.selected) Qt.callLater(revealSelection)
     readonly property bool compact: width < Style.space(540)
@@ -71,7 +73,32 @@ FocusScope {
         if (!resultsReady) return
         const wanted = filter.activeFocus && firstRequested === session.revision
         firstRequested = -1
-        if (wanted) pick(0, false)
+        if (wanted) {
+            if (sources) sourceView.item?.focusFirst()
+            else pick(0, false)
+        }
+    }
+
+    function focusRows() {
+        if (sources) sourceView.item?.forceActiveFocus()
+        else table.forceActiveFocus()
+    }
+    function showProcess(key) {
+        if (!resultsReady || inspector.confirming || session.paused || session.pausePending
+                || !/^[1-9]\d{0,9}:\d{1,20}$/.test(key)) return
+        followSelection = true
+        refine({mode:"processes", search:"", selected:key})
+        table.forceActiveFocus()
+    }
+    function changeMode(mode) {
+        if (mode === query.mode) return
+        if ((startup || mode === "startup") && (session.paused || session.pausePending))
+            return session.announce("work.resumeTabs")
+        const changes = {mode}
+        if (sources || mode === "services" || mode === "startup") changes.search = ""
+        if (mode === "startup") { changes.scope = ""; changes.scopeName = "" }
+        if (mode === "apps" && query.sort === "pid") { changes.sort = "cpu"; changes.asc = false }
+        refine(changes)
     }
 
     function dismissInput() {
@@ -80,7 +107,7 @@ FocusScope {
         } else if (filter.text.length || query.search) {
             filter.clear()
             refine({ search: "" })
-            table.forceActiveFocus()
+            focusRows()
         } else {
             return false
         }
@@ -170,30 +197,57 @@ FocusScope {
         }
     }
 
-    RowLayout {
+    GridLayout {
         id: tools
         anchors { top: parent.top; left: parent.left; right: parent.right }
-        spacing: root.gap
+        readonly property bool stacked: width < tabs.implicitWidth + Style.space(346)
+        columns: stacked ? 2 : 3
+        columnSpacing: root.gap
+        rowSpacing: root.gap
 
         Ui.ButtonGroup {
+            id: tabs
+            objectName: "task-modes"
+            Layout.columnSpan: tools.stacked ? 2 : 1
+            visible: implicitWidth <= tools.width
             fontFamily: Style.font.menuFamily
+            fontSize: root.compact ? Style.font.bodySmall : Style.font.body
             foreground: root.ink
             background: Commons.Color.menu.background
             accent: root.accent
             spacing: root.gap
             options: [
                 {value: "apps", label: root.strings.t("work.apps")},
-                {value: "processes", label: root.strings.t("work.processes")}
+                {value: "processes", label: root.strings.t("work.processes")},
+                {value: "services", label: root.strings.t("work.services")},
+                {value: "startup", label: root.strings.t("work.startup")}
             ]
             value: root.query.mode
-            onChanged: mode => {
-                if (mode === root.query.mode) return
-                root.refine(mode === "apps" && root.query.sort === "pid"
-                    ? { mode, sort: "cpu", asc: false } : { mode })
+            onChanged: mode => root.changeMode(mode)
+        }
+        GridLayout {
+            visible: !tabs.visible
+            Layout.fillWidth: true
+            Layout.columnSpan: 2
+            columns: 2
+            rowSpacing: root.gap
+            columnSpacing: root.gap
+            Repeater {
+                model: tabs.options
+                Press {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    chosen: root.query.mode === modelData.value
+                    Accessible.checked: chosen
+                    text: modelData.label
+                    onClicked: root.changeMode(modelData.value)
+                }
             }
         }
         Item {
             Layout.fillWidth: true
+            Layout.columnSpan: root.startup ? 2 : 1
             Layout.preferredHeight: filter.implicitHeight
             Layout.leftMargin: root.gap
             Layout.rightMargin: root.gap
@@ -208,7 +262,8 @@ FocusScope {
                 accent: root.accent
                 clip: true
                 trailingPadding: clearFilter.visible ? clearFilter.width : 0
-                readonly property string filterHint: root.strings.t(root.apps ? "work.findApp" : "work.search")
+                readonly property string filterHint: root.strings.t(root.startup ? "sources.findStartup"
+                    : root.sources ? "sources.findServices" : root.apps ? "work.findApp" : "work.search")
                 placeholderText: width < Style.space(224) ? root.strings.t("work.filter") : filterHint
                 placeholderTextColor: Util.alpha(root.ink, 0.76)
                 Accessible.name: filterHint
@@ -216,7 +271,7 @@ FocusScope {
                 onActiveFocusChanged: if (!activeFocus) root.firstRequested = -1
                 onAccepted: root.requestFirst()
                 Keys.onDownPressed: root.requestFirst()
-                Keys.onEscapePressed: if (!root.dismissInput()) table.forceActiveFocus()
+                Keys.onEscapePressed: if (!root.dismissInput()) root.focusRows()
                 background: Rectangle {
                     color: Util.alpha(root.ink, 0.04)
                     border.color: filter.activeFocus ? root.accent : Util.alpha(root.ink, 0.45)
@@ -233,6 +288,7 @@ FocusScope {
             }
         }
         Setting {
+            visible: !root.startup
             checked: root.query.mine
             enabled: !root.query.scope
             text: root.strings.t(root.compact ? "work.mineShort" : "work.mine")
@@ -273,7 +329,7 @@ FocusScope {
         color: mouse.containsMouse || activeFocus ? Util.alpha(root.ink, 0.08) : "transparent"
         border.color: activeFocus ? root.accent : "transparent"
         Accessible.role: sortable ? Accessible.Button : Accessible.StaticText
-        Accessible.name: current ? label + " " + sortMark.text : label
+        Accessible.name: current ? label + ", " + root.strings.t(root.query.asc ? "work.ascending" : "work.descending") : label
         Accessible.onPressAction: sort()
         Keys.onReturnPressed: sort()
         Keys.onEnterPressed: sort()
@@ -328,6 +384,7 @@ FocusScope {
 
     Rectangle {
         id: header
+        visible: !root.sources
         anchors { top: scopeBar.bottom; topMargin: scopeBar.visible ? root.gap : 0; left: parent.left; right: parent.right }
         height: root.rowHeight
         color: Util.alpha(root.ink, 0.055)
@@ -341,14 +398,27 @@ FocusScope {
         }
     }
 
+    Loader {
+        id: sourceView
+        active: root.sources
+        visible: active
+        focus: active
+        anchors { top: scopeBar.bottom; bottom: parent.bottom; left: parent.left; right: parent.right }
+        sourceComponent: TaskSources {
+            session: root.session
+            resultsReady: root.resultsReady
+            onJump: key => root.showProcess(key)
+        }
+    }
     ListView {
         id: table
+        visible: !root.sources
         anchors { top: header.bottom; left: parent.left; right: parent.right }
         // Give the last visible row a complete hit target above the inspector.
         height: Math.max(0, Math.floor((inspector.y - y) / root.rowHeight) * root.rowHeight)
         snapMode: ListView.SnapToItem
         clip: true
-        focus: true
+        focus: !root.sources
         activeFocusOnTab: true
         keyNavigationEnabled: false
         boundsBehavior: Flickable.StopAtBounds
@@ -411,7 +481,13 @@ FocusScope {
             Accessible.selectable: true
             Accessible.expandable: !!itemRow.group
             Accessible.expanded: !!itemRow.group && root.query.expanded === itemRow.key
-            Accessible.description: itemRow.group ? inspector.processCount(itemRow.members) + ". " + root.strings.t("work.toggle") : ""
+            Accessible.description: [
+                itemRow.group ? inspector.processCount(itemRow.members) : itemRow.pid ? root.strings.t("work.pid") + " " + itemRow.pid : "",
+                root.strings.t("usage.cpu") + " " + Units.pretty(itemRow.cpu, "%"),
+                root.strings.t("usage.memory") + " " + Units.memory(itemRow.memory),
+                root.strings.t("usage.io") + " " + Units.friendly(itemRow.io, "B/s"),
+                itemRow.group ? root.strings.t("work.toggle") : ""
+            ].filter(value => !!value).join(". ")
             Accessible.onPressAction: root.pick(index, true)
             Row {
                 Cell {
@@ -491,6 +567,13 @@ FocusScope {
             }
             Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Util.alpha(root.ink, 0.07) }
             Rectangle { visible: lineItem.chosen; height: parent.height; width: Style.space(3); color: root.selectedInk }
+            Rectangle {
+                anchors { fill: parent; rightMargin: root.gap }
+                visible: lineItem.chosen && table.activeFocus
+                color: "transparent"
+                border.color: root.selectedInk
+                radius: Style.cornerRadius
+            }
             MouseArea {
                 id: hover
                 property string pressedKey
@@ -529,8 +612,17 @@ FocusScope {
         }
     }
 
+    Rectangle {
+        visible: table.visible && table.activeFocus && !root.selected
+        anchors.fill: table
+        color: "transparent"
+        border.color: root.accent
+        radius: Style.cornerRadius
+    }
+
     WorkInspector {
         id: inspector
+        visible: !root.sources
         anchors { left: parent.left; right: parent.right; bottom: pager.top }
         availableHeight: pager.y - header.y - header.height - root.rowHeight * (confirming ? 1 : 2)
         session: root.session
@@ -538,6 +630,7 @@ FocusScope {
         onHeightChanged: if (visible && root.followSelection) Qt.callLater(root.revealSelection)
         onReturnToList: table.forceActiveFocus()
         onToggle: root.pick(root.selection, true)
+        onShowRelated: key => root.showProcess(key)
         onShowOwner: key => {
             root.followSelection = true
             root.session.change({expanded:root.query.selected, selected:key})
@@ -549,7 +642,7 @@ FocusScope {
         id: pager
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
         spacing: root.gap * 2
-        visible: paging || continued
+        visible: !root.sources && (paging || continued)
         height: visible ? Math.max(Style.space(28), implicitHeight) : 0
         readonly property bool continued: !!root.result.parent && (!root.selected || !!root.selected.child)
         readonly property bool paging: root.offset > 0 || root.rows.length < root.count
