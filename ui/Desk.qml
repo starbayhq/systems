@@ -18,6 +18,7 @@ FocusScope {
     property string page: firstPage
     property string selected: ""
     property string returnTo: "overview"
+    property bool returnToReport: false
     property bool tuning: false
     readonly property alias session: engine
     readonly property int inset: C.Style.space(width < C.Style.space(500) ? 12 : 16)
@@ -56,6 +57,7 @@ FocusScope {
         }
         tuning = false
         page = where
+        if (where === "overview" || where === "insights") returnToReport = false
         if (where === "overview") selected = ""
         focusPage()
     }
@@ -69,6 +71,7 @@ FocusScope {
         }
     }
     function inspect(key) {
+        if (page === "insights") returnToReport = true
         selected = key
         go("detail")
     }
@@ -86,6 +89,11 @@ FocusScope {
         if (tuning) { toggleOptions(); return }
         if (detail.item?.cancelOverlay()) return
         if (page === "tasks" && jobs.item?.dismissInput()) return
+        if (page === "detail" && returnToReport) {
+            go("insights")
+            report.item?.restoreOrigin()
+            return
+        }
         if (summary && !standalone) dismiss()
         else go(page === "tasks" ? returnTo : "overview")
     }
@@ -125,12 +133,12 @@ FocusScope {
                 implicitHeight: implicitWidth
                 Horizon {
                     anchors.centerIn: parent
-                    visible: desk.summary
+                    visible: desk.summary && !desk.returnToReport
                     displaySize: C.Style.space(22)
                 }
                 Press {
                     anchors.fill: parent
-                    visible: !desk.summary
+                    visible: !desk.summary || desk.returnToReport
                     bordered: false
                     horizontalPadding: C.Style.space(3)
                     text: C.I18n.rightToLeft ? "→" : "←"
@@ -364,9 +372,9 @@ FocusScope {
                 id: report
                 Layout.fillHeight: true
                 Layout.fillWidth: true
-                visible: active
-                active: desk.page === "insights"
-                focus: active
+                visible: desk.page === "insights"
+                active: desk.page === "insights" || desk.returnToReport
+                focus: desk.page === "insights"
                 sourceComponent: Insights {
                     session: engine
                     onInspect: key => desk.inspect(key)
@@ -387,15 +395,30 @@ FocusScope {
         Rectangle {
             id: actions
             Layout.fillWidth: true
-            implicitHeight: C.Style.space(42)
+            implicitHeight: C.Style.space(42) + (notice.visible ? notice.implicitHeight + desk.gap : 0)
             color: Qt.alpha(C.Color.menu.text, .04)
             Rectangle {
                 width: parent.width
                 height: C.Style.spacing.hairline
                 color: Qt.alpha(C.Color.menu.text, .12)
             }
+            Ink {
+                id: notice
+                objectName: "status-notice"
+                anchors { left: parent.left; right: parent.right; top: parent.top;
+                    leftMargin: desk.inset; rightMargin: desk.inset; topMargin: desk.gap }
+                text: engine.notice ? desk.strings.t(engine.notice) : ""
+                visible: !!text
+                maximumLineCount: 5
+                wrapMode: Text.Wrap
+                font.pixelSize: C.Style.font.bodySmall
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
+                onTextChanged: if (notice.text) Accessible.announce(notice.text)
+            }
             RowLayout {
-                anchors.fill: parent
+                anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+                height: C.Style.space(42)
                 anchors.leftMargin: desk.inset
                 anchors.rightMargin: desk.inset
                 spacing: C.Style.space(4)
@@ -407,16 +430,16 @@ FocusScope {
                     Layout.rightMargin: C.Style.space(4)
                 }
                 Ink {
-                    text: engine.notice ? desk.strings.t(engine.notice)
-                        : engine.failed || !engine.meters.length ? ""
+                    text: engine.failed || !engine.meters.length ? ""
                         : engine.paused && engine.points.length ? desk.strings.t("lastRead").arg(
                             Qt.formatTime(new Date(engine.points[engine.points.length - 1].time), "hh:mm:ss"))
+                        : engine.trendSpan ? desk.strings.t("trends.title") + " · " + desk.strings.t("trends." + engine.trendSpan)
                         : desk.small && desk.uptime ? desk.uptime
                         : desk.strings.t("every").arg(Units.pretty(engine.intervalMs / 1000, "s"))
                           + (desk.uptime && desk.width >= C.Style.space(845) ? "    " + desk.uptime : "")
                     Layout.fillWidth: true
                     font.pixelSize: C.Style.font.bodySmall
-                    opacity: engine.notice || engine.paused ? 1 : .74
+                    opacity: engine.paused ? 1 : .8
                 }
                 Repeater {
                     model: ["overview", "tasks", "insights"]

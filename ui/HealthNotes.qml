@@ -19,7 +19,7 @@ ColumnLayout {
         (all || (issue.target === channel && issue.reason !== "drive"))
         && !["oomKill", "max", "high", "throttled"].includes(issue.reason))
     readonly property color warning: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.warning)
-    signal inspect(string key)
+    signal inspect(string key, var origin)
     signal reveal(Item item)
     visible: enabled && (issues.length > 0 || (all && (!health?.issues?.length || (expanded && !!health?.missing?.length))))
     Layout.fillWidth: true
@@ -52,7 +52,7 @@ ColumnLayout {
             target: notes.all ? issue?.target ?? "" : ""
             description: title.text + " " + advice.text + " " + proof.text + " " + task.text
             stripe: Qt.alpha(notes.warning, .06)
-            onFollow: key => notes.inspect(key)
+            onFollow: key => notes.inspect(key, item)
             onActiveFocusChanged: if (activeFocus) notes.reveal(item)
             Rectangle {
                 width: C.Style.space(2)

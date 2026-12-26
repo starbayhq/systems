@@ -87,6 +87,19 @@ class InstrumentsTest(unittest.TestCase):
         self.assertEqual(len(items), len(result))
         return result
 
+    @patch("engine.instruments.time.sleep")
+    @patch("engine.video.CDLL")
+    def test_nvidia_history_skips_extra_driver_queries(self, loader, wait):
+        driver = loader.return_value = Driver()
+        self.gpu("0000:03:00.0", "0x10de", "nvidia")
+        with patch.object(driver, "nvmlDeviceGetName") as name, patch.object(driver, "nvmlDeviceGetPowerUsage") as power, \
+                patch("engine.instruments._display_count") as displays, patch("engine.video.extra") as extra:
+            gpu, = (row for row in self.monitor.history_sample() if row["kind"] == "gpu")
+            self.assertEqual(gpu["value"], 0)
+            self.assertEqual(facts(gpu), {"Temperature": (46, "°C")})
+            for query in (name, power, displays, extra):
+                query.assert_not_called()
+
     def test_absent_data(self):
         items = self.sample(0)
         self.assertEqual(set(items), {"cpu", "memory", "disk", "network"})
@@ -233,6 +246,28 @@ class InstrumentsTest(unittest.TestCase):
             count.assert_not_called()
         self.write(device / "power/runtime_status", "active")
         self.assertEqual(self.sample(91)[key]["displays"], 1)
+
+    @patch("engine.video.CDLL")
+    def test_resume_releases_driver_and_resets_rates_but_keeps_drive_worker(self, loader):
+        driver = loader.return_value = Driver()
+        self.gpu("0000:05:00.0", "0x10de", "nvidia")
+        self.write("proc/stat", "cpu 10 0 0 30")
+        self.write("proc/net/dev", "eth0: 100 0 0 0 0 0 0 0 200")
+        self.sample(1)
+        self.assertEqual(driver.closed, 0)
+        reports = self.monitor.drive_health
+        self.monitor.reset()
+        self.assertIs(self.monitor.drive_health, reports)
+        self.assertFalse(reports._stop.is_set())
+        self.assertEqual(driver.closed, 1)
+        self.write("proc/stat", "cpu 15 0 0 45")
+        self.write("proc/net/dev", "eth0: 300 0 0 0 0 0 0 0 500")
+        readings = self.sample(10)
+        self.assertIsNone(readings["cpu"]["value"])
+        self.assertIsNone(readings["network"]["value"])
+        self.assertIsNone(readings["network"]["seconds"])
+        self.monitor.close()
+        self.assertTrue(reports._stop.is_set())
 
     @patch("engine.video.CDLL")
     def test_nvidia(self, loader):

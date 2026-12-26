@@ -96,6 +96,26 @@ def _blank(status="unavailable"):
                 badSectors=None, pending=None, warnings=[])
 
 
+def _fresh(report, wall):
+    return report["updated"] is not None and -5 <= wall - report["updated"] <= _FRESH
+
+
+def _alert(report, wall):
+    return report["status"] in ("warning", "failing") and _fresh(report, wall)
+
+
+def _supersedes_alert(report, saved, wall):
+    if not _fresh(report, wall) or report["status"] == "unavailable":
+        return False
+    if report["status"] == "ok":
+        # A sleeping ATA drive can omit its attributes. A missing count
+        # cannot establish that previously pending sectors were resolved.
+        if saved["pending"] and report["pending"] is None and report["badSectors"] != 0:
+            return False
+        return report["updated"] > saved["updated"]
+    return report["updated"] >= saved["updated"]
+
+
 def _number(value, maximum=2**53 - 1):
     return value if type(value) is int and 0 <= value <= maximum else None
 
@@ -232,21 +252,32 @@ class DriveHealth:
         self._stop.set()
         self._cache.clear()
 
+    def _finish(self, wall):
+        for key in self._pending:
+            report = self._results.get(key) or _blank()
+            if key in self._cache:
+                saved = self._cache[key][1]
+                # A timeout, missing attributes or an older snapshot cannot
+                # clear a warning. Keep its original SMART timestamp.
+                if _alert(saved, wall) and not _supersedes_alert(report, saved, wall):
+                    report = saved
+            self._cache[key] = self._started, report
+        self._worker = None
+
     def sample(self, now, devices, *, refresh=True):
+        wall = time.time()
         if self._worker and not self._worker.is_alive():
-            for key in self._pending:
-                self._cache[key] = self._started, self._results.get(key, _blank())
-            self._worker = None
+            self._finish(wall)
         # Keep fresh warnings visible in Overview without starting any work
         # or even looking up device identities in the ordinary quiet case.
-        if not refresh and not any(row["status"] in ("warning", "failing")
-                                   for _, row in self._cache.values()):
+        if not refresh and not any(_alert(row, wall) for _, row in self._cache.values()):
             return devices
         keys = [_identity(self._root, device) for device in devices]
         # Preserve input order so the primary disk gets the first chance within
         # the batch budget. Keep a valid report on screen during a refresh.
         current = dict.fromkeys(key for key in keys if key)
-        self._cache = {k: v for k, v in self._cache.items() if k in current and 0 <= now - v[0] < _CACHE + _BUDGET}
+        self._cache = {k: v for k, v in self._cache.items() if k in current
+                       and (0 <= now - v[0] < _CACHE + _BUDGET or _alert(v[1], wall))}
         due = [key for key in current if key not in self._cache or now - self._cache[key][0] >= _CACHE]
         if refresh and not self._worker and not self._stop.is_set() and due:
             self._pending = due
@@ -255,15 +286,13 @@ class DriveHealth:
             try:
                 self._worker.start()
             except RuntimeError:
-                self._worker = None
-                self._cache.update((key, (now, _blank())) for key in due)
-        wall = time.time()
+                self._finish(wall)
         rows = []
         for key, device in zip(keys, devices):
             if key in self._cache:
                 saved = self._cache[key][1]
                 health = dict(saved, warnings=saved["warnings"].copy())
-                if health["updated"] and not -5 <= wall - health["updated"] <= _FRESH:
+                if health["updated"] and not _fresh(health, wall):
                     health.update(status="stale", stale=True)
             else:
                 checking = key and self._worker and now - self._started <= _BUDGET

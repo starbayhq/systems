@@ -282,6 +282,69 @@ class TrendsTest(unittest.TestCase):
         self.assertTrue(store.enabled())
         self.assertEqual(self.report(store, 2)[-1]["count"], 1)
 
+    def blocked_change(self, store, revision, **change):
+        # A shared reader lets the writer stage changes but blocks COMMIT.
+        # Create the empty, disabled database first for the first-enable case.
+        with store._store(create=True) as db, closing(sqlite3.connect(self.path)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT * FROM settings").fetchall()
+            statements = []
+            db.set_trace_callback(statements.append)
+            try:
+                result = store.sample([meter(99, 80)], 2, WALL + 2, key="cpu", span=HOUR,
+                                      expected_revision=revision, **change)
+            finally:
+                db.set_trace_callback(None)
+            self.assertIn("COMMIT", statements)
+            self.assertFalse(result["available"])
+            self.assertFalse(result["cleared"])
+            self.assertIsNone(result["recording"])
+
+    def test_blocked_first_enable_never_saves_unapproved_readings(self):
+        store = self.store()
+        self.blocked_change(store, "", recording=True)
+        self.assertFalse(store.enabled())
+        self.assertEqual(self.report(store, 3, meters=[meter(77)])[-1]["count"], 0)
+        self.assertTrue(store.sample([meter(8)], 4, WALL + 4, recording=True, expected_revision="")["recording"])
+        store.close()
+        row = self.report(self.store(), 5)[-1]
+        self.assertEqual((row["count"], row["peak"], row["tempCount"]), (1, 8, 0))
+
+    def test_blocked_clear_or_disable_keeps_prior_pending_readings_until_retry(self):
+        for change in (dict(clear=True), dict(recording=False)):
+            with self.subTest(change=change):
+                self.path = self.path.with_name("clear.sqlite3" if "clear" in change else "disable.sqlite3")
+                store = self.store()
+                revision = store.sample([meter(10)], 0, WALL, recording=True)["revision"]
+                store.sample([meter(90, 66)], 1, WALL + 1)
+                self.blocked_change(store, revision, **change)
+                self.assertTrue(store.enabled())
+                row = self.report(store, 3)[-1]
+                self.assertEqual((row["count"], row["peak"], row["tempPeak"]), (2, 90, 66))
+                result = store.sample([], 4, WALL + 4, expected_revision=revision, **change)
+                self.assertIs(result["recording"], False)
+                self.assertEqual(result["cleared"], "clear" in change)
+                store.close()
+                saved = self.report(self.store(), 5)[-1]
+                if "clear" in change:
+                    self.assertEqual((saved["count"], saved["tempCount"]), (0, 0))
+                else:
+                    self.assertEqual(saved, row)
+
+    def test_external_clear_revokes_pending_after_a_blocked_change(self):
+        panel, window = self.store(), self.store()
+        revision = panel.sample([meter(10)], 0, WALL, recording=True)["revision"]
+        panel.sample([meter(90)], 1, WALL + 1)
+        self.blocked_change(panel, revision, recording=False)
+        self.assertTrue(window.sample([], 3, WALL + 3, clear=True)["cleared"])
+        window.sample([meter(12)], 4, WALL + 4, recording=True)
+        retry = panel.sample([], 5, WALL + 5, expected_revision=revision, recording=False)
+        self.assertTrue(retry["conflict"])
+        self.assertTrue(retry["recording"])
+        panel.close()
+        row = self.report(window, 6)[-1]
+        self.assertEqual((row["count"], row["peak"]), (1, 12))
+
     def test_bad_or_future_state_is_not_overwritten(self):
         self.path.parent.mkdir(mode=0o700)
         self.path.write_bytes(b"unknown")

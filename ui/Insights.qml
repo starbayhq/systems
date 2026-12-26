@@ -31,6 +31,7 @@ Flickable {
         readings = dataNow ? readings + 1 : 0
         lastReading = Date.now()
         if (readings === 1) firstReading = lastReading
+        if (followingWarning) positionWarning.restart()
     }
     readonly property var started: {
         // Prefer Linux's timestamp over the rounded uptime. The latter can
@@ -54,13 +55,72 @@ Flickable {
     ScrollEdge { id: edge; viewport: report }
     Controls.ScrollBar.vertical: Controls.ScrollBar {
         policy: report.contentHeight > report.height ? Controls.ScrollBar.AlwaysOn : Controls.ScrollBar.AlwaysOff
+        onPressedChanged: if (pressed) report.followingWarning = false
     }
-    function scroll(n) { contentY = Math.max(0, Math.min(contentHeight - height, contentY + n)) }
+    function scroll(n, manual = true) {
+        if (manual) followingWarning = false
+        contentY = Math.max(0, Math.min(contentHeight - height, contentY + n))
+    }
     function reveal(item) {
         const top = item.mapToItem(stack, 0, 0).y
-        if (top < contentY) scroll(top - contentY)
+        if (top < contentY) scroll(top - contentY, false)
         else if (top + item.height > contentY + height - edge.height)
-            scroll(top + item.height - contentY - height + edge.height)
+            scroll(top + item.height - contentY - height + edge.height, false)
+    }
+
+    // Several warnings can open Storage. Remember the actual warning and
+    // its position, not the delegate index or a copy of the old readings.
+    property var originWarning: null
+    property bool followingWarning: false
+    property Item warningFocus
+    function openWarning(key, row) {
+        followingWarning = false
+        warningFocus = null
+        cancelFlick()
+        originWarning = row?.issue ? {key, reason:row.issue.reason, name:row.issue.name,
+            scroll:contentY, offset:row.mapToItem(stack, 0, 0).y - contentY} : null
+        inspect(key)
+    }
+    function restoreOrigin() {
+        if (!originWarning) return
+        followingWarning = true
+        warningFocus = report
+        positionWarning.restart()
+    }
+    onMovementStarted: followingWarning = false
+    onContentHeightChanged: if (followingWarning) positionWarning.restart()
+    Connections {
+        target: report.followingWarning ? report.warningFocus : null
+        function onYChanged() { positionWarning.restart() }
+    }
+    Timer {
+        id: positionWarning
+        interval: 0
+        onTriggered: report.placeWarning()
+    }
+    function placeWarning() {
+        if (!followingWarning || !visible) return
+        // Don't take focus back after Tab or another deliberate selection.
+        if (warningFocus?.visible && !warningFocus.focus) {
+            followingWarning = false
+            return
+        }
+        const origin = originWarning
+        let row = null
+        for (const child of notes.children) {
+            if (child instanceof JumpRow && child.visible && child.target === origin.key
+                && child.issue?.reason === origin.reason && child.issue.name === origin.name) {
+                row = child
+                break
+            }
+        }
+        // A disappearing alert must not leave Enter pointed at its replacement.
+        warningFocus = row || report
+        if (!warningFocus.focus) warningFocus.forceActiveFocus()
+        const maxOffset = Math.max(0, height - edge.height - (row?.height || 0))
+        const y = row ? row.mapToItem(stack, 0, 0).y - Math.min(origin.offset, maxOffset) : origin.scroll
+        scroll(y - contentY, false)
+        if (!row && dataNow) followingWarning = false
     }
     Keys.onDownPressed: scroll(C.Style.space(46))
     Keys.onUpPressed: scroll(-C.Style.space(46))
@@ -299,10 +359,12 @@ Flickable {
                 }
             }
             HealthNotes {
+                id: notes
                 session: report.session
                 expanded: report.expanded
-                onInspect: key => report.inspect(key)
+                onInspect: (key, row) => report.openWarning(key, row)
                 onReveal: item => report.reveal(item)
+                onIssuesChanged: if (report.followingWarning) positionWarning.restart()
             }
             Ui.PanelSectionHeader {
                 visible: report.recent.length > 0 || report.expanded

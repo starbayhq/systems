@@ -21,9 +21,11 @@ FocusScope {
     readonly property string search: (session.query.search || "").trim().toLowerCase()
     readonly property var rows: {
         const items = (startup ? report?.entries : report?.rows) || []
-        if (!search) return items
+        // Service names and unit identifiers are normalized and searched
+        // before the top-32 limit. Only the static sign-in list is local.
+        if (!startup || !search) return items
         return items.filter(item => {
-            const fields = startup ? [item.name, item.source, sourceName(item.source)] : [item.name, item.unit]
+            const fields = [item.name, item.source, sourceName(item.source)]
             return fields.some(field => (field || "").toLowerCase().includes(search))
         })
     }

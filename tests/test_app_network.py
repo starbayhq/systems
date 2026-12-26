@@ -125,6 +125,15 @@ class AppNetworkTest(unittest.TestCase):
         self.snapshot.return_value = ({i: net._Counts(*counts) for i, counts in readings.items()}, partial)
         return self.network.sample(now, windows)
 
+    def test_partial_baseline_marks_only_the_dependent_interval(self):
+        complete = {3: net._Counts(77, 100, 200)}
+        self.snapshot.side_effect = [({}, True), (complete, False), (complete, False)]
+        self.assertTrue(self.network.sample(1)["warming"])
+        self.assertTrue(self.network.sample(2)["partial"])
+        self.assertFalse(self.network.sample(3)["partial"])
+        self.network.clear()
+        self.assertFalse(self.network._partial)
+
     def test_warmup_idle_new_flows_reset_and_unavailable_do_not_scan(self):
         with patch.object(net, "_find") as scan:
             initial = {1: (6, 80, 30)}

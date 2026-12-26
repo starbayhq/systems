@@ -1,5 +1,9 @@
 # Systems for Deck
 
+## 0.1.7 · 26 December 2026
+
+History keeps graph readings in view during keyboard navigation. Selected resource labels, chart peaks and task focus are easier to see. Back returns to the warning you followed in Insights, and longer messages have room to wrap.
+
 ## 0.1.6 · 26 December 2026
 
 Tasks now shows which processes started others, which background services are busiest and what is configured to start at sign-in. Jump from a service or related process to its exact entry. Startup is a read-only view and never runs a command.

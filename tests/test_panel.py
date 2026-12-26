@@ -108,10 +108,12 @@ class PanelTests(unittest.TestCase):
                 self.assertNotIn("networkApps", self.panel.reply(request | extra))
             counter.assert_not_called()
             counter.return_value.sample.return_value = dict(warming=True)
-            for i in range(2):
-                result = self.panel.reply(request)
+            for start in (10, 12):
+                with patch.object(monitor.time, "monotonic", side_effect=[start, start + .3]):
+                    result = self.panel.reply(request)
                 self.assertTrue(result["networkApps"]["warming"])
-                counter.return_value.sample.assert_called_with(result["at"], request["windows"])
+                self.assertEqual(result["at"], start)
+                counter.return_value.sample.assert_called_with(start + .3, request["windows"])
             self.assertEqual(counter.call_count, 1)
             self.panel.reply(request | dict(networkCycle=3))
             self.assertEqual(counter.call_count, 2)
@@ -158,7 +160,10 @@ class PanelTests(unittest.TestCase):
             self.assertFalse(panel.reply(request | change)["trends"]["recording"])
         self.assertFalse((root / "systems/trends").exists())
         self.assertNotIn("trends", self.panel.reply(request))
-        enabled = panel.reply(request)["trends"]
+        wall = monitor.time.time()
+        with patch.object(monitor.time, "time", return_value=wall):
+            enabled = panel.reply(request)["trends"]
+        self.assertEqual(enabled["history"]["sampledAt"], wall)
         self.assertTrue(enabled["recording"])
         self.assertEqual(enabled["history"]["rows"][-1]["average"], 25)
         self.assertIsNone(panel.reply(dict(seq=2))["trends"]["history"])
@@ -268,11 +273,13 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(meter["history"]["total"], [0, 0])
         self.assertFalse(meter["recording"])
 
-    def test_restart_clears_baselines_and_releases_driver(self):
+    def test_restart_resets_baselines_without_closing_the_drive_cache(self):
         self.panel.reply({"seq": 1, "query": {}})
         self.panel.reply({"seq": 2, "op": "restart"})
         self.work.clear.assert_called_once()
-        self.devices.close.assert_called_once()
+        self.devices.reset.assert_called_once()
+        self.devices.close.assert_not_called()
+        self.assertIs(self.panel.devices, self.devices)
         self.assertFalse(self.panel.listing)
 
     def test_card_processes_only_for_the_expanded_card(self):

@@ -168,7 +168,9 @@ Item {
                 dispatch("tick")
                 return
             }
-            edit.interval = "search" in patch ? 95 : 0
+            // Only actual filter typing needs a debounce. A navigation
+            // request can clear the filter and select an exact task at once.
+            edit.interval = "search" in patch && !patch.mode && !patch.selected ? 95 : 0
             edit.restart()
         }
     }
@@ -221,7 +223,7 @@ Item {
         const snapshot = resource?.history
         if (snapshot && snapshot.key === detailKey && snapshot.span === trendSpan) {
             trendData = snapshot
-            trendReadAt = Date.now()
+            trendReadAt = Number.isFinite(snapshot.sampledAt) ? snapshot.sampledAt * 1000 : Date.now()
         }
         if (showGpuApps && packet.gpuReport?.key === detailKey) gpuReport = packet.gpuReport
         if (networkAppsEnabled && networkTicket === packet.seq && detailKey === "network")
@@ -284,7 +286,9 @@ Item {
             payload.historyDay = networkHistory.day
         if (listing) {
             const usesWindows = !["services", "startup"].includes(query.mode)
-            if (op !== "view") lastWindows = usesWindows ? windows() : []
+            // Keep local hints for returning from Services while frozen.
+            // Neither auxiliary view receives any window data.
+            if (op !== "view") lastWindows = query.mode === "startup" ? [] : windows()
             payload.query = Object.assign({}, query, {windows:usesWindows ? lastWindows : [], frozen:paused})
         } else if (networkAppsEnabled && detailKey === "network" && !inspecting) {
             payload.networkApps = true
@@ -431,7 +435,7 @@ Item {
     Timer { id: tick; onTriggered: model.dispatch("tick") }
     Timer { id: edit; onTriggered: model.dispatch("view") }
     Timer { id: deadline; interval: 6000; onTriggered: model.fault() }
-    Timer { id: clearNotice; interval: 3800; onTriggered: model.notice = "" }
+    Timer { id: clearNotice; interval: 7500; onTriggered: model.notice = "" }
     Process {
         id: source
         command: ["/usr/bin/python3", "-IBS", decodeURIComponent(Qt.resolvedUrl("../monitor.py").toString().slice(7)), "--bar"]

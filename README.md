@@ -16,7 +16,7 @@
 
 ## Try it
 
-[Install Systems 0.1.6](INSTALL.md) on Omarchy. Open Hatchway or the Omarchy launcher and type **Systems**. You can also search for **system monitor**, **activity monitor** or **task manager**. Click the wave in the bar for Overview or right-click it for Tasks.
+[Install Systems 0.1.7](INSTALL.md) on Omarchy. Open Hatchway or the Omarchy launcher and type **Systems**. You can also search for **system monitor**, **activity monitor** or **task manager**. Click the wave in the bar for Overview or right-click it for Tasks.
 
 Choose **Open window** in the panel or press **Ctrl+O** to open or focus the desktop app. The two views have their own graphs and selections and share one network history. Open **···** to see the running version. Both views follow your shell theme.
 

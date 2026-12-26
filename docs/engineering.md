@@ -52,7 +52,7 @@ Services groups processes by the closest systemd service in the control group pa
 
 [DriveHealth](../engine/drive_health.py) reads existing UDisks2 SMART reports on Storage and Insights. A background thread gives each call up to 250 ms and each batch a three-second deadline. These checks never start the service, ask for permission, enable SMART, start a test or request an update. Additional attributes are requested only for active devices. A Linux temperature reading may be available for an active NVMe controller even without SMART data.
 
-Reports are cached in memory for two minutes per device name, capacity and Linux disk sequence. A report over 15 minutes old is shown with its timestamp. Recent active warnings also appear in System Health. A historical error count or estimated endurance of 100% alone does not trigger a critical warning. Counters vary by controller. Drive serial numbers stay out of the UI and saved history.
+Storage and Insights check for new reports every two minutes. The in-memory cache matches device name, capacity and Linux disk sequence. If a refresh fails, System Health keeps an active warning until a newer report replaces it, the drive changes or the original report is more than 15 minutes old. Older reports on Storage show their timestamp. A historical error count or estimated endurance of 100% alone does not trigger a critical warning. Counters vary by controller. Drive serial numbers stay out of the UI and saved history.
 
 ## Live app speeds
 
@@ -133,8 +133,8 @@ Use [the installation guide](../INSTALL.md) to test the bar and desktop from the
 
 ```sh
 mkdir -p dist
-/usr/bin/python3 -IBS tools/release.py dist/0.1.6
-(cd dist/0.1.6 && sha256sum --check SHA256SUMS)
+/usr/bin/python3 -IBS tools/release.py dist/0.1.7
+(cd dist/0.1.7 && sha256sum --check SHA256SUMS)
 ```
 
 The tool takes one committed tree and creates the source archive, an Omarchy bundle with the packaged widget and desktop installer, and SHA256SUMS. It omits Git metadata and normalizes archive timestamps and ownership. Extract each archive in a private folder. Rebuild from source and compare the result with the packaged widget. Validate the manifest and install the bundle into a disposable XDG data directory before updating a live installation. Checksums detect changed files. Publishing and signing are separate steps.

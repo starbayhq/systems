@@ -77,6 +77,50 @@ class WorkloadTests(unittest.TestCase):
         self.assertIsNone(child["relations"]["parent"])
         self.assertNotIn("Parent PID", [row[0] for row in child["facts"]])
 
+    def test_scope_limits_window_ancestry_and_app_aliases_before_search(self):
+        self.task(20, "outside", start=1, group="/other/app-editor-20.scope")
+        self.task(21, "worker", start=2, parent=20, group="/chosen/app-editor-21.scope")
+        self.task(22, "helper", start=3, group="/chosen/app-editor-22.scope")
+        windows = [dict(pid=20, app="HiddenApp", title="Private draft", workspace="7")]
+        query = dict(mode="processes", scope="/chosen", windows=windows, selected="21:2")
+        report = self.jobs.poll(1, query)
+        self.assertEqual({row["pid"] for row in report["rows"]}, {21, 22})
+        self.assertIsNone(report["detail"]["relations"]["parent"])
+        for row in report["rows"]:
+            self.assertEqual((row["windowPid"], row["title"], row["workspace"]), (None, "", ""))
+        self.assertEqual(self.jobs.view(dict(query, search="Private draft"))["count"], 0)
+        group, = self.jobs.view(dict(query, mode="apps"))["rows"]
+        self.assertEqual((group["key"], group["members"], group["windowPid"]), ("app:1000:editor", 2, None))
+        # Dropping the scope restores ordinary window attribution in the same snapshot.
+        full = self.jobs.view(dict(query, scope=""))["detail"]
+        self.assertEqual((full["windowPid"], full["title"], full["workspace"]), (20, "Private draft", "7"))
+
+    def test_mine_and_scoped_views_keep_protected_tasks_and_exclude_mixed_uids(self):
+        path = "/user.slice/monitor.service"
+        self.task(24, "launcher", start=1, group=path)
+        self.task(999, "monitor", start=2, parent=24, group=path + "/worker")
+        mixed = self.task(25, "mixed", start=3, parent=24, group=path)
+        (mixed / "status").write_text("Pid: 25\nUid: 1000 0 0 0\n")
+        self.task(26, "foreign", uid=1001, start=4, parent=24, group=path)
+        self.assertEqual(self.jobs.poll(1, dict(mode="processes"))["count"], 4)
+        windows = [dict(pid=24, app="Launcher")]
+        for options in (dict(mine=True), dict(scope=path)):
+            with self.subTest(options=options):
+                report = self.jobs.view(dict(options, mode="processes", selected="24:1"))
+                self.assertEqual({row["pid"] for row in report["rows"]}, {24, 999})
+                self.assertEqual([r["pid"] for r in report["detail"]["relations"]["children"]], [999])
+                for row in report["rows"]:
+                    self.assertFalse(row["canEnd"])
+                    self.assertEqual(self.jobs.signal(row["key"], False), "denied")
+                service, = self.jobs.view(dict(options, mode="services"))["services"]["rows"]
+                self.assertEqual(service["members"], 2)
+                apps = dict(options, mode="apps", windows=windows)
+                app, = self.jobs.view(apps)["rows"]
+                self.assertEqual(app["members"], 2)
+                self.assertEqual(self.jobs.view(dict(apps, selected=app["key"]))["detail"]["windowOwners"], [])
+        self.open_pid.assert_not_called()
+        self.send.assert_not_called()
+
     def test_startup_avoids_process_scan_and_drops_previous_action(self):
         self.task(20, start=1)
         self.jobs.poll(1, dict(mode="processes", selected="20:1"))

@@ -231,16 +231,18 @@ class Trends:
         except _ERRORS:
             return False
 
-    def _observe(self, meters, minute, second):
+    def _observe(self, pending, meters, minute, second):
         # Keep even a succession of failed commits to two minutes of pending
         # readings. A sleep between two measurements must not drop the first.
-        if minute != self._published and self._pending:
-            minutes = {k[0] for k in self._pending}
+        if minute != self._published and pending:
+            minutes = {k[0] for k in pending}
             if minute not in minutes and len(minutes) > 1:
                 newest = max(minutes)
-                self._pending = {k: v for k, v in self._pending.items() if k[0] == newest}
+                for key in list(pending):
+                    if key[0] != newest:
+                        del pending[key]
         for meter, thermal, value in _values(meters):
-            readings = self._pending.setdefault((minute, meter, thermal), {})
+            readings = pending.setdefault((minute, meter, thermal), {})
             readings.setdefault(second, value)
 
     def sample(self, meters, now, wall, *, key="", span=0, recording=None, clear=False, expected_revision=None):
@@ -267,6 +269,7 @@ class Trends:
                     if revision != self._revision:
                         self._pending.clear()
                         self._revision = revision
+                        self._published = None
                         due = True
                     # Compare inside the same transaction that would change
                     # consent. A stale Clear cannot erase a newer recording.
@@ -274,6 +277,7 @@ class Trends:
                         return dict(available=True, recording=enabled, revision=revision,
                                     cleared=False, conflict=True,
                                     history=_history(db, self._pending, key, span, minute))
+                    pending = self._pending
                     if clear or (recording is not None and recording != enabled):
                         if clear:
                             db.execute("DELETE FROM readings")
@@ -283,15 +287,18 @@ class Trends:
                         since = wall if enabled else 0
                         revision = os.urandom(12).hex()
                         db.execute("UPDATE settings SET enabled=?, revision=?, since=?", (enabled, revision, since))
-                        self._pending.clear()
+                        # Stage this revision on its own until COMMIT succeeds.
+                        # A rollback keeps previous readings and must discard
+                        # any first sample whose opt-in did not take effect.
+                        pending = {}
                         due = True
                     if enabled and wall >= since:
-                        self._observe(meters, minute, int(wall) % 60)
-                    if due and self._pending:
-                        _publish(db, self._pending, minute)
-                    history = _history(db, self._pending, key, span, minute)
+                        self._observe(pending, meters, minute, int(wall) % 60)
+                    if enabled and due and pending:
+                        _publish(db, pending, minute)
+                    history = _history(db, pending, key, span, minute)
                 if due:
-                    self._published = minute if self._pending or not enabled else None
+                    self._published = minute if pending or not enabled else None
                     self._pending.clear()
                 self._revision = revision
                 return dict(available=True, recording=enabled, revision=revision,

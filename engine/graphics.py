@@ -14,8 +14,7 @@ def _reasons(query, kind):
             return mask.value if mask.value != c_ulonglong(-1).value else None
 
 
-def extra(query):
-    """Read independent sensors, omitting unsupported or invalid measurements."""
+def utilization(query):
     result = {}
     usage = _Utilization()
     if query("UtilizationRates", byref(usage)):
@@ -24,6 +23,12 @@ def extra(query):
         # Fraction of sample time with device memory reads or writes.
         if usage.memory <= 100:
             result["memoryActivity"] = usage.memory
+    return result
+
+
+def extra(query):
+    """Read independent sensors, omitting unsupported or invalid measurements."""
+    result = utilization(query)
 
     for key, method in (("encoder", "EncoderUtilization"), ("decoder", "DecoderUtilization")):
         percent, period_us = c_uint(), c_uint()

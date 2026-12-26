@@ -115,6 +115,57 @@ class Readings(unittest.TestCase):
         result["warnings"].clear()
         self.assertEqual(self.sample(5)["warnings"], ["degraded", "other"])
 
+    def test_overview_keeps_warning_until_report_expires_by_wall_time(self):
+        self.bus.props["SmartCriticalWarning"] = ["spare"]
+        self.assertEqual(self.ready()["status"], "failing")
+        self.wall.return_value = 10900
+        row, = self.sensor.sample(500, self.devices, refresh=False)
+        self.assertEqual(row["health"]["status"], "failing")
+        # A suspend can advance wall time without advancing the refresh timer.
+        self.wall.return_value = 10901
+        row, = self.sensor.sample(500, self.devices, refresh=False)
+        self.assertNotIn("health", row)
+        self.factory.assert_called_once()
+
+    def test_inconclusive_refresh_keeps_warning_without_hot_polling(self):
+        self.bus.props["SmartCriticalWarning"] = ["spare"]
+        original = self.ready()
+        self.assertEqual(original["status"], "failing")
+        self.bus.props["SmartCriticalWarning"] = None
+        self.wall.return_value = 10150
+        self.assertEqual(self.ready(150), original)
+        self.assertEqual(self.sample(269), original)
+        self.assertEqual(self.factory.call_count, 2)
+        self.bus.props["SmartCriticalWarning"] = []
+        self.assertEqual(self.ready(270), original)  # Same SMART timestamp.
+        self.bus.props["SmartUpdated"] = 10400
+        self.wall.return_value = 10400
+        self.assertEqual(self.ready(400)["status"], "ok")
+        self.assertNotIn("health", self.sensor.sample(402, self.devices, refresh=False)[0])
+
+    def test_unavailable_service_and_worker_do_not_clear_or_extend_warning(self):
+        self.bus.props["SmartCriticalWarning"] = ["degraded"]
+        original = self.ready()
+        with patch.object(health.Thread, "start", side_effect=RuntimeError):
+            self.assertEqual(self.sample(145), original)
+        self.factory.side_effect = OSError()
+        self.assertEqual(self.ready(280), original)
+        self.wall.return_value = 10901
+        self.assertEqual(self.sample(281)["status"], "stale")
+        self.write("diskseq", 9)
+        self.assertEqual(self.ready(282)["status"], "unavailable")
+
+    def test_sleep_does_not_clear_an_ata_pending_sector_warning(self):
+        self.select("sdb")
+        self.bus.attributes.return_value = [[197, "current-pending-sector", 0, 1, 2, 3, 2, 3, {}]]
+        original = self.ready()
+        self.assertEqual(original["status"], "warning")
+        self.write("device/power/runtime_status", "suspended")
+        self.wall.return_value = self.bus.props["SmartUpdated"] = 10160
+        self.assertEqual(self.ready(160), original)
+        self.bus.props["SmartNumBadSectors"] = 0
+        self.assertEqual(self.ready(300)["status"], "ok")
+
     def test_missing_or_invalid_values_never_imply_zero_or_good_health(self):
         self.bus.props.update(SmartCriticalWarning=None, SmartPowerOnHours=0)
         self.bus.attributes.return_value = dict(percent_used=256, media_errors=True, unsafe_shutdowns=-1)

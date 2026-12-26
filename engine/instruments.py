@@ -245,16 +245,21 @@ class Instruments:
                  pci_ids=Path("/usr/share/hwdata/pci.ids")):
         self.proc, self.sys = proc, sys
         self._pci_ids = pci_ids
+        self.drive_health = DriveHealth(sys=sys)
+        self._nvidia = Nvidia()
+        self.reset()
+
+    def reset(self):
+        """Reset live rate baselines on resume, retaining passive drive reports."""
+        self._nvidia.close()
         self._last = None
         self._ticks, self._disk, self._net = {}, {}, {}
         self._refresh = None
         self._names = {}
         self._selected_gpu = None
-        self._nvidia = Nvidia()
-        self.storage = Storage(proc, sys)
-        self.volumes = Volumes(proc, sys=sys)
-        self.drive_health = DriveHealth(sys=sys)
-        self.network = Network(proc, sys)
+        self.storage = Storage(self.proc, self.sys)
+        self.volumes = Volumes(self.proc, sys=self.sys)
+        self.network = Network(self.proc, self.sys)
 
     def close(self):
         self._selected_gpu = None
@@ -365,9 +370,20 @@ class Instruments:
         for address, device in self._devices.items():
             if _text(device / "power/runtime_status") not in ("active", "unsupported"):
                 continue
-            # Avoid querying display outputs while the dashboard is closed.
-            self._displays[address] = None
-            result.append(self._gpu(address, device, fan=False))
+            # No display, name, power, fan, memory or clock queries here.
+            metrics = {}
+            if (_PCI_ADDRESS.fullmatch(address) and _text(device / "vendor") == "0x10de"
+                    and _driver(device) == "nvidia"):
+                metrics = self._nvidia.read(address, history=True)
+            if not metrics:
+                metrics["load"] = _percent(_number(device / "gpu_busy_percent"))
+                for sensor in (device / "hwmon").glob("hwmon*/temp1_input"):
+                    value = _number(sensor, 1000)
+                    if value is not None:
+                        metrics["temperature"] = value
+                        break
+            result.append(_item("gpu", metrics.get("load"), [["Temperature", metrics.get("temperature"), "°C"]],
+                                key="gpu:" + address))
         time.sleep(.1)
         result.append(self._cpu())
         return result

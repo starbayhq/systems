@@ -12,7 +12,7 @@ import signal
 import time
 
 from .constraints import Constraints
-from .task_context import relationships, services
+from .task_context import relationships, services, visible_processes
 
 _PROC = Path("/proc")
 _CGROUP = Path("/sys/fs/cgroup")
@@ -71,6 +71,7 @@ class _Process:
     cpu: float | None = None
     io: float | None = None
     age: float | None = None
+    protected: bool = False
 
     @property
     def key(self):
@@ -81,7 +82,7 @@ class _Process:
         return _text(self.comm.decode(errors="replace")) or str(self.pid)
 
     def actionable(self):
-        return (_HAS_PIDFD and self.owned and self.pid > 1 and self.state not in "ZXx"
+        return (_HAS_PIDFD and self.owned and not self.protected and self.pid > 1 and self.state not in "ZXx"
                 and self.name.casefold()[:15] not in _SESSION)
 
 
@@ -186,11 +187,12 @@ def _snapshot(group_uid=None):
                     processes[pid] = _read_process(pid, path=entry.path, group_uid=group_uid)
                 except (OSError, ValueError, IndexError):
                     continue
-    # Protect the monitor and its own launcher chain.
+    # The monitor and its launcher still belong in this user's readings.
+    # Protect them from actions without changing who owns them.
     pid, seen = os.getpid(), set()
     while pid in processes and pid not in seen:
         seen.add(pid)
-        processes[pid].owned = False
+        processes[pid].protected = True
         pid = processes[pid].parent
     return processes
 
@@ -585,17 +587,11 @@ class Workloads:
     def _rows(self, query, *, leaders_only=False):
         windows = _windows(query.get("windows"))
         apps = query.get("mode") == "apps"
-        scope = query.get("scope")
-        user = os.getuid()
+        processes = visible_processes(self._processes, mine=query.get("mine"), scope=query.get("scope"))
         roots, groups, labels = [], {}, {}
-        scopes = _scope_apps(self._processes, windows)
-        for process in self._processes.values():
-            if (query.get("mine") or scope) and process.uid != user:
-                continue
-            if scope and (not isinstance(scope, str) or
-                          not (process.cgroup == scope or process.cgroup.startswith(scope + "/"))):
-                continue
-            owner, app, identity = _app_context(process, self._processes, windows, scopes)
+        scopes = _scope_apps(processes, windows)
+        for process in processes.values():
+            owner, app, identity = _app_context(process, processes, windows, scopes)
             window = windows.get(owner, {})
             background = apps and not (owner or app)
             if leaders_only:
@@ -620,7 +616,7 @@ class Workloads:
             # An AppImage launcher and its actual app can occupy separate
             # scopes. Use the app scope leader for spelling, never for identity.
             if not owner and process.cgroup.endswith(f"-{process.pid}.scope"):
-                parent = self._processes.get(process.parent)
+                parent = processes.get(process.parent)
                 if (parent and parent.uid == process.uid and parent.start <= process.start
                         and parent.cgroup.endswith(f"-appimage-{parent.pid}.scope")
                         and _image_id(parent.cgroup) == app and not _image_id(process.cgroup)):

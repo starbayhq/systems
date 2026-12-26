@@ -17,6 +17,8 @@ ListView {
     readonly property color accent: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
     readonly property color selection: Tone.selection(C.Color.menu.text, C.Color.menu.background, C.Color.menu.selectedBackground)
     readonly property color selectedInk: Tone.accent(C.Color.menu.text, Qt.tint(C.Color.menu.background, selection), C.Color.menu.selectedText)
+    readonly property color secondary: Tone.accent(C.Color.menu.text, C.Color.menu.background,
+        Qt.tint(C.Color.menu.background, Qt.alpha(C.Color.menu.text, .8)))
     implicitHeight: Math.max(3, count) * rowSize
     clip: true
     property var rowKeys: []
@@ -67,16 +69,20 @@ ListView {
                 ? Overview.value(datum, rail.session.strings, false) : ""
         readonly property bool chosen: rail.picked === datum?.key
         readonly property bool keyed: ListView.isCurrentItem && rail.activeFocus
+        // The theme's selection was checked against full-strength text.
+        readonly property color secondary: chosen || keyed || hit.containsMouse ? C.Color.menu.text : rail.secondary
         readonly property string subtitle: Overview.subtitle(datum, rail.session.strings)
         width: rail.width
         height: rail.rowSize
         radius: C.Style.cornerRadius
         color: chosen ? rail.selection : Qt.alpha(C.Color.menu.text, hit.containsMouse || keyed ? .04 : 0)
         border.width: keyed ? 1 : 0
-        border.color: rail.accent
+        border.color: chosen ? rail.selectedInk : rail.accent
         Accessible.role: Accessible.Button
         Accessible.name: label + " " + subtitle + " " + value.text + " " + context
-        Accessible.onPressAction: rail.inspect(datum.key)
+        Accessible.selectable: true
+        Accessible.selected: chosen
+        Accessible.onPressAction: if (datum?.key) rail.inspect(datum.key)
         Rectangle {
             width: C.Style.space(3)
             height: parent.height
@@ -105,6 +111,7 @@ ListView {
                 Layout.preferredWidth: C.Style.space(69)
                 Layout.preferredHeight: C.Style.space(24)
                 miniature: true
+                tint: row.chosen ? rail.selectedInk : rail.accent
                 span: rail.session.span
                 samples: rail.session.points
                 channel: row.datum?.key || ""
@@ -126,7 +133,7 @@ ListView {
                 Layout.fillWidth: true
                 Layout.columnSpan: row.context || readings.showGraph ? 1 : 2
                 font.pixelSize: C.Style.font.bodySmall
-                opacity: 0.8
+                color: row.secondary
                 // Preserve the amount of free space after a long volume name.
                 elide: row.kind === "disk" ? Text.ElideLeft : Text.ElideRight
                 text: row.subtitle
@@ -136,7 +143,7 @@ ListView {
                 text: row.context
                 visible: !!text
                 font.pixelSize: C.Style.font.bodySmall
-                opacity: .82
+                color: row.secondary
             }
         }
         MouseArea {

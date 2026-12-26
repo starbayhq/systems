@@ -263,7 +263,7 @@ ShellRoot {
             const desk = panel.desk
             const session = desk?.session
             const network = session?.meters.find(m => m.key === "network")
-            if (++test.ticks > 140 || session?.failed) return test.finish(false)
+            if (++test.ticks > 175 || session?.failed) return test.finish(false)
             switch (test.stage) {
             case 0:
                 if (panel.opened || desk) return test.finish(false)
@@ -802,11 +802,69 @@ ShellRoot {
                 break
             }
             case 65:
-                if (session.waiting) return
+                if (session.waiting || session.sentRevision !== session.revision) return
                 if (session.query.selected !== "731:77" || session.tasks?.detail?.relations?.children[0]?.key !== "732:77")
                     return test.finish(false)
+                desk.go("insights")
+                break
+            case 66: {
+                if (session.waiting || !session.insights) return
+                const drive = test.findVisible(desk, item => item.objectName === "health-drive")
+                if (!drive) return test.finish(false)
+                drive.activate()
+                break
+            }
+            case 67:
+                if (desk.channel !== "disk" || !desk.returnToReport) return test.finish(false)
+                desk.back()
+                break
+            case 68: {
+                if (session.waiting || !session.insights) return
+                const drive = test.findVisible(desk, item => item.objectName === "health-drive")
+                if (desk.page !== "insights" || !drive?.focus) return test.finish(false)
+                session.health = {status:"attention",issues:[
+                    {reason:"space",target:"disk",name:"Media",value:3000},
+                    {reason:"drive",target:"disk",name:drive.issue.name,value:null}]}
+                break
+            }
+            case 69:
+                if (!test.findVisible(desk, item => item.objectName === "health-drive" && item.focus))
+                    return test.finish(false)
+                session.health = {status:"attention",issues:[{reason:"space",target:"disk",name:"Media",value:3000}]}
+                session.announce("trends.changed")
+                break
+            case 70:
+                if (test.findVisible(desk, item => item.objectName === "health-space" && item.focus)
+                    || !test.findVisible(desk, item => item.objectName === "status-notice" && !item.truncated))
+                    return test.finish(false)
+                desk.inspect("memory")
+                session.trendSpan = 3600
+                break
+            case 71: {
+                if (session.waiting || !session.trendData) return
+                const save = test.findVisible(desk, item => item.objectName === "trend-save")
+                if (!save?.enabled || save.checked) return test.finish(false)
+                save.activate()
+                break
+            }
+            case 72: {
+                if (session.waiting || !session.trends.recording) return
+                const chart = test.findVisible(desk, item => item.objectName === "trend-plot")
+                if (!chart) return test.finish(false)
+                chart.forceActiveFocus()
+                const page = test.findVisible(desk, item => item instanceof Local.ResourceHistory)
+                if (!page?.navigate({key:Qt.Key_Right,modifiers:0})) return test.finish(false)
+                break
+            }
+            case 73: {
+                const page = test.findVisible(desk, item => item instanceof Local.ResourceHistory)
+                if (!page || page.pinned < 0 || !test.findVisible(desk, item => item.objectName === "trend-reading"))
+                    return test.finish(false)
+                desk.back()
+                if (page.pinned >= 0 || !session.trendSpan) return test.finish(false)
                 panel.close()
                 return test.finish(true)
+            }
             }
             test.stage++
         }

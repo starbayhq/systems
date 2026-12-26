@@ -81,6 +81,8 @@ class Panel:
                 clear, revision = True, expected
         data = self.trends.sample(result["meters"], result["at"], wall, key=key, span=span,
                                   recording=recording, clear=clear, expected_revision=revision)
+        if data["history"] is not None:
+            data["history"]["sampledAt"] = wall
         result["trends"] = data
         if data.get("conflict"):
             result["effect"] = "trends.changed"
@@ -108,8 +110,7 @@ class Panel:
             raise ValueError("no workload snapshot")
         if operation == "restart":
             self.app_network = None
-            self.devices.close()
-            self.devices = Instruments()
+            self.devices.reset()
             self.work.clear()
             self.health.clear()
             self.listing = False
@@ -169,7 +170,7 @@ class Panel:
                 from engine.app_network import AppNetwork
                 self.app_network = AppNetwork()
                 self.network_cycle = message["networkCycle"]
-            result["networkApps"] = self.app_network.sample(now, message.get("windows", []))
+            result["networkApps"] = self.app_network.sample(time.monotonic(), message.get("windows", []))
         else:
             self.app_network = None
         if self.trends:

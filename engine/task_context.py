@@ -32,6 +32,14 @@ def _visible(process, pid, user, scope):
                          and (process.cgroup == scope or process.cgroup.startswith(scope + "/")))
 
 
+def visible_processes(processes, *, mine=False, scope=""):
+    """Limit both task rows and the ancestors and aliases used to label them."""
+    if not (mine or scope):
+        return processes
+    user = os.getuid()
+    return {pid: item for pid, item in processes.items() if _visible(item, pid, user, scope)}
+
+
 def _reference(process):
     return dict(key=process.key, pid=process.pid, name=process.name)
 

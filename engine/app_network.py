@@ -213,6 +213,7 @@ class AppNetwork:
 
     def clear(self):
         self._previous = {}
+        self._partial = False
         self._last = None
         self._owners = {}
         self._scan = None
@@ -272,13 +273,15 @@ class AppNetwork:
         if current is None:
             self.clear()
             return report
-        previous, last = self._previous, self._last
-        self._previous, self._last = current, now
+        previous, last, incomplete = self._previous, self._last, self._partial
+        self._previous, self._last, self._partial = current, now, partial
         if last is None or now <= last:
             self._owners.clear()
             self._scan = None
             report["warming"] = True
             return report
+        # Each rate depends on both snapshots, even when no flow could be paired.
+        report["partial"] |= incomplete
         elapsed, active = now - last, {}
         for inode, counts in current.items():
             old = previous.get(inode)

@@ -190,7 +190,8 @@ def main():
             output = re.sub(r"\x1b\[[0-9;]*m", "", run.stdout)
             expected = "CURVE_PASS" if curve else "PANEL_PASS"
             if (run.returncode or expected not in output or
-                    re.search(r"TypeError|ReferenceError|Binding loop|Unable to assign|Cannot set activeFocusOnTab|PANEL_FAIL", output)):
+                    re.search(r"TypeError|ReferenceError|Binding loop|Unable to assign|Cannot set activeFocusOnTab|"
+                              r"Injection of parameters|PANEL_FAIL", output)):
                 raise SystemExit(output[-6000:] or "Shell test exited without output.")
         if curve:
             print("Bar icon passed at 100%, 125%, 160% and 200%.")

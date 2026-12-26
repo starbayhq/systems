@@ -168,7 +168,8 @@ Flickable {
             Ink {
                 text: view.words.t("trends.title")
                 font.bold: true
-                visible: ranges.width > intervals.implicitWidth + C.Style.space(102)
+                visible: stack.width > intervals.implicitWidth + C.Style.space(102)
+                Layout.fillWidth: true
                 Layout.rightMargin: view.gap
             }
             Ui.ButtonGroup {

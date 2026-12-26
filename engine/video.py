@@ -4,7 +4,7 @@ from ctypes import (CDLL, Structure, byref, c_char_p, c_int, c_uint, c_ulonglong
                     c_void_p, create_string_buffer, sizeof)
 
 
-from .graphics import extra
+from .graphics import extra, utilization
 
 
 class _Memory(Structure):
@@ -53,7 +53,7 @@ class Nvidia:
         handle = self._handle(address)
         return processes(self.library, handle) if handle else None
 
-    def read(self, address, *, fan=True):
+    def read(self, address, *, fan=True, history=False):
         """Return only successful readings. Each sensor can fail independently."""
         handle = self._handle(address)
         if not handle:
@@ -63,11 +63,16 @@ class Nvidia:
             method = getattr(self.library, "nvmlDeviceGet" + suffix, None)
             return method is not None and method(handle, *args) == 0
 
-        result = {}
+        result = utilization(query) if history else extra(query)
+        # NVML sensor type 0 is the GPU die.
+        temperature = c_uint()
+        if query("Temperature", c_int(0), byref(temperature)) and temperature.value <= 150:
+            result["temperature"] = temperature.value
+        if history:
+            return result
         name = create_string_buffer(128)
         if query("Name", name, c_uint(len(name))):
             result["name"] = name.value.decode(errors="replace").strip()
-        result.update(extra(query))
         # The version tag packs the ABI byte count and revision. V2 separates
         # firmware and driver reservations from allocations made by applications.
         memory = _MemoryV2(version=(2 << 24) | sizeof(_MemoryV2))
@@ -77,9 +82,8 @@ class Nvidia:
             valid = query("MemoryInfo", byref(memory))
         if valid and memory.total and memory.used <= memory.total:
             result.update(used=memory.used, total=memory.total)
-        # NVML sensor type 0 is the GPU die. Clock domain 0 is graphics.
+        # Clock domain 0 is graphics.
         for key, method, args in (
-            ("temperature", "Temperature", (c_int(0),)),
             ("power", "PowerUsage", ()),
             ("clock", "ClockInfo", (c_int(0),)),
             ("fan", "FanSpeed", ()),

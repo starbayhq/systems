@@ -3,6 +3,7 @@ import QtQuick
 import QtQuick.Layouts
 import qs.Commons as C
 import qs.Ui as Ui
+import "Overview.js" as Overview
 import "Tone.js" as Tone
 import "Units.js" as Units
 
@@ -23,8 +24,11 @@ ColumnLayout {
     property bool thermal: false
     property string clearRevision: ""
     readonly property color accent: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
+    readonly property color caption: Tone.accent(C.Color.menu.text, C.Color.menu.background,
+        Qt.tint(C.Color.menu.background, Qt.alpha(C.Color.menu.text, .82)))
     readonly property string unit: thermal ? "°C" : "%"
     readonly property bool narrow: width < C.Style.space(420)
+    readonly property bool compact: viewportHeight < C.Style.space(345)
     readonly property var points: rows.map(r => thermal
         ? {at:r.at, count:r.tempCount, average:r.tempAverage, peak:r.tempPeak} : r)
     readonly property var measured: points.filter(p => p.count > 0)
@@ -40,30 +44,45 @@ ColumnLayout {
     property double pinned: -1
     readonly property int selected: pinned < 0 ? -1 : points.findIndex(p => p.at === pinned && p.count > 0)
     readonly property int hovered: cursor.containsMouse && cursor.width > 0
-        ? Math.min(points.length - 1, Math.max(0, Math.floor(cursor.mouseX / cursor.width * points.length))) : -1
+        ? Math.min(points.length - 1, Math.max(0, Math.floor(
+            (plot.mirrored ? 1 - cursor.mouseX / cursor.width : cursor.mouseX / cursor.width) * points.length))) : -1
     readonly property var probe: selected >= 0 ? points[selected] : points[hovered]
     readonly property var reading: probe || overall
-    spacing: C.Style.space(10)
+    spacing: C.Style.space(compact ? 8 : 10)
     onThermalChanged: pinned = -1
     onHistoryChanged: if (!history || pinned < history.start) pinned = -1
     onSettingsChanged: if (clearRevision && clearRevision !== settings?.revision) clearRevision = ""
     onCanChangeChanged: if (!canChange) clearRevision = ""
+    onViewportHeightChanged: if (plot?.activeFocus) Qt.callLater(revealReading)
 
     function cancel() {
         if (clearRevision) { clearRevision = ""; clear.forceActiveFocus(); return true }
         if (pinned >= 0) { pinned = -1; return true }
         return false
     }
+    function revealReading() {
+        if (!plot.activeFocus || !overall) return
+        // In a very short tile, preserve the values even if the top of the
+        // graph must scroll out of view. Match the live graph's edge insets.
+        reveal(readout.height + C.Style.space(28) <= viewportHeight ? readout : stats)
+    }
+    function select(index) {
+        if (!measured.length) return
+        pinned = measured[Math.max(0, Math.min(index, measured.length - 1))].at
+        plot.forceActiveFocus()
+        Qt.callLater(revealReading)
+    }
+    function step(direction) {
+        const i = measured.findIndex(p => p.at === pinned)
+        select(i < 0 ? (direction > 0 ? 0 : measured.length - 1) : i + direction)
+    }
     function navigate(event) {
         if (event.modifiers || !measured.length) return false
         const key = C.Util.readingKey(event)
-        const i = measured.findIndex(p => p.at === pinned)
-        if (key === Qt.Key_Home) pinned = measured[0].at
-        else if (key === Qt.Key_End) pinned = measured[measured.length - 1].at
-        else if (key === Qt.Key_Left) pinned = measured[i < 0 ? measured.length - 1 : Math.max(0,i-1)].at
-        else if (key === Qt.Key_Right) pinned = measured[Math.min(measured.length - 1,i+1)].at
+        if (key === Qt.Key_Home) select(0)
+        else if (key === Qt.Key_End) select(measured.length - 1)
+        else if (key === Qt.Key_Left || key === Qt.Key_Right) step(key === Qt.Key_Left ? -1 : 1)
         else return false
-        plot.forceActiveFocus()
         return true
     }
     function stamp(seconds, full = false) {
@@ -100,136 +119,179 @@ ColumnLayout {
         onChanged: choice => panel.thermal = choice === "temp"
         onActiveFocusChanged: if (activeFocus) panel.reveal(kind)
     }
-    RowLayout {
+    ColumnLayout {
+        id: readout
         visible: !!panel.overall
         Layout.fillWidth: true
-        spacing: C.Style.space(7)
-        readonly property int ceiling: panel.thermal ? Math.max(100, Math.ceil((panel.overall?.peak || 0)/20)*20) : 100
-        readonly property int floorValue: panel.thermal && panel.measured.some(p => p.average < 0) ? -50 : 0
-        id: chart
-        ColumnLayout {
-            Layout.fillHeight: true
-            Repeater {
-                model: [chart.ceiling, (chart.ceiling + chart.floorValue) / 2, chart.floorValue]
-                Ink {
-                    required property int index
-                    required property real modelData
-                    text: Units.pretty(modelData, panel.unit, 0)
-                    font.pixelSize: C.Style.font.bodySmall
-                    opacity: .74
-                    Layout.fillHeight: true
-                    Layout.alignment: Qt.AlignRight
-                    verticalAlignment: [Text.AlignTop,Text.AlignVCenter,Text.AlignBottom][index]
+        Layout.minimumWidth: 0
+        spacing: C.Style.space(panel.compact ? 4 : 7)
+        onHeightChanged: if (plot.activeFocus) Qt.callLater(panel.revealReading)
+        RowLayout {
+            id: chart
+            Layout.fillWidth: true
+            spacing: C.Style.space(7)
+            readonly property int ceiling: panel.thermal ? Math.max(100, Math.ceil((panel.overall?.peak || 0)/20)*20) : 100
+            readonly property int floorValue: panel.thermal && panel.measured.some(p => p.average < 0) ? -50 : 0
+            ColumnLayout {
+                id: axis
+                Layout.fillHeight: true
+                Repeater {
+                    model: [chart.ceiling, (chart.ceiling + chart.floorValue) / 2, chart.floorValue]
+                    Ink {
+                        required property int index
+                        required property real modelData
+                        text: Units.pretty(modelData, panel.unit, 0)
+                        font.pixelSize: C.Style.font.bodySmall
+                        color: panel.caption
+                        Layout.fillHeight: true
+                        Layout.alignment: Qt.AlignRight
+                        verticalAlignment: [Text.AlignTop,Text.AlignVCenter,Text.AlignBottom][index]
+                    }
+                }
+            }
+            Canvas {
+                id: plot
+                objectName: "trend-plot"
+                Layout.fillWidth: true
+                implicitHeight: Math.min(C.Style.space(245), Math.max(C.Style.space(66), panel.viewportHeight * .32))
+                activeFocusOnTab: true
+                Accessible.role: Accessible.Slider
+                Accessible.name: Overview.label(panel.meter, panel.session.meters, panel.words) + " · "
+                    + panel.words.t("trends.title") + " · " + panel.words.t(panel.thermal ? "Temperature" : "trends.usage")
+                Accessible.description: period.text + " · " + averages.text + ". " + panel.words.t("trends.explore")
+                Accessible.onIncreaseAction: panel.step(1)
+                Accessible.onDecreaseAction: panel.step(-1)
+                onActiveFocusChanged: {
+                    if (activeFocus) Qt.callLater(panel.revealReading)
+                    else panel.pinned = -1
+                }
+                Keys.onPressed: event => { if (panel.navigate(event)) event.accepted = true }
+                readonly property bool mirrored: C.I18n.rightToLeft
+                property var values: panel.points
+                property color ink: C.Color.menu.text
+                property color highlight: panel.accent
+                function center(index) {
+                    const fraction = (index + .5) / Math.max(1, values.length)
+                    return (mirrored ? 1 - fraction : fraction) * width
+                }
+                onValuesChanged: requestPaint()
+                onMirroredChanged: requestPaint()
+                onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
+                onInkChanged: requestPaint()
+                onHighlightChanged: requestPaint()
+                onPaint: {
+                    const ctx = getContext("2d")
+                    ctx.clearRect(0,0,width,height)
+                    if (!values.length) return
+                    const top = 3, bottom = height - top
+                    const step = width / values.length
+                    const bar = Math.max(1, Math.round(step * .68))
+                    const scale = (bottom - top) / (chart.ceiling - chart.floorValue)
+                    const y = n => bottom - (n - chart.floorValue) * scale
+                    ctx.fillStyle = Qt.alpha(ink, .13)
+                    for (let i = 0; i <= 4; ++i)
+                        ctx.fillRect(0, Math.round(top + (bottom - top) * i / 4), width, 1)
+                    for (let i = 0; i < values.length; ++i) {
+                        const entry = values[i]
+                        if (!entry.count) continue
+                        const x = Math.round(center(i) - bar / 2)
+                        const high = y(entry.peak), avg = y(entry.average)
+                        ctx.fillStyle = Qt.alpha(highlight, .36)
+                        ctx.fillRect(x, high, bar, Math.max(0, avg - high))
+                        ctx.fillStyle = highlight
+                        ctx.fillRect(x, avg - 1, bar, Math.max(2, bottom - avg + 1))
+                        // A solid cap keeps a short spike visible on light themes.
+                        if (avg - high >= 2) ctx.fillRect(x, Math.round(high), bar, 1)
+                    }
+                }
+                Rectangle {
+                    anchors.fill: parent
+                    color: "transparent"
+                    border.color: panel.accent
+                    visible: plot.activeFocus
+                }
+                Rectangle {
+                    visible: !!panel.probe
+                    width: Math.max(2, plot.width / Math.max(1, panel.points.length))
+                    height: plot.height
+                    x: plot.center(panel.selected >= 0 ? panel.selected : panel.hovered) - width / 2
+                    color: Qt.alpha(C.Color.menu.text, .16)
+                    border.color: C.Color.menu.text
+                }
+                MouseArea {
+                    id: cursor
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.CrossCursor
+                    onClicked: {
+                        plot.forceActiveFocus()
+                        const p = panel.points[panel.hovered]
+                        panel.pinned = p?.count && panel.pinned !== p.at ? p.at : -1
+                    }
                 }
             }
         }
-        Canvas {
-            id: plot
-            objectName: "trend-plot"
+        RowLayout {
             Layout.fillWidth: true
-            implicitHeight: Math.min(C.Style.space(245), Math.max(C.Style.space(105), panel.viewportHeight * .32))
-            activeFocusOnTab: true
-            Accessible.role: Accessible.Graphic
-            Accessible.name: panel.words.t("trends.title") + " · " + period.text + " · " + averages.text
-            onActiveFocusChanged: if (activeFocus) panel.reveal(plot)
-            Keys.onPressed: event => { if (panel.navigate(event)) event.accepted = true }
-            property var values: panel.points
-            property color ink: C.Color.menu.text
-            property color highlight: panel.accent
-            onValuesChanged: requestPaint()
-            onInkChanged: requestPaint()
-            onHighlightChanged: requestPaint()
-            onPaint: {
-                const ctx = getContext("2d")
-                ctx.clearRect(0,0,width,height)
-                if (!values.length) return
-                const top = 3, bottom = height - top
-                const step = width / values.length
-                const bar = Math.max(1, step * .68)
-                const scale = (bottom - top) / (chart.ceiling - chart.floorValue)
-                const y = n => bottom - (n - chart.floorValue) * scale
-                ctx.fillStyle = Qt.alpha(ink, .13)
-                for (let i = 0; i <= 4; ++i)
-                    ctx.fillRect(0, Math.round(top + (bottom - top) * i / 4), width, 1)
-                for (let i = 0; i < values.length; ++i) {
-                    const entry = values[i]
-                    if (!entry.count) continue
-                    const x = (i + .5) * step - bar / 2
-                    const high = y(entry.peak), avg = y(entry.average)
-                    ctx.fillStyle = Qt.alpha(highlight, .36)
-                    ctx.fillRect(x, high, bar, Math.max(0, avg - high))
-                    ctx.fillStyle = highlight
-                    ctx.fillRect(x, avg - 1, bar, Math.max(2, bottom - avg + 1))
+            Layout.leftMargin: plot.mirrored ? 0 : axis.implicitWidth + chart.spacing
+            Layout.rightMargin: plot.mirrored ? axis.implicitWidth + chart.spacing : 0
+            Ink {
+                text: panel.history ? panel.stamp(panel.history.start) : ""
+                color: panel.caption
+                font.pixelSize: C.Style.font.bodySmall
+            }
+            Item {
+                Layout.fillWidth: true
+                implicitHeight: hint.implicitHeight
+                KeyHint {
+                    id: hint
+                    objectName: "trend-key-hint"
+                    anchors.centerIn: parent
+                    visible: plot.activeFocus && implicitWidth <= parent.width
+                    label: panel.words.t(panel.selected >= 0 ? "graph.pinned" : "graph.keys")
+                    keyText: panel.selected >= 0 ? "Esc" : "← →"
                 }
             }
-            Rectangle {
-                anchors.fill: parent
-                color: "transparent"
-                border.color: panel.accent
-                visible: plot.activeFocus
-            }
-            Rectangle {
-                visible: !!panel.probe
-                width: Math.max(2, plot.width / Math.max(1, panel.points.length))
-                height: plot.height
-                x: (panel.selected >= 0 ? panel.selected : panel.hovered) * plot.width / Math.max(1, panel.points.length)
-                color: Qt.alpha(C.Color.menu.text, .16)
-                border.color: C.Color.menu.text
-            }
-            MouseArea {
-                id: cursor
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.CrossCursor
-                onClicked: {
-                    plot.forceActiveFocus()
-                    const p = panel.points[panel.hovered]
-                    panel.pinned = p?.count && panel.pinned !== p.at ? p.at : -1
-                }
+            Ink {
+                text: panel.history ? panel.stamp(panel.session.trendReadAt / 1000) : ""
+                color: panel.caption
+                font.pixelSize: C.Style.font.bodySmall
             }
         }
-    }
-    RowLayout {
-        visible: !!panel.overall
-        Layout.fillWidth: true
-        Ink {
+        GridLayout {
+            id: stats
             Layout.fillWidth: true
-            Layout.leftMargin: plot.x
-            text: panel.history ? panel.stamp(panel.history.start) : ""
-            opacity: .76
-            font.pixelSize: C.Style.font.bodySmall
-        }
-        Ink {
-            text: panel.history ? panel.stamp(panel.session.trendReadAt / 1000) : ""
-            opacity: .76
-            font.pixelSize: C.Style.font.bodySmall
-        }
-    }
-    GridLayout {
-        visible: !!panel.overall
-        Layout.fillWidth: true
-        columns: panel.narrow ? 1 : 2
-        Ink {
-            id: period
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            text: panel.probe ? (panel.selected >= 0 ? panel.words.t("graph.pinned") + " · " : "")
-                + panel.stamp(panel.probe.at, true)
-                : panel.history ? panel.words.t("trends.buckets").arg(Units.pretty(panel.history.step,"s")) : ""
-            font.pixelSize: C.Style.font.bodySmall
-        }
-        Ink {
-            id: averages
-            text: panel.reading?.count ? panel.words.t("trends.stats")
-                .arg(Units.pretty(panel.reading.average,panel.unit)).arg(Units.pretty(panel.reading.peak,panel.unit))
-                : panel.words.t("noReading")
-            font.bold: true
-            font.features: ({ "tnum":1 })
+            columns: panel.width < C.Style.space(368) ? 1 : 2
+            Ink {
+                id: period
+                objectName: "trend-stamp"
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                text: panel.probe ? (panel.selected >= 0 && !hint.visible ? panel.words.t("graph.pinned") + " · " : "")
+                    + panel.stamp(panel.probe.at, true)
+                    : panel.history ? panel.words.t("trends.buckets").arg(Units.pretty(panel.history.step,"s")) : ""
+                font.pixelSize: C.Style.font.bodySmall
+            }
+            Ink {
+                id: averages
+                objectName: "trend-reading"
+                Layout.minimumWidth: 0
+                Layout.fillWidth: stats.columns === 1
+                font.pixelSize: panel.narrow ? C.Style.font.bodySmall : C.Style.font.body
+                wrapMode: Text.WordWrap
+                maximumLineCount: 2
+                text: panel.reading?.count ? panel.words.t("trends.stats")
+                    .arg(Units.pretty(panel.reading.average,panel.unit)).arg(Units.pretty(panel.reading.peak,panel.unit))
+                    : panel.words.t("noReading")
+                font.bold: true
+                font.features: ({ "tnum":1 })
+            }
         }
     }
     Copy {
         font.pixelSize: C.Style.font.bodySmall
-        opacity: .78
+        color: panel.caption
         text: panel.overall ? panel.words.t("trends.legend") : ""
     }
     Ui.PanelSeparator { Layout.fillWidth: true; visible: !!panel.overall }
