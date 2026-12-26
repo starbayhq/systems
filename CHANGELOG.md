@@ -1,5 +1,11 @@
 # Systems for Deck
 
+## 0.2.0 · 26 December 2026
+
+Systems brings the new health, history, app bandwidth, drive and task views together in both the bar and standalone app. Open **Overview** for a quick check, **Tasks** to investigate an app or service, and **Insights** for recent delays and details about your computer.
+
+The Omarchy bundle now includes a [widget installer](INSTALL.md#bar-widget) that keeps the previous version on updates. On short windows, Options opens separately so you can get back to the task you selected. Scrolling a confirmation out of view keeps it from submitting. Long history charts use less temporary memory. [Take the tour](docs/tour.md) with example readings.
+
 ## 0.1.7 · 26 December 2026
 
 History keeps graph readings in view during keyboard navigation. Selected resource labels, chart peaks and task focus are easier to see. Back returns to the warning you followed in Insights, and longer messages have room to wrap.

@@ -12,6 +12,7 @@ Flickable {
     id: view
     required property var session
     required property string channel
+    property var summaryIssue: null
     signal inspectJobs(string field)
     signal engaged()
     onTechnicalChanged: if (technical) engaged()
@@ -88,6 +89,13 @@ Flickable {
     }
     Timer { id: revealAfterLayout; interval: 0; onTriggered: view.scrollBy(actions.y - view.gap - view.contentY) }
     function scrollBy(n) { contentY = Math.min(Math.max(contentHeight-height, 0), Math.max(0, contentY+n)) }
+    function scrollByKey(n) {
+        scrollBy(n)
+        // Keep a control focused while it can still be seen. Scrolling to
+        // reveal a new Tab target must never immediately take that focus away.
+        const control = view.Window.window?.activeFocusItem
+        if (control instanceof Press && !control.inView()) forceActiveFocus()
+    }
     function reveal(button) {
         const top = button.mapToItem(contentItem, 0, 0).y - contentY
         if (top < gap || button.height > height - gap * 2) scrollBy(top - gap)
@@ -98,12 +106,12 @@ Flickable {
         if (extent + gap * 2 > height || chart.y < contentY + gap) reveal(chart)
         else reveal(stats)
     }
-    Keys.onDownPressed: scrollBy(C.Style.space(46))
-    Keys.onUpPressed: scrollBy(-C.Style.space(46))
+    Keys.onDownPressed: scrollByKey(C.Style.space(46))
+    Keys.onUpPressed: scrollByKey(-C.Style.space(46))
     Keys.onPressed: event => {
         if (event.key === Qt.Key_Escape && cancelOverlay()) event.accepted = true
-        else if (event.key === Qt.Key_PageUp) scrollBy(-height * .85)
-        else if (event.key === Qt.Key_PageDown) scrollBy(height * .85)
+        else if (event.key === Qt.Key_PageUp) scrollByKey(-height * .85)
+        else if (event.key === Qt.Key_PageDown) scrollByKey(height * .85)
         else if (historical && activeFocus && history.item?.navigate(event)) event.accepted = true
         else if (!historical && (activeFocus || graph.activeFocus) && graph.ready && !event.modifiers) {
             const key = C.Util.readingKey(event)
@@ -157,6 +165,7 @@ Flickable {
         HealthNotes {
             session: view.session
             channel: view.channel
+            summaryIssue: view.summaryIssue
             expanded: view.technical
             enabled: !view.historical
         }

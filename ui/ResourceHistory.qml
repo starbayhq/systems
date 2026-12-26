@@ -344,7 +344,9 @@ ColumnLayout {
             destructive: true
             enabled: panel.canChange && !!panel.clearRevision && panel.clearRevision === panel.settings?.revision
             onClicked: {
-                if (enabled) panel.session.setTrends({clearTrends:true})
+                if (!visible || !enabled) return
+                if (!inView()) return panel.reveal(confirmClear)
+                panel.session.setTrends({clearTrends:true})
                 save.forceActiveFocus()
             }
             onActiveFocusChanged: if (activeFocus) panel.reveal(confirmClear)

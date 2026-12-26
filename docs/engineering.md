@@ -127,17 +127,30 @@ omarchy plugin validate .
 
 The graphical tests use disposable headless sessions. The panel test sends pointer events during a refresh, uses synthetic processes and guards against sending signals. The curve test renders the bar icon at 100%, 125%, 160% and 200% with Mesa OpenGL and checks the edges for intermediate shades. The desktop test launches the packaged app twice, checks that a single window remains, resizes it, navigates with the keyboard and quits. Real Hyprland window activation, process termination and hardware sleep transitions still need separate testing. The current interface is in English.
 
+## Screenshot tour
+
+[The tour](tour.md) uses the real window with a fictional workstation. The capture tool stages the UI and translations with a [fixture](../tests/gallery_data.py) in place of the Linux helper. It has no access to a live monitor through that entry point. Use a fresh, private destination for each run. Add `--light` for a light palette or `--compact` to check a narrow tile.
+
+```sh
+umask 077
+shots=$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/systems-gallery-XXXXXXXX")
+../deck/tools/run-limited.sh --high 768M --max 1G --swap 0 --capacity
+../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 40 -- /usr/bin/python3 -IBS tools/screenshots.py "$shots/window"
+```
+
+Review each capture for text wrapping, control placement and example values before replacing the PNGs in `docs/screenshots`. Keep the existing 1280 × 640 [cover](../branding/cover.png) for the GitHub social preview. The widget and installed app omit the gallery and development tools.
+
 ## Release checks
 
 Use [the installation guide](../INSTALL.md) to test the bar and desktop from the same package. For a release, keep the manifest and Product.js version in sync, add a matching [changelog](../CHANGELOG.md) entry, update the installation examples, and commit the tested files. From a clean checkout, create a new output directory for the candidate.
 
 ```sh
 mkdir -p dist
-/usr/bin/python3 -IBS tools/release.py dist/0.1.7
-(cd dist/0.1.7 && sha256sum --check SHA256SUMS)
+/usr/bin/python3 -IBS tools/release.py dist/0.2.0
+(cd dist/0.2.0 && sha256sum --check SHA256SUMS)
 ```
 
-The tool takes one committed tree and creates the source archive, an Omarchy bundle with the packaged widget and desktop installer, and SHA256SUMS. It omits Git metadata and normalizes archive timestamps and ownership. Extract each archive in a private folder. Rebuild from source and compare the result with the packaged widget. Validate the manifest and install the bundle into a disposable XDG data directory before updating a live installation. Checksums detect changed files. Publishing and signing are separate steps.
+The tool takes one committed tree and creates the source archive, an Omarchy bundle with the packaged widget and both installers, and SHA256SUMS. It omits Git metadata and normalizes archive timestamps and ownership. Extract each archive in a private folder. Rebuild from source and compare the result with the packaged widget. Validate the manifest and test the desktop installer with a disposable XDG data directory. Test the [widget installer](../tools/widget.py) with a temporary home and simulated shell commands as in [the installer tests](../tests/test_widget.py). A temporary home alone cannot isolate a running shell. Check upgrade and recovery using the previous bundle. Checksums detect changed files. Publishing and signing are separate steps.
 
 ## Reuse
 

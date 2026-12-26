@@ -35,7 +35,8 @@ ColumnLayout {
     function summary() {
         if (!tracking) return ""
         if (session.failed || report?.available === false) return words.t("networkApps.unavailable")
-        if (session.paused && !shown) return words.t("paused")
+        if (session.paused && !shown)
+            return words.t("paused") + (report?.partial ? " · " + words.t("networkApps.partial") : "")
         if (!report || report.warming) return words.t("networkApps.warming")
         if (!shown) {
             if (report.partial) return words.t("networkApps.partial")

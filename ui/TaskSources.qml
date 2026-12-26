@@ -16,8 +16,9 @@ FocusScope {
     readonly property var words: session.strings
     readonly property string mode: session.query.mode
     readonly property bool startup: mode === "startup"
+    // Only show service totals and rows for the current search and ownership filter.
     readonly property var report: startup ? session.tasks?.startup
-        : mode === "services" ? session.tasks?.services : null
+        : mode === "services" && resultsReady ? session.tasks?.services : null
     readonly property string search: (session.query.search || "").trim().toLowerCase()
     readonly property var rows: {
         const items = (startup ? report?.entries : report?.rows) || []

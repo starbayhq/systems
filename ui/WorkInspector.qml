@@ -421,10 +421,17 @@ Flickable {
                 onClicked: inspector.cancel()
             }
             Action {
+                id: endButton
                 text: inspector.strings.t(inspector.pending?.force ? "work.forceQuit" : "work.end")
                 enabled: inspector.valid && inspector.resultsReady && !inspector.queued
                 destructive: true
-                onClicked: if (visible && enabled) inspector.confirm()
+                onClicked: if (visible && enabled) {
+                    if (!inView()) {
+                        endButton.forceActiveFocus()
+                        return inspector.reveal(endButton)
+                    }
+                    inspector.confirm()
+                }
             }
             Item { Layout.fillWidth: true }
         }

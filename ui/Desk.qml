@@ -20,6 +20,10 @@ FocusScope {
     property string returnTo: "overview"
     property bool returnToReport: false
     property bool tuning: false
+    // A short tile cannot fit settings, task filters and the inspector together.
+    // Keep the current page loaded underneath so selection and scroll position survive.
+    readonly property bool optionsPage: tuning && standalone && !engine.failed
+        && height < C.Style.space(422) + settingsRow.implicitHeight
     readonly property alias session: engine
     readonly property int inset: C.Style.space(width < C.Style.space(500) ? 12 : 16)
     readonly property bool small: width - 2 * inset < C.Style.space(775)
@@ -100,7 +104,7 @@ FocusScope {
     Keys.onEscapePressed: back()
     Keys.onPressed: event => {
         if (event.matches(StandardKey.Find)) {
-            if (page !== "tasks") go("tasks")
+            if (page !== "tasks" || tuning) go("tasks")
             jobs.item?.focusSearch()
         } else if (event.modifiers === Qt.ControlModifier && event.key === Qt.Key_P) {
             engine.togglePause()
@@ -133,12 +137,12 @@ FocusScope {
                 implicitHeight: implicitWidth
                 Horizon {
                     anchors.centerIn: parent
-                    visible: desk.summary && !desk.returnToReport
+                    visible: desk.summary && !desk.returnToReport && !desk.optionsPage
                     displaySize: C.Style.space(22)
                 }
                 Press {
                     anchors.fill: parent
-                    visible: !desk.summary || desk.returnToReport
+                    visible: !desk.summary || desk.returnToReport || desk.optionsPage
                     bordered: false
                     horizontalPadding: C.Style.space(3)
                     text: C.I18n.rightToLeft ? "→" : "←"
@@ -150,7 +154,8 @@ FocusScope {
                 objectName: "pageTitle"
                 Layout.fillWidth: true
                 font.pixelSize: Math.round(C.Style.font.heading * 1.1)
-                text: desk.strings.t(["tasks","insights"].includes(desk.page) ? desk.page : "title")
+                text: desk.strings.t(desk.optionsPage ? "options"
+                    : ["tasks","insights"].includes(desk.page) ? desk.page : "title")
                 font.bold: true
             }
             Press {
@@ -207,7 +212,7 @@ FocusScope {
             Layout.fillWidth: true
             Layout.leftMargin: desk.inset
             Layout.rightMargin: desk.inset
-            visible: desk.summary && !engine.failed && engine.meters.length > 0
+            visible: desk.summary && !desk.optionsPage && !engine.failed && engine.meters.length > 0
             implicitHeight: Math.max(headline.implicitHeight, indicator.height) + C.Style.space(10)
             target: issue?.target && issue.target !== desk.channel ? issue.target : "insights"
             description: Health.summary(engine.health, desk.strings)
@@ -252,7 +257,7 @@ FocusScope {
             readonly property bool stacked: desk.width < C.Style.space(875)
             visible: desk.tuning
             Layout.fillWidth: true
-            Layout.leftMargin: desk.inset + (desk.summary ? C.Style.space(10) : 0)
+            Layout.leftMargin: desk.inset + (desk.summary && !desk.optionsPage ? C.Style.space(10) : 0)
             Layout.rightMargin: Layout.leftMargin
             columns: stacked ? 2 : 5
             rowSpacing: C.Style.space(6)
@@ -300,8 +305,32 @@ FocusScope {
                 }
             }
         }
+        ColumnLayout {
+            visible: desk.optionsPage
+            Layout.leftMargin: desk.inset
+            Layout.rightMargin: desk.inset
+            Layout.fillHeight: true
+            Layout.fillWidth: true
+            spacing: desk.gap
+            Ink {
+                Layout.fillWidth: true
+                text: desk.strings.t("options.hint")
+                font.pixelSize: C.Style.font.bodySmall
+                Layout.minimumWidth: 0
+                maximumLineCount: 5
+                wrapMode: Text.WordWrap
+                opacity: .84
+            }
+            Press {
+                Layout.alignment: Qt.AlignRight
+                text: desk.strings.t("options.done")
+                keyText: "Esc"
+                onClicked: desk.back()
+            }
+            Item { Layout.fillHeight: true }
+        }
         Item {
-            visible: engine.failed || !engine.meters.length
+            visible: !desk.optionsPage && (engine.failed || !engine.meters.length)
             Layout.leftMargin: desk.inset
             Layout.rightMargin: desk.inset
             Layout.fillHeight: true
@@ -328,7 +357,7 @@ FocusScope {
             Layout.fillWidth: true
             Layout.leftMargin: desk.inset
             Layout.rightMargin: desk.inset
-            visible: !engine.failed && engine.meters.length > 0
+            visible: !desk.optionsPage && !engine.failed && engine.meters.length > 0
             spacing: desk.gap
             Readouts {
                 id: rail
@@ -359,6 +388,7 @@ FocusScope {
                 sourceComponent: Details {
                     session: engine
                     channel: desk.channel
+                    summaryIssue: status.visible ? status.issue : null
                     // Once the user interacts with the initial graph, it too
                     // should stay open when the desktop is tiled more narrowly.
                     onEngaged: if (desk.splitOverview && desk.page === "overview" && channel) {

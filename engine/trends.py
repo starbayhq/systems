@@ -113,6 +113,28 @@ def _publish(db, pending, minute):
                     peak=max(peak, excluded.peak)""", identity + delta)
 
 
+def _bucket(db, key, start, end):
+    # The primary key starts with time. Aggregate one interval directly from
+    # that range, avoiding a sort of up to 30 days of readings in memory.
+    row = db.execute("""
+        SELECT sum(n) FILTER (WHERE thermal=0), sum(total) FILTER (WHERE thermal=0),
+               max(peak) FILTER (WHERE thermal=0),
+               sum(n) FILTER (WHERE thermal=1), sum(total) FILTER (WHERE thermal=1),
+               max(peak) FILTER (WHERE thermal=1),
+               count(*) FILTER (WHERE thermal NOT IN (0,1) OR n IS NULL)
+        FROM readings WHERE at BETWEEN ? AND ? AND meter=?""", (start, end, key)).fetchone()
+    if row[-1]:
+        raise ValueError("Invalid resource history channel")
+    for thermal, (low, high) in enumerate(((0, 100), (-50, 150))):
+        count, total, peak = row[3 * thermal:3 * thermal + 3]
+        if count is None:
+            continue
+        if (type(count) is not int or not 0 < count <= end - start + 60
+                or not low * count <= total <= high * count or not low <= peak <= high):
+            raise ValueError("Invalid resource history readings")
+        yield thermal, count, total, peak
+
+
 def _history(db, pending, key, span, minute):
     if (type(span) is not int or span not in RANGES or not isinstance(key, str)
             or not _RESOURCE.fullmatch(key)):
@@ -121,15 +143,10 @@ def _history(db, pending, key, span, minute):
     start = minute // step * step - span + step
     totals = {}
     if db is not None:
-        for at, thermal, count, total, peak in db.execute("""
-                SELECT (at / ?) * ?, thermal, sum(n), sum(total), max(peak)
-                FROM readings WHERE at BETWEEN ? AND ? AND meter=?
-                GROUP BY 1, 2""", (step, step, start, minute, key)):
-            low, high = (-50, 150) if thermal else (0, 100)
-            if (thermal not in (0, 1) or type(count) is not int or not 0 < count <= step
-                    or not low * count <= total <= high * count or not low <= peak <= high):
-                raise ValueError("Invalid resource history readings")
-            totals[at, thermal] = count, total, peak
+        for at in range(start, start + span, step):
+            end = min(at + step - 60, minute)
+            for thermal, count, total, peak in _bucket(db, key, at, end):
+                totals[at, thermal] = count, total, peak
 
         # Include this window's unpublished readings without writing just
         # because someone opened history or switched ranges.

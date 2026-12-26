@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="INSTALL.md">Install</a> &nbsp; ✦ &nbsp;
+  <a href="docs/tour.md">Screenshots</a> &nbsp; ✦ &nbsp;
   <a href="#find-what-you-need">Look around</a> &nbsp; ✦ &nbsp;
   <a href="#network-history">Network history</a> &nbsp; ✦ &nbsp;
   <a href="#keyboard-shortcuts">Shortcuts</a> &nbsp; ✦ &nbsp;
@@ -16,9 +17,13 @@
 
 ## Try it
 
-[Install Systems 0.1.7](INSTALL.md) on Omarchy. Open Hatchway or the Omarchy launcher and type **Systems**. You can also search for **system monitor**, **activity monitor** or **task manager**. Click the wave in the bar for Overview or right-click it for Tasks.
+[Install Systems 0.2.0](INSTALL.md) on Omarchy. Open Hatchway or the Omarchy launcher and type **Systems**. You can also search for **system monitor**, **activity monitor** or **task manager**. Click the wave in the bar for Overview or right-click it for Tasks.
 
-Choose **Open window** in the panel or press **Ctrl+O** to open or focus the desktop app. The two views have their own graphs and selections and share one network history. Open **···** to see the running version. Both views follow your shell theme.
+Choose **Open window** in the panel or press **Ctrl+O** to open or focus the desktop app. The two views have their own live graphs and selections. They share saved network totals and optional resource history. Open **···** to see the running version. Both views follow your shell theme.
+
+[![Systems showing processor activity, a measured delay and a suggestion for investigating it](docs/screenshots/overview.png)](docs/tour.md)
+
+[Take the screenshot tour](docs/tour.md) with example readings, or jump to [network use](docs/tour.md#which-app-is-downloading), [drive health](docs/tour.md#where-can-i-save-a-large-file) or [startup apps](docs/tour.md#what-starts-when-i-sign-in).
 
 ## Find what you need
 

@@ -135,6 +135,28 @@ class TrendsTest(unittest.TestCase):
         minutes = self.report(store, 241)
         self.assertEqual([r["count"] for r in minutes[-5:]], [2, 0, 0, 0, 1])
 
+    def test_coarse_buckets_exclude_later_minutes_and_adjacent_intervals(self):
+        store = self.store()
+        for span in (DAY, 7 * DAY, 30 * DAY):
+            step = RANGES[span]
+            with self.subTest(span=span):
+                store.sample([], 0, WALL, clear=True)
+                store.sample([meter(10, -3)], 0, WALL, recording=True)
+                store.sample([meter(40, 44)], step - 60, WALL + step - 60)
+                store.sample([meter(None, 29)], step, WALL + step)
+                store.sample([meter(100, 80)], step + 60, WALL + step + 60)
+                previous, current = self.report(store, step, span=span)[-2:]
+                self.assertEqual((previous["count"], previous["average"], previous["tempPeak"]), (2, 25, 44))
+                self.assertEqual((current["count"], current["peak"], current["tempPeak"]), (0, None, 29))
+                self.assertEqual(self.report(store, step + 60, span=span)[-1]["peak"], 100)
+
+    def test_unrecognized_thermal_channel_keeps_history_unavailable(self):
+        store = self.store()
+        store.sample([meter(22)], 0, WALL, recording=True)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE readings SET thermal=2")
+        self.assertFalse(store.sample([], 1, WALL + 1, key="cpu", span=DAY)["available"])
+
     def test_interleaved_windows_merge_each_measured_second_once(self):
         panel, window = self.store(), self.store()
         panel.sample([meter(20)], 0, WALL, recording=True)

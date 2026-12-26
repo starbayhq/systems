@@ -248,6 +248,28 @@ ShellRoot {
         return true
     }
 
+    // All requests in this fixture go to simulated drives or disposable history.
+    // Exercise a keyboard scroll and then clipping without a focus change (e.g.
+    // a wheel scroll). A hidden activation may reveal but must never submit.
+    function confirmAfterScroll(desk, button) {
+        const view = findVisible(desk, item => item instanceof Local.Details)
+        if (!view || !button?.enabled) return false
+        button.forceActiveFocus()
+        view.reveal(button)
+        if (!button.inView()) return false
+        view.scrollByKey(view.contentHeight)
+        if (!button.inView() && button.activeFocus) return false
+        button.forceActiveFocus()
+        view.reveal(button)
+        // Make clipping deterministic even when the test display is tall.
+        view.contentY = button.mapToItem(view.contentItem, 0, button.height).y + 1
+        if (button.inView()) return false
+        button.clicked()
+        if (desk.session.driveAction || desk.session.trendChange || !button.inView()) return false
+        button.clicked()
+        return true
+    }
+
     function finish(success) {
         poll.stop()
         console.log(success ? "PANEL_PASS" : "PANEL_FAIL step " + stage)
@@ -609,13 +631,20 @@ ShellRoot {
                 tile.item.back()
                 if (tile.item.channel !== "cpu" || rail.currentIndex !== 0) return test.finish(false)
                 if (!test.press(tile.item, "graph.trackApps") || !tile.item.session.trackApps) return test.finish(false)
-                tile.width = 460
+                tile.width = 440
+                tile.height = 380
+                tile.item.toggleOptions()
                 break
             case 44:
                 if (tile.item.summary || !tile.item.session.trackApps || tile.item.channel !== "cpu")
                     return test.finish(false)
+                const hint = test.findVisible(tile.item, item => item.text === tile.item.strings.t("options.hint"))
+                if (!tile.item.optionsPage || !hint || hint.truncated || !test.press(tile.item, "options.done")
+                    || tile.item.tuning || tile.item.channel !== "cpu" || !tile.item.session.trackApps)
+                    return test.finish(false)
+                tile.height = 680
                 tile.item.toggleOptions()
-                if (test.label(tile.item, "openWindow")) return test.finish(false)
+                if (tile.item.optionsPage || test.label(tile.item, "openWindow")) return test.finish(false)
                 // Exercise the action on a receiver that only counts requests.
                 tile.item.standalone = false
                 if (test.label(tile.item, "openWindow")) return test.finish(false)
@@ -630,6 +659,12 @@ ShellRoot {
                 break
             case 46: {
                 if (session.waiting) return
+                const confirm = test.storageItem(desk, "confirm")
+                if (confirm) {
+                    if (!test.confirmAfterScroll(desk, confirm) || session.driveAction?.op !== "mount"
+                            || session.canPause || !test.storageItem(desk, "pending")) return test.finish(false)
+                    break
+                }
                 const health = test.storageItem(desk, "health-toggle-nvme0n1")
                 if (!health?.enabled || !test.storageItem(desk, "health-nvme0n1")?.text.includes("41")
                     || test.storageItem(desk, "health-sda")?.text.includes("°C")
@@ -657,13 +692,16 @@ ShellRoot {
                 if (test.storageItem(desk, "confirm") || session.driveAction) return test.finish(false)
                 session.meters = old
                 test.storageItem(desk, "mount-sdb2").clicked()
-                test.storageItem(desk, "confirm").clicked()
-                if (session.driveAction?.op !== "mount" || session.canPause
-                        || !test.storageItem(desk, "pending")) return test.finish(false)
-                break
+                return // Let the confirmation and its viewport finish layout.
             }
             case 47: {
                 if (session.driveAction || session.waiting) return
+                const confirm = test.storageItem(desk, "confirm")
+                if (confirm) {
+                    if (!test.confirmAfterScroll(desk, confirm) || session.driveAction?.op !== "unmount")
+                        return test.finish(false)
+                    break
+                }
                 if (session.driveResult?.message !== "storage.mounted" || !session.refreshTicket
                         || !test.storageItem(desk, "unmount-sdb2") || test.storageItem(desk, "mount-sdb2")
                         || !test.storageItem(desk, "space-2")
@@ -671,9 +709,7 @@ ShellRoot {
                     return test.finish(false)
                 test.storageItem(desk, "unmount-sda1").clicked()
                 if (!test.label(desk, "storage.closeFiles")) return test.finish(false)
-                test.storageItem(desk, "confirm").clicked()
-                if (session.driveAction?.op !== "unmount") return test.finish(false)
-                break
+                return
             }
             case 48:
                 if (session.driveAction || session.waiting) return
@@ -726,7 +762,7 @@ ShellRoot {
                     return test.finish(false)
                 break
             case 55:
-                if (!test.press(desk, "trends.erase")) return test.finish(false)
+                if (!test.confirmAfterScroll(desk, test.label(desk, "trends.erase"))) return test.finish(false)
                 break
             case 56:
                 if (session.waiting) return
@@ -740,15 +776,23 @@ ShellRoot {
                 if (session.networkAppsEnabled || !test.press(desk, "networkApps.toggle"))
                     return test.finish(false)
                 break
-            case 58:
+            case 58: {
                 if (session.waiting || session.networkApps?.warming) return
-                if (!session.networkApps?.partial || !test.findVisible(desk, item => item.objectName === "network-apps-status"
-                        && item.text.includes(desk.strings.t("networkApps.partial")))
-                        || !test.findVisible(desk, item => item.objectName === "network-apps-name-0" && item.text === "Atlas")
+                const status = test.findVisible(desk, item => item.objectName === "network-apps-status")
+                if (!session.networkApps?.partial || !status?.text.includes(desk.strings.t("networkApps.partial"))
                         || session.points.some(point => point.networkApps)) return test.finish(false)
-                session.dispatch("tick")
+                if (!session.paused) {
+                    if (!test.findVisible(desk, item => item.objectName === "network-apps-name-0" && item.text === "Atlas"))
+                        return test.finish(false)
+                    session.networkApps = Object.assign({}, session.networkApps, {rows:[], total:0})
+                    session.togglePause()
+                    return
+                }
+                if (!status.text.includes(desk.strings.t("paused"))) return test.finish(false)
+                session.togglePause()
                 desk.inspect("memory")
                 break
+            }
             case 59:
                 if (session.waiting) return
                 if (session.networkApps || session.networkAppsEnabled) return test.finish(false)
@@ -777,8 +821,17 @@ ShellRoot {
                 break
             }
             case 63: {
-                if (session.waiting || !session.tasks?.services) return
+                if (session.waiting || session.sentRevision !== session.revision || !session.tasks?.services) return
                 const services = test.findVisible(desk, item => item.objectName === "taskSources")
+                if (!session.query.search) {
+                    // A routine refresh keeps the rows. A new filter invalidates them immediately.
+                    session.dispatch("tick")
+                    if (!session.waiting || !services.resultsReady || !services.rows.length) return test.finish(false)
+                    session.change({search:"pipewire"})
+                    if (services.resultsReady || services.report || services.rows.length || services.note())
+                        return test.finish(false)
+                    return
+                }
                 services.focusFirst()
                 if (services.currentKey !== "732:77" || services.rows[0].unit !== "pipewire.service")
                     return test.finish(false)

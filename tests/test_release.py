@@ -23,7 +23,7 @@ class ReleaseTests(unittest.TestCase):
         source, output = folder / "source", folder / "artifacts"
         output.mkdir(parents=True)
         for path in ("LICENSE", "manifest.json", "CHANGELOG.md", "INSTALL.md", "Systems.qml",
-                     "monitor.py", "tools/desktop.py", "tools/package.py", "desktop/shell.qml",
+                     "monitor.py", "tools/desktop.py", "tools/widget.py", "tools/package.py", "desktop/shell.qml",
                      "desktop/starbay.systems.desktop", "ui/Product.js", "assets/icon.svg",
                      "assets/starbay.systems.svg", "assets/logo-dark.svg", "i18n/en.json", "engine/__init__.py"):
             (source / path).parent.mkdir(parents=True, exist_ok=True)
@@ -49,6 +49,7 @@ class ReleaseTests(unittest.TestCase):
                 tar.extractall(self.root, filter="data")
             root = self.root / name.removesuffix(".tar.gz")
             self.assertEqual((root / "LICENSE").read_bytes(), (a / "LICENSE").read_bytes())
+            self.assertEqual((root / "tools/widget.py").read_bytes(), (a / "tools/widget.py").read_bytes())
             if name.endswith("-omarchy.tar.gz"):
                 widget = root / "starbay.systems"
                 manifest = json.loads((widget / "manifest.json").read_bytes())

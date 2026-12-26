@@ -4,6 +4,7 @@ Use real local counters with disposable app state. Only aggregate timings
 leave the temporary directory. The compositor is outside the measurement.
 """
 
+import argparse
 import ctypes
 import json
 import os
@@ -29,17 +30,32 @@ PROBE = """
         target: desk.session
         function onReplyProcessed(effect) {
             if (desk.session.failed || desk.session.paused) return
+            if (marker.extended && desk.page === "overview") {
+                desk.inspect("memory")
+                desk.session.trendSpan = 86400
+                return
+            }
+            if (marker.extended && desk.page === "detail") {
+                if (!desk.session.trends?.recording) {
+                    desk.session.setTrends({recordTrends:true})
+                    return
+                }
+                if (!desk.session.trendData) return
+            }
             if (desk.page === "tasks" && !desk.session.tasks) return
+            if (marker.extended && desk.page === "tasks" && !desk.session.tasks[desk.session.query.mode]) return
             if (desk.page === "insights" && !desk.session.insights) return
             if (++marker.replies >= 2) marker.restart()
         }
     }
     Timer {
         id: marker
+        readonly property bool extended: Quickshell.env("SYSTEMS_BENCH_EXTENDED") === "1"
         property int replies: 0
         interval: 250
         onTriggered: {
-            console.log("SYSTEMS_COST", desk.page)
+            const page = desk.page === "detail" ? "history" : desk.session.query.mode
+            console.log("SYSTEMS_COST", extended ? page : desk.page)
             if (replies === 10) advance.start()
         }
     }
@@ -48,8 +64,13 @@ PROBE = """
         interval: 250
         onTriggered: {
             marker.replies = 0
-            if (desk.page === "overview") desk.go("tasks")
-            else if (desk.page === "tasks") desk.go("insights")
+            if (marker.extended && desk.page === "detail") {
+                desk.session.change({mode:"services"})
+                desk.go("tasks")
+            } else if (marker.extended && desk.session.query.mode === "services")
+                desk.session.change({mode:"startup"})
+            else if (desk.page === "overview") desk.go("tasks")
+            else if (!marker.extended && desk.page === "tasks") desk.go("insights")
             else {
                 desk.session.togglePause()
                 idle.start()
@@ -92,9 +113,10 @@ def combined(pair):
     return benchmark.Sample(a.wall, a.cpu + b.cpu, a.rss + b.rss, pss)
 
 
-def measure(folder):
+def measure(folder, *, extended=False):
     bundle = folder / desktop.APP
     env = benchmark.environment(folder)
+    env["SYSTEMS_BENCH_EXTENDED"] = "1" if extended else "0"
     env.update({k: os.environ[k] for k in ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")})
     env.update(OMARCHY_PATH="/usr/share/omarchy", DBUS_SYSTEM_BUS_ADDRESS="disabled:",
                QT_QPA_PLATFORM="wayland", QT_QUICK_BACKEND="software")
@@ -110,7 +132,8 @@ def measure(folder):
     with subprocess.Popen(["/usr/bin/qs", "--no-color", "-p", entry], env=env, cwd=folder,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as child:
         try:
-            for page in ("overview", "tasks", "insights", "paused"):
+            pages = ("history", "services", "startup") if extended else ("overview", "tasks", "insights")
+            for page in (*pages, "paused"):
                 readings = []
                 for line in child.stdout:
                     if re.search("TypeError|ReferenceError|Binding loop|Unable to assign", line):
@@ -141,5 +164,8 @@ def measure(folder):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--extended", action="store_true", help="Measure History, Services and Startup")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=private_runtime()) as temp:
-        measure(Path(temp))
+        measure(Path(temp), extended=args.extended)

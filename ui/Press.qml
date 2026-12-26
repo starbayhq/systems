@@ -16,6 +16,20 @@ Controls.AbstractButton {
     readonly property color mark: Tone.accent(ink, C.Color.menu.background,
         destructive ? C.Color.urgent : C.Color.menu.selectedText)
 
+    // A clipped control is still "visible" to Qt and can receive Return,
+    // Space or an accessibility action. Check geometry at confirmation time,
+    // never via enabled, so Tab can still focus and reveal a hidden control.
+    function inView() {
+        if (!visible || width <= 0 || height <= 0) return false
+        for (let clipper = parent; clipper; clipper = clipper.parent) {
+            if (!clipper.clip) continue
+            const box = mapToItem(clipper, 0, 0, width, height)
+            if (box.x < -0.5 || box.y < -0.5 || box.x + box.width > clipper.width + 0.5
+                    || box.y + box.height > clipper.height + 0.5) return false
+        }
+        return true
+    }
+
     hoverEnabled: true
     focusPolicy: Qt.TabFocus
     horizontalPadding: C.Style.space(9)

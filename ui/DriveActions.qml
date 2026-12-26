@@ -134,7 +134,10 @@ ColumnLayout {
                 enabled: !!controls.selected && controls.storage.available
                 Accessible.description: controls.title + " " + target.text
                 onActiveFocusChanged: if (activeFocus) controls.storage.reveal(confirm)
-                onClicked: if (visible && enabled) controls.storage.confirm(controls.selected.key)
+                onClicked: if (visible && enabled) {
+                    if (!inView()) return controls.storage.reveal(confirm)
+                    controls.storage.confirm(controls.selected.key)
+                }
             }
         }
     }

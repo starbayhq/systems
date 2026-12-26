@@ -51,7 +51,8 @@ def build(source, output):
     bundle = source.parent / (base + "-omarchy")
     bundle.mkdir()
     (source.parent / "starbay.systems").rename(bundle / "starbay.systems")
-    for name in ("desktop/shell.qml", "desktop/starbay.systems.desktop", "tools/desktop.py", "INSTALL.md", "LICENSE"):
+    for name in ("desktop/shell.qml", "desktop/starbay.systems.desktop", "tools/desktop.py",
+                 "tools/widget.py", "INSTALL.md", "LICENSE"):
         target = bundle / name
         target.parent.mkdir(exist_ok=True)
         shutil.copyfile(source / name, target)

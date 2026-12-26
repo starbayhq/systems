@@ -6,7 +6,7 @@ The desktop app and bar widget work independently. You can install either one or
 
 Drive health uses the running UDisks2 service with GIO and JSON-GLib when available. Systems can show storage capacity without these optional health reports.
 
-The **Omarchy bundle** includes a ready-to-use widget and a desktop installer. Open a terminal inside the extracted `systems-0.1.7-omarchy` directory. Start with the validation command below.
+The **Omarchy bundle** includes both installers. Open a terminal inside the extracted `systems-0.2.0-omarchy` directory and choose the bar widget, the desktop app or both.
 
 If you have the **source archive** or a checkout instead, open a terminal in its root and build the same widget first. Choose a fresh output directory each time.
 
@@ -14,13 +14,31 @@ If you have the **source archive** or a checkout instead, open a terminal in its
 /usr/bin/python3 -IBS tools/package.py "$PWD/starbay.systems"
 ```
 
-Check the package before installing it.
+## Bar widget
+
+Run this once to install and enable Systems. The installer checks the widget before adding it to the bar.
 
 ```sh
-omarchy plugin validate "$PWD/starbay.systems"
+/usr/bin/python3 -IBS tools/widget.py "$PWD/starbay.systems"
 ```
 
+Click the wave for Overview or right-click it for Tasks. Hover over it to check the version. **Open window** appears when you also have the desktop app.
+
+If Systems was installed but the shell wasn’t ready, wait until the bar appears. Run `omarchy-shell shell rescanPlugins`, wait a moment, then run `omarchy plugin enable starbay.systems`.
+
+### Update the widget
+
+For an earlier manual installation, including 0.1.1, run this from the new package.
+
+```sh
+/usr/bin/python3 -IBS tools/widget.py --update "$PWD/starbay.systems"
+```
+
+The update keeps the widget’s position and enabled state. It prints the path to the previous version. To restore that version, run the same update command with the printed path in place of `"$PWD/starbay.systems"`. If the filesystem can’t exchange the folders atomically, the existing widget stays in place. For a Git checkout or linked widget, use its original installer.
+
 ## Desktop app
+
+Use the same command for a first install or an update.
 
 ```sh
 /usr/bin/python3 -IBS tools/desktop.py "$PWD/starbay.systems"
@@ -28,40 +46,9 @@ omarchy plugin validate "$PWD/starbay.systems"
 
 Type **Systems** in Hatchway or the Omarchy launcher. If a previous window is open, press **Ctrl+Q** in that window and reopen it after updating. Launching again focuses an existing window.
 
-## Bar widget
-
-For a first install, copy the package into your plugins directory and enable it. These commands leave an existing widget in place.
-
-```sh
-plugins="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins"
-mkdir -p "$plugins"
-if [ ! -e "$plugins/starbay.systems" ] && [ ! -L "$plugins/starbay.systems" ]; then
-    cp -RT "$PWD/starbay.systems" "$plugins/starbay.systems" &&
-        omarchy plugin enable starbay.systems
-fi
-```
-
-Click the wave for Overview. Right-click it for Tasks. Hover over it to see the installed version. **Open window** appears when the desktop launcher is available.
-
-### Update a local bar install
-
-For a widget installed by copying the package, stage the new folder beside the plugins directory. The exchange keeps your bar placement and saves the old widget in the printed backup location. This requires GNU `mv` with exchange support and a filesystem that supports atomic exchanges. Keep git-managed plugins under their original installer.
-
-```sh
-base="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy"
-live="$base/plugins/starbay.systems"
-if [ -d "$live" ] && [ ! -L "$live" ] && [ ! -e "$live/.git" ]; then
-    backup=$(mktemp -d "$base/.systems-XXXXXXXX") &&
-        cp -RT "$PWD/starbay.systems" "$backup/starbay.systems" &&
-        omarchy plugin validate "$backup/starbay.systems" &&
-        mv --exchange --no-copy -T "$backup/starbay.systems" "$live" &&
-        printf 'Previous widget saved in %s\n' "$backup"
-fi
-```
-
 ## Stop using Systems
 
-Run `omarchy plugin disable starbay.systems` to stop the bar widget and its periodic checks. Close the standalone window as well to stop all sampling. To remove a manually installed widget, move its `starbay.systems` directory out of the plugins folder. For the desktop app, remove the following Systems files under `$XDG_DATA_HOME` (normally `~/.local/share`) after closing it.
+Run `omarchy plugin disable starbay.systems` to stop the bar widget and its periodic checks. Close the standalone window as well to stop all sampling. To remove a manually installed widget, move `~/.config/omarchy/plugins/starbay.systems` out of the plugins folder. Backups from updates stay in hidden `.systems-*` folders beside it. For the desktop app, remove the following Systems files under `$XDG_DATA_HOME` (normally `~/.local/share`) after closing it.
 
 - `applications/starbay.systems.desktop`
 - `icons/hicolor/scalable/apps/starbay.systems.svg`

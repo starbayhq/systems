@@ -11,6 +11,7 @@ ColumnLayout {
     id: notes
     required property var session
     property string channel: ""
+    property var summaryIssue: null
     property bool expanded: false
     readonly property var words: session.strings
     readonly property var health: session.health
@@ -67,7 +68,8 @@ ColumnLayout {
                 spacing: C.Style.space(5)
                 Line {
                     id: title
-                    text: Health.headline(item.issue, notes.words)
+                    text: item.issue && item.issue === notes.summaryIssue
+                        ? notes.words.t("health.next") : Health.headline(item.issue, notes.words)
                     color: notes.warning
                     font.bold: true
                 }

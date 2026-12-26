@@ -179,7 +179,13 @@ ColumnLayout {
                     .arg(C.I18n.formatNumber(prompt.count)) : ""
             enabled: prompt.valid && !prompt.checking && prompt.resultsReady
             onActiveFocusChanged: if (activeFocus) prompt.revealButton(closeButton)
-            onClicked: if (visible && enabled) prompt.confirm()
+            onClicked: if (visible && enabled) {
+                if (!inView()) {
+                    closeButton.forceActiveFocus()
+                    return prompt.revealButton(closeButton)
+                }
+                prompt.confirm()
+            }
         }
         Item { Layout.fillWidth: true }
     }
