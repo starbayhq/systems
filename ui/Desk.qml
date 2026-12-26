@@ -13,6 +13,7 @@ FocusScope {
     required property var strings
     property DriveJob driveWorker: DriveJob {}
     property string firstPage: "overview"
+    property int initialRows: 0
     property bool standalone: false
     property bool windowAvailable: false
     property string page: firstPage
@@ -38,8 +39,10 @@ FocusScope {
     readonly property string uptime: engine.uptime == null ? "" : strings.t("uptime").arg(Units.pretty(engine.uptime, "s"))
     signal dismiss()
     signal openWindow()
-    implicitHeight: summary ? header.implicitHeight + rail.implicitHeight + actions.implicitHeight + 1
-                     + (status.visible ? status.implicitHeight + gap : 0)
+    readonly property bool reservingRows: initialRows > 0 && !engine.failed && !engine.meters.length
+    implicitHeight: summary ? header.implicitHeight + actions.implicitHeight + 1
+                     + (reservingRows ? initialRows * rail.preferredRowSize : rail.implicitHeight)
+                     + (reservingRows || status.visible ? status.implicitHeight + gap : 0)
                      + settingsRow.implicitHeight * (tuning ? 1 : 0) + gap * (tuning ? 5 : 4)
                    : C.Style.space(634)
     focus: true

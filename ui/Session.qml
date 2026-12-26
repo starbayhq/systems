@@ -367,8 +367,12 @@ Item {
             else if (needsPoll && !paused) dispatch("tick")
             else {
                 if (poll && !paused) {
-                    tick.interval = warmingUp || points.length < 2 || (packet.jobs && !tasks?.rows?.some(r => r.cpu != null)
-                                    && tasks?.rows?.length) ? 550 : intervalMs
+                    // Rates need two readings. Keep the first Overview interval
+                    // above the 250 ms graph cutoff without changing live refresh.
+                    const waitingForCpu = packet.jobs && tasks?.rows?.length && !tasks.rows.some(r => r.cpu != null)
+                    if (warmingUp || waitingForCpu) tick.interval = 550
+                    else if (points.length < 2) tick.interval = page === "overview" ? 350 : 550
+                    else tick.interval = intervalMs
                     tick.restart()
                 }
                 if (listing && revision !== sentRevision && !edit.running) dispatch("view")

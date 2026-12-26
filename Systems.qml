@@ -13,6 +13,9 @@ Ui.BarWidget {
     implicitWidth: knob.implicitWidth
     implicitHeight: knob.implicitHeight
     property string entry: "overview"
+    // Allow for graphics and a battery or a second card on first open.
+    // Between opens retain just the number of rows, never their readings.
+    property int overviewRows: 6
     property bool requested: false
     readonly property bool locked: bar?.sessionLocked ?? false
     readonly property bool opened: requested && !locked
@@ -32,6 +35,8 @@ Ui.BarWidget {
     }
     function open() { if (!opened) show("overview") }
     function close() {
+        const rows = mount.item?.session.meters.length
+        if (rows) overviewRows = rows
         requested = false
         // Release input and the sampler immediately. Omarchy still draws
         // the last page until the panel has finished fading out.
@@ -94,6 +99,7 @@ Ui.BarWidget {
             focus: true
             sourceComponent: Local.Desk {
                 firstPage: host.entry
+                initialRows: host.overviewRows
                 strings: words
                 driveWorker: driveJob
                 windowAvailable: host.hasWindowLauncher()

@@ -58,6 +58,7 @@ ShellRoot {
     }
     Local.CheckpointTimer { id: schedule; enabled: false }
     property var firstSessionWords
+    property int overviewHeight: 0
 
     // Omarchy leaves the surface mapped during its closing animation. Check
     // every visible frame, including the instant before the opacity changes.
@@ -1080,6 +1081,7 @@ ShellRoot {
             }
             case 81: {
                 if (!session?.meters.length || session.waiting) return
+                test.overviewHeight = desk.QsWindow.window.contentHeight
                 const close = test.findVisible(desk, item => item instanceof Local.Press && item.text === "×")
                 if (!close || !fade.checkClose(desk, () => pointerEvents.mouseClick(
                     close, close.width / 2, close.height / 2, Qt.LeftButton, 0, 0))) return test.finish(false)
@@ -1097,13 +1099,15 @@ ShellRoot {
                 fade.popup = null
                 // Reopen before the outgoing Tasks surface can unmap.
                 panel.open()
-                if (!panel.opened || panel.desk?.page !== "overview" || panel.desk === desk)
+                if (!panel.opened || panel.desk?.page !== "overview" || panel.desk === desk
+                    || panel.desk.session.meters.length || popup.contentHeight !== test.overviewHeight)
                     return test.finish(false)
                 break
             }
             case 84:
                 if (!session?.meters.length || session.waiting) return
-                if (!desk.focus || !desk.parent.focus) return test.finish(false)
+                if (!desk.focus || !desk.parent.focus || desk.QsWindow.window.contentHeight !== test.overviewHeight)
+                    return test.finish(false)
                 if (!fade.checkClose(desk, () => panel.togglePanel())) return test.finish(false)
                 fade.popup = null
                 host.sessionLocked = true
