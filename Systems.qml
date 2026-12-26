@@ -1,0 +1,91 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons as C
+import qs.Ui as Ui
+import "ui" as Local
+import "ui/Product.js" as Product
+
+Ui.BarWidget {
+    id: host
+    moduleName: Product.desktopId
+    implicitWidth: knob.implicitWidth
+    implicitHeight: knob.implicitHeight
+    property string entry: ""
+    readonly property bool locked: bar?.sessionLocked ?? false
+    readonly property bool opened: entry !== "" && !locked
+    readonly property var desk: mount.item
+
+    function show(view) {
+        if (locked) return
+        if (desk && desk.page === view) close()
+        else if (desk) desk.go(view)
+        else entry = view
+    }
+    function open() { if (!opened) show("overview") }
+    function close() { entry = "" }
+    function togglePanel() { opened ? close() : open() }
+    onLockedChanged: if (locked) close()
+
+    function hasWindowLauncher() {
+        if (!DesktopEntries.applications.values.length) return false
+        const app = DesktopEntries.byId(Product.desktopId)
+        return !!app && !app.noDisplay && !!app.execString
+    }
+
+    C.Translations { id: words; directory: Qt.resolvedUrl("i18n") }
+    Local.DriveJob { id: driveJob }
+    // Network counters only. No resident worker or process scans while closed.
+    Process {
+        id: checkpoint
+        command: ["/usr/bin/python3", "-IBS", decodeURIComponent(Qt.resolvedUrl("monitor.py").toString().slice(7)), "--baseline"]
+        running: true
+    }
+    Local.CheckpointTimer {
+        onDue: if (!host.opened || host.desk?.session.failed) checkpoint.running = true
+    }
+    Ui.BarIconButton {
+        id: knob
+        anchors.fill: parent
+        bar: host.bar
+        tooltipText: words.t("barTip").arg(Product.release)
+        iconComponent: Local.SignalIcon {
+            ink: knob.foreground
+            displaySize: knob.visualIconSize
+        }
+        onPressed: button => button === Qt.RightButton ? host.show("tasks") : host.togglePanel()
+    }
+    Ui.KeyboardPanel {
+        id: popup
+        padding: 0
+        borderSpec: C.Border.surfaceSpec("menu", "border", C.Color.menu.border, C.Style.space(2))
+        owner: host
+        anchorItem: knob
+        bar: host.bar
+        open: host.opened
+        yielding: !!driveJob.active
+        focusTarget: mount.item
+        contentWidth: fittedContentWidth(C.Style.space(mount.item?.page === "overview" ? 464 : 1072))
+        contentHeight: fittedContentHeight(mount.item?.implicitHeight || C.Style.space(340))
+
+        Loader {
+            id: mount
+            anchors.fill: parent
+            active: host.opened
+            focus: true
+            sourceComponent: Local.Desk {
+                firstPage: host.entry
+                strings: words
+                driveWorker: driveJob
+                windowAvailable: host.hasWindowLauncher()
+                onOpenWindow: {
+                    if (!host.opened || !host.hasWindowLauncher()) return
+                    C.Util.execArgv(["uwsm-app", "--", "gtk-launch", "--", Product.desktopId + ".desktop"])
+                    host.close()
+                }
+                onDismiss: host.close()
+            }
+        }
+    }
+}

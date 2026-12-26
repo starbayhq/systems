@@ -1,0 +1,302 @@
+"""Local network accounting. Preserve measured bytes even across a date boundary."""
+
+from datetime import date
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+
+from .recording import read_setting, replace_private, write_setting
+from .traffic import _changes, _time, _valid
+
+_LIMIT = 131072
+_DAYS, _MONTHS = 90, 24
+_ERRORS = (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError)
+
+
+def _day(wall):
+    if not _time(wall):
+        raise ValueError("Invalid clock")
+    return date.fromtimestamp(wall).isoformat()
+
+
+def _verify(data):
+    # Never replace damaged or newer state with a fresh zero baseline.
+    if (not isinstance(data, dict) or data["version"] != 1 or not _time(data["last"])
+            or not isinstance(data["boot"], str) or not data["boot"]
+            or not _valid(data["total"]) or type(data["partial"]) is not bool):
+        raise ValueError("Unknown network history format")
+    _day(data["started"])
+    date.fromisoformat(data["day"])
+    if data["day"] not in data["days"] or data["day"][:7] not in data["months"]:
+        raise ValueError("Missing current calendar period")
+    for field, limit in (("days", _DAYS), ("months", _MONTHS), ("links", 512)):
+        rows = data[field]
+        if not isinstance(rows, dict) or len(rows) > limit:
+            raise ValueError("Invalid history table")
+        for name, pair in rows.items():
+            if not _valid(pair):
+                raise ValueError("Invalid transfer counts")
+            if field != "links":
+                date.fromisoformat(name + ("-01" if field == "months" else ""))
+    gaps = data.get("gaps", {})
+    if (not isinstance(gaps, dict) or any(
+            value is not True or (key != "total" and key not in data["days"] and key not in data["months"])
+            for key, value in gaps.items())):
+        raise ValueError("Invalid history gaps")
+
+
+def _lock(path, follow):
+    # A directory lock survives atomic file replacement. Never wait on another bar.
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError("Expected a private directory")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not follow:
+                raise
+            return fd, True
+        return fd, False
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def _load(path, directory):
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size > _LIMIT):
+            raise PermissionError("Expected a private checkpoint")
+        data = json.loads(os.read(fd, _LIMIT))
+        _verify(data)
+        # Old checkpoints noted missing readings without saying when. Keep
+        # that caveat on the cumulative figure without guessing dates.
+        gaps = data.setdefault("gaps", {})
+        if data["partial"] and not gaps:
+            gaps["total"] = True
+        return data
+    finally:
+        os.close(fd)
+
+
+def _save(path, directory, data):
+    payload = json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
+    if len(payload) > _LIMIT:
+        raise ValueError("Checkpoint too large")
+    replace_private(directory, path.name, payload)
+
+
+def _add(pair, delta):
+    pair[0] += delta[0]
+    pair[1] += delta[1]
+
+
+def _advance(data, links, boot, now, wall, day, session, generation):
+    month = day[:7]
+    delta = [0, 0]
+    existing = data is not None
+    gap = generation is not None and (data is None or data.get("generation") != generation)
+    if data is None:
+        start = wall
+        if not gap and session and session.get("persisted") and _time(session.get("started")):
+            seed = [session.get("download"), session.get("upload")]
+            if 0 < session["started"] <= wall and _valid(seed) and _day(session["started"]) == day:
+                start, delta = session["started"], seed
+        data = dict(version=1, started=start, total=[0, 0], days={}, months={}, day=day,
+                    partial=False, gaps={})
+    elif gap or boot != data["boot"]:
+        gap = True
+    elif now <= data["last"]:
+        return data, False
+    else:
+        delta, gap = _changes(data["links"], links)
+
+    data.update(boot=boot, last=now, links=links)
+    if generation is not None:
+        data["generation"] = generation
+    gaps = data["gaps"]
+    # With no earlier checkpoint the running total starts here.
+    if gap and existing:
+        gaps["total"] = True
+
+    _add(data["total"], delta)
+    # There is no evidence for which side of midnight a transfer belongs to.
+    # Keep a same-month delta in its month, and every delta in the overall total.
+    for field, key, limit in (("days", day, _DAYS), ("months", month, _MONTHS)):
+        rows = data[field]
+        previous = data["day"][:len(key)]
+        if links:
+            # A disconnected device is not evidence of zero usage that day.
+            counts = rows.setdefault(key, [0, 0])
+            if previous == key:
+                _add(counts, delta)
+        if gap or (previous != key and any(delta)):
+            gaps[previous] = True
+            if key in rows:
+                gaps[key] = True
+        if len(rows) > limit:
+            oldest = min(k for k in rows if k != key)
+            del rows[oldest]
+            gaps.pop(oldest, None)
+    data["partial"] = bool(gaps)
+    if links:
+        data["day"] = day
+    return data, gap
+
+
+def _summary(data, day, known_day):
+    today = data["days"].get(day)
+    month = data["months"].get(day[:7])
+    gaps = data["gaps"]
+    result = dict(day=day, started=data["started"], partial=data["partial"], total=data["total"][:],
+                  partialToday=day in gaps, partialMonth=day[:7] in gaps, partialTotal="total" in gaps,
+                  today=today and today[:], month=month and month[:])
+    if known_day == day:
+        return result
+    for key in ("days", "months"):
+        result[key] = []
+        for period, pair in sorted(data[key].items(), reverse=True):
+            row = dict(date=period, download=pair[0], upload=pair[1])
+            if period in gaps:
+                row["partial"] = True
+            result[key].append(row)
+    return result
+
+
+class History:
+    """One bounded checkpoint shared by bar instances and the panel."""
+
+    def __init__(self, path=None, boot=None, *, follow=False):
+        root = os.getenv("XDG_STATE_HOME") or Path.home() / ".local/state"
+        self.path = Path(path) if path else Path(root) / "systems/network-history.json"
+        self.boot = boot
+        self.follow = follow
+        self.read_only = False
+        self.recording = None
+        self._data = self._saved = self._directory = None
+        self._provisional = None
+
+    def sample(self, totals, now, wall, session=None, *, known_day=None, recording=None, checkpoint=False):
+        """Only an explicit boolean changes the preference. Never sample while off."""
+        self.recording = None
+        self.read_only = False
+        if not self.path.is_absolute() or not _time(now):
+            return None
+        try:
+            if self._directory is None:
+                # One owner across panel instances, baseline timers and toggles.
+                directory, self.read_only = _lock(self.path, self.follow)
+                if self.read_only:
+                    try:
+                        if checkpoint:
+                            return None
+                        return self._preview(directory, totals, now, wall, known_day)
+                    finally:
+                        os.close(directory)
+                self._directory = directory
+            enabled, generation = read_setting(self._directory)
+            if type(recording) is bool and recording != enabled:
+                if not recording:
+                    # Preserve only the last reading made before the request.
+                    # A failed checkpoint must not prevent turning recording off.
+                    try:
+                        self._flush()
+                    except _ERRORS:
+                        pass
+                enabled, generation = write_setting(self._directory, recording)
+                known_day = None
+            self.recording = enabled
+            if not enabled:
+                # Re-read the committed checkpoint in case the final flush
+                # failed. Ignore live counters and release the lock promptly.
+                try:
+                    if checkpoint:
+                        return None
+                    saved = _load(self.path, self._directory)
+                    return self._report(saved, _day(wall), known_day) if saved else None
+                finally:
+                    self.close()
+            day = _day(wall)
+            if not self.boot:
+                self.boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            if not self.boot:
+                return None
+            links = {name: list(pair) for name, pair in totals.items() if _valid(pair)}
+            if len(links) > 512:
+                return None
+            if self._data is None:
+                self._data = _load(self.path, self._directory)
+            if self._data is None and not links:
+                self.close()
+                return None
+            old_day = self._data and self._data["day"]
+            self._data, gap = _advance(self._data, links, self.boot, now, wall, day, session, generation)
+            if checkpoint or gap or self._saved is None or now - self._saved >= 120 or old_day != self._data["day"]:
+                self._flush()
+            # No calendar is sent on a checkpoint. Preserve a reader's
+            # provisional date until its next visible sample can replace it.
+            if checkpoint:
+                return None
+            return self._report(self._data, day, known_day)
+        except _ERRORS:
+            if self._data is None or self.recording is None:
+                self.close()
+            return None
+
+    def _report(self, data, day, known_day, provisional=None):
+        # A reader can cross midnight before the writer publishes yesterday's
+        # final counts. Refresh cached days and months once that estimate
+        # changes, including when the reader takes over as writer.
+        if self._provisional is not None and self._provisional != provisional:
+            known_day = None
+        self._provisional = provisional
+        return _summary(data, day, known_day)
+
+    def _preview(self, directory, totals, now, wall, known_day):
+        # The bar and standalone window can overlap. Project from the latest
+        # atomically published checkpoint, never from a previous projection.
+        # Do not retain the data or descriptor when retrying the lock.
+        saved = _load(self.path, directory)
+        enabled, generation = read_setting(directory)
+        self.recording = enabled
+        if not saved:
+            return None
+        day = _day(wall)
+        provisional = None
+        if enabled and generation == saved.get("generation"):
+            if not self.boot:
+                self.boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            if saved["boot"] == self.boot and len(totals) <= 512:
+                if saved["day"] != day:
+                    provisional = saved["last"]
+                links = {name: list(pair) for name, pair in totals.items() if _valid(pair)}
+                _advance(saved, links, self.boot, now, wall, day, None, generation)
+        return self._report(saved, day, known_day, provisional)
+
+    def _flush(self):
+        if self._data and self._saved != self._data["last"]:
+            # Retry on the next sample if an early checkpoint fails.
+            self._saved = None
+            _save(self.path, self._directory, self._data)
+            self._saved = self._data["last"]
+
+    def close(self):
+        try:
+            if self.recording:
+                self._flush()
+        except _ERRORS:
+            pass
+        finally:
+            if self._directory is not None:
+                os.close(self._directory)
+            self._directory = self._data = self._saved = None

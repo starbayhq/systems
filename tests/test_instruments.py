@@ -1,0 +1,378 @@
+"""Synthetic procfs, sysfs and NVML only. No driver or desktop required."""
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from engine.gpu_apps import Clients
+from engine.instruments import Instruments, _number
+
+
+def facts(item):
+    return {key: (value, unit) for key, value, unit in item["facts"]}
+
+
+class Driver:
+    def __init__(self):
+        self.calls = []
+        self.closed = 0
+
+    def nvmlInit_v2(self):
+        return 0
+
+    def nvmlShutdown(self):
+        self.closed += 1
+        return 0
+
+    def nvmlDeviceGetHandleByPciBusId_v2(self, address, out):
+        self.calls.append(address.value)
+        out._obj.value = 0x100000001
+        return 0
+
+    def nvmlDeviceGetName(self, handle, buffer, size):
+        buffer.value = b"NVIDIA Test"
+        return 0
+
+    def nvmlDeviceGetUtilizationRates(self, handle, out):
+        out._obj.gpu = 0
+        return 0
+
+    def nvmlDeviceGetMemoryInfo(self, handle, out):
+        out._obj.used, out._obj.total = 2**33 + 435 * 2**20, 2**34
+        return 0
+
+    def nvmlDeviceGetMemoryInfo_v2(self, handle, out):
+        if out._obj.version != 0x02000028:
+            return 2
+        out._obj.used, out._obj.total = 2**33, 2**34
+        out._obj.reserved = 435 * 2**20
+        return 0
+
+    def nvmlDeviceGetTemperature(self, handle, sensor, out):
+        out._obj.value = 46
+        return 0
+
+    def nvmlDeviceGetClockInfo(self, handle, domain, out):
+        out._obj.value = 1090
+        return 0
+
+    def nvmlDeviceGetPowerUsage(self, handle, out):
+        out._obj.value = 88030
+        return 0
+
+    def nvmlDeviceGetFanSpeed(self, handle, out):
+        out._obj.value = 47
+        return 0
+
+
+class InstrumentsTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.monitor = Instruments(self.base / "proc", self.base / "sys", self.base / "pci.ids")
+        self.addCleanup(self.monitor.close)
+
+    def write(self, path, value):
+        target = self.base / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(value))
+
+    def sample(self, now, **options):
+        items = self.monitor.read(now, **options)
+        result = {item["key"]: item for item in items}
+        self.assertEqual(len(items), len(result))
+        return result
+
+    def test_absent_data(self):
+        items = self.sample(0)
+        self.assertEqual(set(items), {"cpu", "memory", "disk", "network"})
+        self.assertTrue(all(item["value"] is None for item in items.values()))
+
+    def test_cpu_memory_pressure(self):
+        self.write("proc/stat", "cpu 10 1 2 3 4 0 0 0 4\ncpu0 10 1 2 3 4 0 0 0 4")
+        self.write("proc/cpuinfo", "model name : Example CPU\ncore id : 0\n\ncore id : 0")
+        self.write("sys/class/hwmon/hwmon2/name", "coretemp")
+        self.write("sys/class/hwmon/hwmon2/temp1_input", 62250)
+        self.write("proc/meminfo", "MemTotal: 100 kB\nMemFree: 1 kB\nMemAvailable: 20 kB\n"
+                   "SwapTotal: 5 kB\nSwapFree: 3 kB")
+        for kind in ("cpu", "memory", "io"):
+            self.write("proc/pressure/" + kind, "some avg10=0.52 avg60=0.25\nfull avg10=0.01")
+        self.assertIsNone(self.sample(1)["cpu"]["value"])
+        self.write("proc/stat", "cpu 12 1 2 10 5 0 0 0 6\ncpu0 12 1 2 10 5 0 0 0 6\ncpu1 0 0 0 1")
+        data = self.sample(2)
+        self.assertEqual(data["cpu"]["value"], 20)
+        self.assertEqual(data["cpu"]["name"], "Example CPU")
+        self.assertEqual(data["cpu"]["cores"], [20, None])
+        self.assertEqual(facts(data["cpu"])["Physical cores"], (1, ""))
+        self.assertEqual(facts(data["cpu"])["Temperature"], (62.25, "°C"))
+        self.assertEqual(data["memory"]["value"], 80)
+        self.assertEqual(facts(data["memory"])["Swap used"], (2048, "B"))
+        for kind in ("cpu", "memory", "disk"):
+            self.assertEqual(facts(data[kind])["Pressure (10s)"], (0.52, "%"))
+
+    def test_io_deltas(self):
+        for path in ("sys/block/sda/device", "sys/class/net/eth0/device"):
+            (self.base / path).mkdir(parents=True)
+        self.write("proc/diskstats", "8 0 sda 0 0 10 0 0 0 20 0")
+        self.write("proc/net/dev", "eth0: 100 0 0 0 0 0 0 0 100")
+        first = self.sample(0)
+        self.assertIsNone(first["network"]["value"])
+        self.assertIsNone(first["disk"]["value"])
+        self.write("proc/diskstats", "8 0 sda 0 0 12 0 0 0 24 0\n8 1 sda1 0 0 12 0 0 0 24 0")
+        self.write("proc/net/dev", "eth0: 102 0 0 0 0 0 0 0 120\ntun0: 100 0 0 0 0 0 0 0 10")
+        data = self.sample(2)
+        self.assertEqual(data["disk"]["value"], 1536)
+        self.assertEqual(facts(data["disk"])["Read total"], (6144, "B"))
+        self.assertEqual(data["network"]["value"], 11)
+        self.assertEqual(facts(data["network"])["Received"], (102, "B"))
+        self.write("proc/net/dev", "eth0: 1 0 0 0 0 0 0 0 2")
+        self.assertIsNone(self.sample(3)["network"]["value"])
+        self.assertEqual(self.sample(4)["network"]["value"], 0)
+
+    def test_offline_cpu_and_missing_counters(self):
+        self.write("proc/stat", "cpu 0 0 0 0\ncpu0 0 0 0 0\ncpu2 0 0 0 0")
+        self.sample(0)
+        self.write("proc/stat", "cpu 2 0 0 8\ncpu0 0 0 0 5\ncpu2 2 0 0 3")
+        self.write("proc/meminfo", "MemTotal: 100 kB\nMemFree: 1 kB")
+        item = self.sample(1)
+        self.assertEqual(item["cpu"]["cores"], [0, None, 40])
+        self.assertEqual(facts(item["cpu"])["Logical CPUs"], (2, ""))
+        self.assertIsNone(item["memory"]["value"])
+
+    def test_gpu_discovery_and_suspend(self):
+        self.sample(0)
+        card = self.gpu("0000:04:00.0", "0x1002")
+        self.write(card / "gpu_busy_percent", 999)
+        self.write(card / "hwmon/hwmon2/temp1_input", 52500)
+        item = self.sample(31)["gpu:0000:04:00.0"]
+        self.assertIsNone(item["value"])
+        self.assertEqual(facts(item)["Temperature"], (52.5, "°C"))
+        self.write(card / "power/runtime_status", "suspended")
+        with patch("engine.instruments._driver_metrics") as sensors:
+            item = self.sample(32)["gpu:0000:04:00.0"]
+            self.assertTrue(item["sleeping"])
+            self.assertNotIn("Temperature", facts(item))
+            sensors.assert_not_called()
+        self.write(card / "power/runtime_status", "active")
+        self.write(card / "gpu_busy_percent", 21)
+        resumed = self.sample(33)["gpu:0000:04:00.0"]
+        self.assertFalse(resumed["sleeping"])
+        self.assertEqual(resumed["value"], 21)
+
+    def gpu(self, address, vendor, driver=None):
+        path = Path("sys/bus/pci/devices") / address
+        self.write(path / "class", "0x030000")
+        self.write(path / "vendor", vendor)
+        self.write(path / "power/runtime_status", "active")
+        if driver:
+            (self.base / path / "driver").symlink_to(Path("../../drivers") / driver)
+        return path
+
+    def drm_card(self, name, device):
+        path = self.base / "sys/class/drm" / name
+        path.mkdir(parents=True)
+        (path / "device").symlink_to(self.base / device)
+
+    def output(self, name, status="connected", enabled="enabled"):
+        path = Path("sys/class/drm") / name
+        self.write(path / "status", status)
+        self.write(path / "enabled", enabled)
+
+    def test_displays_follow_device_not_card_number(self):
+        first = self.gpu("0000:79:00.0", "0x1002")
+        second = self.gpu("0000:01:00.0", "0x10de")
+        self.drm_card("card0", first)
+        self.drm_card("card1", second)
+        self.output("card0-Writeback-1")
+        self.output("card0-Virtual-1")
+        self.output("card0-HDMI-A-3", enabled="disabled")
+        self.output("card0-DP-4", status="disconnected")
+        self.output("card1-DP-1")
+        self.output("card1-HDMI-A-1")
+        items = self.sample(0)
+        self.assertEqual(items["gpu:" + first.name]["displays"], 0)
+        self.assertEqual(items["gpu:" + second.name]["displays"], 2)
+        self.output("card1-DP-1", enabled="disabled")
+        self.assertEqual(self.sample(29)["gpu:" + second.name]["displays"], 2)
+        self.assertEqual(self.sample(30)["gpu:" + second.name]["displays"], 1)
+
+    def test_unknown_displays_and_sleep(self):
+        device = self.gpu("0000:01:00.0", "0x10de")
+        key = "gpu:" + device.name
+        self.assertIsNone(self.sample(0)[key]["displays"])
+        self.drm_card("card10", device)
+        self.output("card10-DP-1", status="unknown")
+        self.assertIsNone(self.sample(30)[key]["displays"])
+        self.output("card10-DP-1")
+        self.assertEqual(self.sample(60)[key]["displays"], 1)
+        self.write(device / "power/runtime_status", "suspended")
+        with patch("engine.instruments._display_count") as count:
+            self.assertIsNone(self.sample(61)[key]["displays"])
+            self.assertIsNone(self.sample(90)[key]["displays"])
+            count.assert_not_called()
+        self.write(device / "power/runtime_status", "active")
+        self.assertEqual(self.sample(91)[key]["displays"], 1)
+
+    @patch("engine.video.CDLL")
+    def test_nvidia(self, loader):
+        driver = loader.return_value = Driver()
+        address = "0000:05:00.0"
+        path = self.gpu(address, "0x10de", "nvidia")
+        self.write(path / "power/runtime_status", "suspended")
+        self.write(path / "power/control", "auto")
+        key = "gpu:" + address
+        self.assertTrue(self.sample(1)[key]["sleeping"])
+        loader.assert_not_called()
+        self.write(path / "power/runtime_status", "active")
+        item = self.sample(2)[key]
+        self.assertEqual(driver.calls, [address.encode()])
+        self.assertEqual(item["name"], "NVIDIA Test")
+        self.assertEqual(item["value"], 0)
+        self.assertEqual(facts(item)["Temperature"], (46, "°C"))
+        self.assertEqual(facts(item)["VRAM used"], (2**33, "B"))
+        self.assertEqual(facts(item)["VRAM total"], (2**34, "B"))
+        self.assertEqual(facts(item)["Power"], (88.03, "W"))
+        self.assertEqual(facts(item)["Clock"], (1090, "MHz"))
+        self.assertEqual(facts(item)["Fan"], (47, "%"))
+        self.assertEqual(driver.closed, 1)
+        driver.nvmlDeviceGetFanSpeed = lambda *_: 3
+        driver.nvmlDeviceGetMemoryInfo_v2 = None
+        legacy = facts(self.sample(3)[key])
+        self.assertNotIn("Fan", legacy)
+        self.assertEqual(legacy["VRAM used"], (2**33 + 435 * 2**20, "B"))
+        self.write(path / "power/runtime_status", "suspended")
+        sleeping = self.sample(4)[key]
+        self.assertIsNone(sleeping["value"])
+        self.assertEqual(sleeping["name"], item["name"])
+        self.assertEqual(len(driver.calls), 2)
+
+    @patch("engine.video.CDLL")
+    def test_gpu_app_reads_require_the_current_visible_device_and_tick(self, loader):
+        driver = loader.return_value = Driver()
+        first = self.gpu("0000:01:00.0", "0x10de", "nvidia")
+        second = self.gpu("0000:02:00.0", "0x10de", "nvidia")
+        radeon = self.gpu("0000:79:00.0", "0x1002", "amdgpu")
+        intel = self.gpu("0000:00:02.0", "0x8086", "i915")
+        key = "gpu:" + first.name
+        clients = Clients({4: {"memory": 256}})
+        with patch.object(self.monitor._nvidia, "apps", return_value=clients) as query:
+            self.assertIsNone(self.monitor.gpu_apps(key, 0))
+            meters = self.sample(0)
+            self.assertTrue(meters[key]["canListApps"])
+            self.assertFalse(meters["gpu:" + radeon.name]["canListApps"])
+            self.assertFalse(meters["gpu:" + intel.name]["canListApps"])
+            self.assertIsNone(self.monitor.gpu_apps(key, 0))
+            self.sample(1, detail="gpu:" + second.name)
+            self.assertIsNone(self.monitor.gpu_apps(key, 1))
+            self.sample(2, detail=key)
+            self.assertIsNone(self.monitor.gpu_apps(key, 1))
+            query.assert_not_called()
+            self.assertEqual(self.monitor.gpu_apps(key, 2), clients)
+            query.assert_called_once_with(first.name)
+            self.sample(3, detail=key)
+            self.write(first / "power/runtime_status", "suspended")
+            self.assertIsNone(self.monitor.gpu_apps(key, 3))
+            self.assertFalse(self.sample(4, detail=key)[key]["canListApps"])
+            self.write(first / "power/runtime_status", "active")
+            self.assertIsNone(self.monitor.gpu_apps(key, 4))
+            self.sample(5, detail="gpu:" + radeon.name)
+            self.assertIsNone(self.monitor.gpu_apps("gpu:" + radeon.name, 5))
+            self.assertEqual(query.call_count, 1)
+        self.assertEqual(driver.closed, 0)
+
+    @patch("engine.video.CDLL")
+    def test_gpu_app_query_releases_runtime_managed_card(self, loader):
+        driver = loader.return_value = Driver()
+        card = self.gpu("0000:01:00.0", "0x10de", "nvidia")
+        self.write(card / "power/control", "auto")
+        key = "gpu:" + card.name
+        self.sample(1, detail=key)
+        with patch("engine.gpu_apps.processes", return_value=Clients({})) as clients:
+            self.assertEqual(self.monitor.gpu_apps(key, 1), Clients({}))
+            self.assertIs(clients.call_args.args[0], driver)
+            self.assertEqual(clients.call_args.args[1].value, 0x100000001)
+        self.assertEqual(driver.calls, [card.name.encode()] * 2)
+        self.assertEqual(driver.closed, 2)
+        self.assertFalse(self.monitor._nvidia.active)
+
+    @patch("engine.video.CDLL")
+    def test_fan_reads_follow_only_the_selected_gpu(self, loader):
+        driver = loader.return_value = Driver()
+        nvidia = self.gpu("0000:01:00.0", "0x10de", "nvidia")
+        other = self.gpu("0000:02:00.0", "0x1002")
+        self.write(other / "hwmon/hwmon0/fan1_input", 1250)
+        self.write(other / "hwmon/hwmon0/temp1_input", 51000)
+        first, second = "gpu:" + nvidia.name, "gpu:" + other.name
+        with patch.object(driver, "nvmlDeviceGetFanSpeed", wraps=driver.nvmlDeviceGetFanSpeed) as fan, \
+                patch("engine.instruments._number", wraps=_number) as sensor:
+            for now, detail in enumerate(("", first, second, "cpu")):
+                with self.subTest(detail=detail):
+                    fan.reset_mock()
+                    sensor.reset_mock()
+                    readings = self.sample(now, detail=detail)
+                    self.assertEqual(fan.call_count, int(detail == first))
+                    rpm_reads = [call for call in sensor.call_args_list if call.args[0].name == "fan1_input"]
+                    self.assertEqual(len(rpm_reads), int(detail == second))
+                    self.assertEqual(facts(readings[first]).get("Fan"), (47, "%") if detail == first else None)
+                    self.assertEqual(facts(readings[second]).get("Fan"), (1250, "RPM") if detail == second else None)
+                    self.assertEqual(facts(readings[first])["Power"], (88.03, "W"))
+                    self.assertEqual(facts(readings[first])["Clock"], (1090, "MHz"))
+                    self.assertEqual(facts(readings[second])["Temperature"], (51, "°C"))
+            self.write(nvidia / "power/runtime_status", "suspended")
+            self.assertTrue(self.sample(4, detail=first)[first]["sleeping"])
+            fan.assert_not_called()
+
+    @patch("engine.video.CDLL", side_effect=OSError)
+    def test_multiple_devices(self, loader):
+        amd = self.gpu("0000:00:02.0", "0x1002")
+        self.gpu("0000:01:00.0", "0x10de", "nvidia")
+        self.write("pci.ids", "1002  Example\n\t13c0  Example [Radeon 610M]\n")
+        self.write(amd / "device", "0x13c0")
+        for index in (0, 1):
+            card = self.base / f"sys/class/drm/card{index}"
+            card.mkdir(parents=True)
+            (card / "device").symlink_to(self.base / amd)
+        self.write(amd / "gpu_busy_percent", 34)
+        self.write(amd / "mem_info_vram_total", 2048)
+        self.write(amd / "hwmon/hwmon0/power1_average", 12500000)
+        self.write(amd / "hwmon/hwmon0/power1_label", "PPT")
+        self.write(amd / "hwmon/hwmon0/temp1_input", 43000)
+        data = self.sample(1)
+        gpus = [i for i in data.values() if i["kind"] == "gpu"]
+        self.assertEqual(len(gpus), 2)
+        self.assertEqual(gpus[0]["name"], "AMD Radeon 610M")
+        self.assertEqual(gpus[0]["value"], 34)
+        self.assertEqual(facts(gpus[0])["Package power"], (12.5, "W"))
+        self.assertNotIn("VRAM used", facts(gpus[0]))
+        self.assertIsNone(gpus[1]["value"])
+        self.assertFalse(gpus[1]["canListApps"])
+        loader.assert_called_once()
+
+    @patch("engine.video.CDLL")
+    def test_nouveau_uses_sysfs(self, loader):
+        card = self.gpu("0000:01:00.0", "0x10de", "nouveau")
+        self.write(card / "hwmon/hwmon0/temp1_input", 41000)
+        item = self.sample(0)["gpu:0000:01:00.0"]
+        self.assertEqual(facts(item)["Temperature"], (41, "°C"))
+        self.assertFalse(item["canListApps"])
+        loader.assert_not_called()
+
+    def test_battery(self):
+        for index, (energy, maximum) in enumerate([(30, 60), (10, 40)]):
+            path = Path(f"sys/class/power_supply/BAT{index}")
+            for name, value in {"type": "Battery", "energy_now": energy,
+                                "energy_full": maximum, "status": "Charging"}.items():
+                self.write(path / name, value)
+        self.write("sys/class/power_supply/mouse/type", "Battery")
+        self.write("sys/class/power_supply/mouse/scope", "Device")
+        item = self.sample(1)["battery"]
+        self.assertEqual(item["value"], 40)
+        self.assertEqual(facts(item)["Status"], ("Charging", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

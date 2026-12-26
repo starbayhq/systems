@@ -1,0 +1,297 @@
+"""Exercise the panel protocol without reading devices or signalling real processes."""
+from datetime import datetime
+from io import BytesIO, StringIO
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import monitor
+from engine.gpu_apps import Clients
+
+
+class PanelTests(unittest.TestCase):
+    def setUp(self):
+        self.devices = self.enterContext(patch.object(monitor, "Instruments")).return_value
+        self.devices.read.return_value = []
+        self.work = self.enterContext(patch.object(monitor, "Workloads")).return_value
+        self.work.poll.return_value = {"rows": []}
+        self.panel = monitor.Panel()
+
+    def test_overview_and_search_are_lightweight(self):
+        self.panel.reply({"seq": 1})
+        self.work.poll.assert_not_called()
+        self.panel.reply({"seq": 2, "query": {}})
+        self.work.view.return_value = {"rows": [], "count": 0}
+        result = self.panel.reply({"seq": 3, "op": "view", "query": {"search": "x"}})
+        self.assertNotIn("meters", result)
+        self.assertEqual(self.devices.read.call_count, 2)
+        self.work.poll.assert_called_once()
+        self.work.view.assert_called_once_with({"search": "x"})
+        self.panel.reply({"seq": 4})
+        self.work.clear.assert_called_once()
+        with self.assertRaises(ValueError):
+            self.panel.reply({"seq": 5, "op": "view", "query": {}})
+
+    def test_only_request_extra_sensors_for_the_open_device(self):
+        self.panel.reply({"seq": 1})
+        self.assertEqual(self.devices.read.call_args.kwargs["detail"], "")
+        self.panel.reply({"seq": 2, "detail": "gpu:0000:01:00.0"})
+        self.assertEqual(self.devices.read.call_args.kwargs["detail"], "gpu:0000:01:00.0")
+        self.panel.reply({"seq": 3, "detail": None})
+        self.assertEqual(self.devices.read.call_args.kwargs["detail"], "")
+
+    def test_calendar_is_requested_until_the_view_has_a_complete_snapshot(self):
+        history = self.panel.history = Mock()
+        self.devices.read.return_value = [{"kind": "network"}]
+        self.devices.network.totals = {"eth0": (200, 100)}
+        self.panel.reply({"seq": 1})
+        self.assertIsNone(history.sample.call_args.kwargs["known_day"])
+        self.panel.reply({"seq": 2, "historyDay": "2026-12-26"})
+        self.assertEqual(history.sample.call_args.kwargs["known_day"], "2026-12-26")
+        self.panel.reply({"seq": 3})
+        self.assertIsNone(history.sample.call_args.kwargs["known_day"])
+
+    def test_only_explicit_network_action_can_change_saved_history(self):
+        self.devices.read.return_value = [{"kind": "network"}]
+        self.panel.history = history = Mock(recording=True)
+        for extra in ({"detail": "cpu", "recordHistory": False},
+                      {"detail": "network", "recordHistory": 0},
+                      {"detail": "network", "query": {}, "recordHistory": True}):
+            self.panel.reply(dict(seq=1, **extra))
+            self.assertIsNone(history.sample.call_args.kwargs["recording"])
+        request = dict(seq=2, detail="network", recordHistory=False, historyDay="2026-12-26")
+        refused = self.panel.reply(request)
+        self.assertEqual(refused["effect"], "traffic.settingFailed")
+        history.recording = False
+        history.sample.return_value = None
+        result = self.panel.reply(request)
+        self.assertIs(history.sample.call_args.kwargs["recording"], False)
+        self.assertIsNone(history.sample.call_args.kwargs["known_day"])
+        self.assertIs(result["meters"][0]["recording"], False)
+        self.assertNotIn("effect", result)
+
+    def private_network(self):
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, XDG_RUNTIME_DIR=temp, XDG_STATE_HOME=temp,
+                                     XDG_SESSION_ID="fixture"))
+        self.devices.read.side_effect = lambda *args, **kw: [{"kind": "network"}]
+        return Path(temp)
+
+    def persistent_panel(self):
+        panel = monitor.Panel(persist=True)
+        self.addCleanup(panel.close)
+        panel.history.boot = "fixture"
+        return panel
+
+    def test_window_and_bar_share_one_network_writer(self):
+        self.private_network()
+        owner = self.persistent_panel()
+        self.devices.network.totals = {"a": (10, 15)}
+        first = owner.reply(dict(seq=1))["meters"][0]
+        reader = self.persistent_panel()
+        self.devices.network.totals = {"a": (20, 35)}
+        result = reader.reply(dict(seq=1, detail="network", recordHistory=False))
+        self.assertEqual(result["effect"], "traffic.settingFailed")
+        meter = result["meters"][0]
+        self.assertIs(meter["historyReadOnly"], True)
+        self.assertTrue(meter["recording"])
+        self.assertEqual(meter["session"]["started"], first["session"]["started"])
+        self.assertEqual(meter["session"]["download"], 10)
+        self.assertEqual(meter["history"]["total"], [10, 20])
+        owner.close()
+        next_meter = reader.reply(dict(seq=2, detail="network"))["meters"][0]
+        self.assertIs(next_meter["historyReadOnly"], False)
+        self.assertEqual(next_meter["history"]["total"], [10, 20])
+        self.assertEqual(next_meter["session"], meter["session"])
+
+    def test_checkpoint_leaves_tasks_and_live_rates_untouched(self):
+        self.work.poll.return_value = {"detail": dict(key="11:22", visible=True, canEnd=True)}
+        self.panel.reply(dict(seq=1, query={"selected": "11:22"}))
+        live = self.devices.network = monitor.Network()
+        with patch("engine.network._links") as links, patch("engine.network._retransmits") as tcp:
+            links.return_value = {"a": (100, 200, 0, 0, 0, 0)}
+            tcp.return_value = 0
+            live.sample(10)
+            links.return_value = {"a": (120, 230, 0, 0, 0, 0)}
+            self.assertEqual(self.panel.reply(dict(seq=2, op="checkpoint")), {"seq": 2, "checkpoint": True})
+            self.assertEqual(live.totals, {"a": (100, 200)})
+            self.assertEqual(tcp.call_count, 1)
+            self.assertEqual(links.call_count, 2)
+            links.return_value = {"a": (160, 280, 0, 0, 0, 0)}
+            sample = live.sample(14)
+        self.assertEqual(sample["seconds"], 4)
+        self.assertEqual(sample["interfaces"][0]["read"], 15)
+        self.devices.read.assert_called_once()
+        self.work.poll.assert_called_once()
+        self.work.clear.assert_not_called()
+        self.assertEqual(self.panel.selected, "11:22")
+        self.assertIn("jobs", self.panel.reply(dict(seq=3, op="view", query={})))
+
+    def test_checkpoint_accepts_no_options(self):
+        with patch.object(monitor, "Network") as network:
+            for extra in ({"query": {}}, {"insights": True}, {"recordHistory": True}, {"detail": "disk"}):
+                with self.assertRaises(ValueError):
+                    self.panel.reply(dict(seq=1, op="checkpoint", **extra))
+            network.assert_not_called()
+        self.devices.read.assert_not_called()
+        self.work.poll.assert_not_called()
+
+    def test_paused_owner_checkpoints_across_month_with_an_active_reader(self):
+        root = self.private_network()
+        midnight = datetime(2026, 2, 1).timestamp()
+        clock = self.enterContext(patch.object(monitor.time, "time"))
+        clock.return_value = midnight - 10
+        owner = self.persistent_panel()
+        self.devices.network.totals = {"a": (100, 200)}
+        owner.reply(dict(seq=1))
+        reader = self.persistent_panel()
+        clock.return_value = midnight - 1
+        with patch("engine.network._links", return_value={"a": (112, 240, 0, 0, 0, 0)}):
+            owner.reply(dict(seq=2, op="checkpoint"))
+            login = json.loads((root / "starbay-systems-traffic-fixture.json").read_bytes())
+            self.assertEqual(login["bytes"], [12, 40])
+            self.assertEqual(json.loads(owner.history.path.read_bytes())["total"], [12, 40])
+            clock.return_value = midnight + 1
+            owner.reply(dict(seq=3, op="checkpoint"))
+        self.devices.network.totals = {"a": (115, 246)}
+        clock.return_value = midnight + 3
+        meter = reader.reply(dict(seq=1))["meters"][0]
+        self.assertTrue(meter["historyReadOnly"])
+        self.assertEqual(meter["history"]["total"], [15, 46])
+        self.assertEqual(meter["history"]["month"], [3, 6])
+        self.assertEqual(meter["history"]["today"], [3, 6])
+        self.assertEqual(meter["history"]["months"][1], dict(date="2026-01", download=12, upload=40))
+        self.assertFalse(meter["history"]["partial"])
+        self.assertEqual(meter["session"]["download"], 15)
+        owner.close()
+        adopted = reader.reply(dict(seq=2))["meters"][0]
+        self.assertFalse(adopted["historyReadOnly"])
+        self.assertEqual(adopted["history"], meter["history"])
+        self.assertEqual(adopted["session"], meter["session"])
+
+    def test_checkpoint_while_recording_off_preserves_only_login_counters(self):
+        self.private_network()
+        owner = self.persistent_panel()
+        self.devices.network.totals = {"a": (100, 200)}
+        owner.reply(dict(seq=1))
+        owner.reply(dict(seq=2, detail="network", recordHistory=False))
+        saved = owner.history.path.read_bytes()
+        with patch("engine.network._links", return_value={"a": (120, 240, 0, 0, 0, 0)}):
+            owner.reply(dict(seq=3, op="checkpoint"))
+        self.assertEqual(owner.history.path.read_bytes(), saved)
+        self.assertFalse(owner.history.recording)
+        # A reset before the next live sample must not lose the checkpoint.
+        self.devices.network.totals = {"a": (1, 1)}
+        meter = owner.reply(dict(seq=4, op="restart"))["meters"][0]
+        self.assertEqual(meter["session"]["download"], 20)
+        self.assertEqual(meter["session"]["upload"], 40)
+        self.assertEqual(meter["history"]["total"], [0, 0])
+        self.assertFalse(meter["recording"])
+
+    def test_restart_clears_baselines_and_releases_driver(self):
+        self.panel.reply({"seq": 1, "query": {}})
+        self.panel.reply({"seq": 2, "op": "restart"})
+        self.work.clear.assert_called_once()
+        self.devices.close.assert_called_once()
+        self.assertFalse(self.panel.listing)
+
+    def test_card_processes_only_for_the_expanded_card(self):
+        key = "gpu:0000:01:00.0"
+        self.panel.reply(dict(seq=1, detail=key))
+        self.panel.reply(dict(seq=2, detail="cpu", gpuApps=True))
+        self.panel.reply(dict(seq=3, query={}, detail=key, gpuApps=True))
+        self.devices.gpu_apps.assert_not_called()
+        clients = Clients({731: {"memory": 65536}}, query_failed=True)
+        self.devices.gpu_apps.return_value = clients
+        windows = [dict(app="Example", pid=731)]
+        with patch.object(monitor, "gpu_groups", return_value={"rows": [], "partial": True}) as groups:
+            report = self.panel.reply(dict(seq=4, detail=key, gpuApps=True, windows=windows))
+            self.devices.gpu_apps.assert_called_once_with(key, report["at"])
+            groups.assert_called_once_with(clients.readings, windows)
+            self.assertEqual(report["gpuReport"], dict(key=key, data=dict(rows=[], partial=True, queryFailed=True)))
+            self.assertNotIn("jobs", report)
+            self.devices.gpu_apps.return_value = None
+            missing = self.panel.reply(dict(seq=5, detail=key, gpuApps=True))
+            self.assertEqual(missing["gpuReport"], dict(key=key, data=None))
+            groups.assert_called_once()
+
+    def test_app_tracking_is_explicit_and_limited_to_supported_graphs(self):
+        self.work.app_leaders.return_value = {"memory": {"name": "Example", "value": 4096}}
+        for detail in ("", "network", "gpu:0", "battery"):
+            self.assertNotIn("apps", self.panel.reply(dict(seq=1, trackApps=True, detail=detail)))
+        self.assertNotIn("apps", self.panel.reply(dict(seq=2, detail="cpu")))
+        self.work.app_leaders.assert_not_called()
+        windows = [dict(pid=100, app="Example")]
+        for detail in ("cpu", "memory", "disk"):
+            response = self.panel.reply(dict(seq=3, detail=detail, trackApps=True, windows=windows))
+            self.assertEqual(response["apps"], self.work.app_leaders.return_value)
+            self.work.app_leaders.assert_called_with(response["at"], windows)
+            self.assertNotIn("jobs", response)
+        self.assertEqual(self.work.app_leaders.call_count, 3)
+        with self.assertRaises(ValueError):
+            self.panel.reply({"seq": 4, "op": "view", "query": {}})
+        self.panel.reply(dict(seq=5, detail="memory", trackApps=False))
+        self.work.clear.assert_called_once()
+        self.work.poll.assert_not_called()
+        self.work.inspect.assert_not_called()
+
+    def test_insights_do_not_expose_an_actionable_list(self):
+        self.work.inspect.return_value = {"constraints": [], "leaders": {}}
+        self.panel.reply({"seq": 1, "query": {}})
+        with patch.object(monitor, "profile", return_value=[]) as read:
+            for seq in (2, 3):
+                report = self.panel.reply({"seq": seq, "insights": True})
+                self.assertIn("insights", report)
+                self.assertNotIn("jobs", report)
+            read.assert_called_once()
+        with self.assertRaises(ValueError):
+            self.panel.reply({"seq": 4, "query": {}, "op": "view"})
+        with self.assertRaises(ValueError):
+            self.panel.reply({"seq": 5, "query": {}, "insights": True})
+        self.panel.reply({"seq": 6})
+        self.work.clear.assert_called_once()
+
+    def test_profile_expires_and_refreshes_on_return_and_resume(self):
+        self.work.inspect.return_value = {}
+        with patch.object(monitor, "profile", return_value=[]) as read, \
+             patch.object(monitor.time, "monotonic", side_effect=[1, 20, 31, 32, 33, 34]):
+            for seq in range(6):
+                self.panel.reply(dict(seq=seq, op="restart" if seq == 5 else "tick", insights=seq != 3))
+            self.assertEqual(read.call_count, 4)
+
+    def test_must_confirm_the_displayed_target(self):
+        key = "33:101"
+        self.work.signal.return_value = "sent"
+        request = dict(seq=2, op="signal", key=key, force=False, query={"selected": key})
+        self.panel.reply({"seq": 1, "query": {}})
+        self.assertEqual(self.panel.reply(request)["effect"], "denied")
+        for target, visible, allowed in [(key, False, True), (key, True, False), ("34:102", True, True)]:
+            detail = dict(key=target, visible=visible, canEnd=allowed)
+            self.work.view.return_value = {"detail": detail}
+            self.panel.reply({"seq": 3, "op": "view", "query": {"selected": target}})
+            self.assertEqual(self.panel.reply(request)["effect"], "denied")
+        self.work.signal.assert_not_called()
+        self.work.view.return_value = {"detail": dict(key=key, visible=True, canEnd=True)}
+        self.panel.reply({"seq": 4, "op": "view", "query": {"selected": key}})
+        self.assertEqual(self.panel.reply(request)["effect"], "sent")
+        self.work.signal.assert_called_once_with(key, False)
+
+    def test_recover_after_invalid_input_without_echoing_it(self):
+        output = StringIO()
+        monitor.serve(BytesIO(b'not json\n{"seq":1,"op":"unknown"}\n{"seq":2}\n'), output)
+        first, second, good = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual(first, {"error": True})
+        self.assertEqual(second, first)
+        self.assertEqual(good["seq"], 2)
+        self.devices.close.assert_called_once()
+
+    def test_overlong_line_stops_the_session(self):
+        output = StringIO()
+        monitor.serve(BytesIO(b" " * 262145 + b'{"seq":1}\n'), output)
+        self.assertEqual(output.getvalue(), "")
+        self.devices.close.assert_called_once()

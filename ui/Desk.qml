@@ -1,0 +1,412 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Layouts
+import qs.Commons as C
+import qs.Ui as Ui
+import "Units.js" as Units
+import "Overview.js" as Overview
+import "Product.js" as Product
+import "Tone.js" as Tone
+
+FocusScope {
+    id: desk
+    required property var strings
+    property DriveJob driveWorker: DriveJob {}
+    property string firstPage: "overview"
+    property bool standalone: false
+    property bool windowAvailable: false
+    property string page: firstPage
+    property string selected: ""
+    property string returnTo: "overview"
+    property bool tuning: false
+    readonly property alias session: engine
+    readonly property int inset: C.Style.space(width < C.Style.space(500) ? 12 : 16)
+    readonly property bool small: width - 2 * inset < C.Style.space(775)
+    // Keep a detail selection as the same page when a tile changes width.
+    // Only the layout changes, so an open graph and its controls survive.
+    readonly property bool splitOverview: standalone && !small && (page === "overview" || page === "detail")
+    readonly property bool summary: page === "overview" || splitOverview
+    readonly property string channel: page === "detail" ? selected
+        : splitOverview ? engine.meters[0]?.key || "" : ""
+    readonly property color accent: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
+    readonly property int gap: C.Style.space(12)
+    readonly property string uptime: engine.uptime == null ? "" : strings.t("uptime").arg(Units.pretty(engine.uptime, "s"))
+    signal dismiss()
+    signal openWindow()
+    implicitHeight: summary ? header.implicitHeight + rail.implicitHeight + actions.implicitHeight + 1
+                     + (status.visible ? status.implicitHeight + gap : 0)
+                     + settingsRow.implicitHeight * (tuning ? 1 : 0) + gap * (tuning ? 5 : 4)
+                   : C.Style.space(634)
+    focus: true
+
+    Session {
+        id: engine
+        driveJob: desk.driveWorker
+        strings: desk.strings
+        page: desk.page
+        detailKey: desk.channel
+        onDismiss: if (!desk.standalone) desk.dismiss()
+    }
+
+    function go(where, scoped=false) {
+        if (where === "tasks" && page !== "tasks") {
+            returnTo = page
+            if (engine.query.scope && !scoped)
+                engine.change({scope:"", scopeName:"", selected:"", offset:0, mine:false})
+        }
+        tuning = false
+        page = where
+        if (where === "overview") selected = ""
+        focusPage()
+    }
+    function focusPage() {
+        if (page === "tasks") jobs.item?.forceActiveFocus()
+        else if (page === "insights") report.item?.forceActiveFocus()
+        else if (page === "detail") detail.item?.forceActiveFocus()
+        else {
+            rail.alignSelection()
+            rail.forceActiveFocus()
+        }
+    }
+    function inspect(key) {
+        selected = key
+        go("detail")
+    }
+    function toggleOptions() {
+        tuning = !tuning
+        if (tuning) refreshOptions.forceActiveFocus()
+        else focusPage()
+    }
+    function showBy(field, scope="", name="", selectedKey="") {
+        engine.change({search:"", mode:scope || selectedKey ? "processes" : "apps", selected:selectedKey, expanded:"", offset:0, sort:field,
+                       asc:false, mine:!!scope, scope, scopeName:name})
+        go("tasks", !!scope)
+    }
+    function back() {
+        if (tuning) { toggleOptions(); return }
+        if (detail.item?.cancelDrive()) return
+        if (page === "tasks" && jobs.item?.dismissInput()) return
+        if (summary && !standalone) dismiss()
+        else go(page === "tasks" ? returnTo : "overview")
+    }
+    Keys.onEscapePressed: back()
+    Keys.onPressed: event => {
+        if (event.matches(StandardKey.Find)) {
+            if (page !== "tasks") go("tasks")
+            jobs.item?.focusSearch()
+        } else if (event.modifiers === Qt.ControlModifier && event.key === Qt.Key_P) {
+            engine.togglePause()
+        } else if (event.modifiers === Qt.ControlModifier && event.key === Qt.Key_Comma) toggleOptions()
+        else if (event.modifiers === Qt.ControlModifier && event.key === Qt.Key_O && !standalone && windowAvailable) openWindow()
+        else if (event.modifiers === Qt.ControlModifier && event.key === Qt.Key_1) go("overview")
+        else if (event.modifiers === Qt.ControlModifier && event.key === Qt.Key_2) go("tasks")
+        else if (event.modifiers === Qt.ControlModifier && event.key === Qt.Key_3) go("insights")
+        else return
+        event.accepted = true
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        color: C.Color.menu.background
+        radius: desk.standalone ? 0 : C.Style.cornerRadius
+    }
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: desk.gap
+        RowLayout {
+            id: header
+            Layout.topMargin: desk.gap
+            Layout.leftMargin: desk.inset
+            Layout.rightMargin: desk.inset
+            Layout.fillWidth: true
+            spacing: C.Style.space(8)
+            Item {
+                implicitWidth: C.Style.space(28)
+                implicitHeight: implicitWidth
+                Horizon {
+                    anchors.centerIn: parent
+                    visible: desk.summary
+                    displaySize: C.Style.space(22)
+                }
+                Press {
+                    anchors.fill: parent
+                    visible: !desk.summary
+                    bordered: false
+                    horizontalPadding: C.Style.space(3)
+                    text: C.I18n.rightToLeft ? "→" : "←"
+                    tooltipText: desk.strings.t("back")
+                    onClicked: desk.back()
+                }
+            }
+            Ink {
+                objectName: "pageTitle"
+                Layout.fillWidth: true
+                font.pixelSize: Math.round(C.Style.font.heading * 1.1)
+                text: desk.strings.t(["tasks","insights"].includes(desk.page) ? desk.page : "title")
+                font.bold: true
+            }
+            Press {
+                objectName: "openWindow"
+                visible: !desk.standalone && desk.windowAvailable
+                text: desk.width < C.Style.space(engine.paused ? 520 : 420) ? "↗" : desk.strings.t("openWindow")
+                keyText: desk.small ? "" : "Ctrl+O"
+                tooltipText: desk.strings.t("openWindow") + " (Ctrl+O)"
+                onClicked: desk.openWindow()
+            }
+            Rectangle {
+                visible: engine.paused && !engine.failed
+                implicitHeight: C.Style.space(24)
+                implicitWidth: pausedText.implicitWidth + C.Style.space(16)
+                radius: C.Style.cornerRadius
+                color: Qt.alpha(C.Color.warning, .17)
+                Ink {
+                    id: pausedText
+                    anchors.centerIn: parent
+                    text: desk.strings.t("paused")
+                    font.bold: true
+                    font.pixelSize: C.Style.font.bodySmall
+                }
+            }
+            Press {
+                enabled: engine.canPause
+                text: desk.strings.t(engine.paused ? "resume" : "pause")
+                onClicked: engine.togglePause()
+            }
+            Press {
+                enabled: !engine.failed
+                text: "···"
+                chosen: desk.tuning
+                tooltipText: desk.strings.t("options") + " (Ctrl+,)"
+                onClicked: desk.toggleOptions()
+            }
+            Press {
+                text: "×"
+                bordered: false
+                tooltipText: desk.strings.t("close")
+                onClicked: desk.dismiss()
+            }
+        }
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: C.Style.spacing.hairline
+            color: Qt.alpha(C.Color.menu.text, .12)
+        }
+        JumpRow {
+            id: status
+            readonly property var message: Overview.status(engine.meters, desk.strings)
+            Layout.fillWidth: true
+            Layout.leftMargin: desk.inset
+            Layout.rightMargin: desk.inset
+            visible: desk.summary && !engine.failed && !!message.text
+            implicitHeight: headline.implicitHeight + C.Style.space(8)
+            target: message.target
+            description: message.text
+            onFollow: key => desk.inspect(key)
+            Ink {
+                id: headline
+                anchors.fill: parent
+                anchors.leftMargin: status.inset
+                anchors.rightMargin: status.endInset
+                text: (status.actionable ? "⚠  " : "") + status.message.text
+                wrapMode: Text.WordWrap
+                maximumLineCount: 3
+                font.bold: status.actionable
+                opacity: status.actionable ? 1 : .85
+            }
+        }
+        GridLayout {
+            id: settingsRow
+            readonly property bool stacked: desk.width < C.Style.space(875)
+            visible: desk.tuning
+            Layout.fillWidth: true
+            Layout.leftMargin: desk.inset + (desk.summary ? C.Style.space(10) : 0)
+            Layout.rightMargin: Layout.leftMargin
+            columns: stacked ? 2 : 5
+            rowSpacing: C.Style.space(6)
+            columnSpacing: desk.gap
+            Ink { text: desk.strings.t("refresh"); Layout.fillWidth: settingsRow.stacked }
+            Ui.ButtonGroup {
+                id: refreshOptions
+                Layout.alignment: Qt.AlignRight
+                fontFamily: C.Style.font.menuFamily
+                options: [1000, 2000, 5000].map(ms => ({value:ms, label:Units.pretty(ms / 1000, "s")}))
+                value: String(engine.intervalMs)
+                foreground: C.Color.menu.text
+                accent: desk.accent
+                onChanged: choice => engine.intervalMs = Number(choice)
+            }
+            Ink {
+                Layout.fillWidth: settingsRow.stacked
+                Layout.leftMargin: settingsRow.stacked ? 0 : desk.gap
+                text: desk.strings.t("period")
+            }
+            Ui.ButtonGroup {
+                Layout.alignment: Qt.AlignRight
+                fontFamily: C.Style.font.menuFamily
+                options: [30, 60, 300].map(s => ({value:s, label:Units.pretty(s, "s")}))
+                value: String(engine.span)
+                foreground: C.Color.menu.text
+                accent: desk.accent
+                onChanged: choice => engine.span = Number(choice)
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.columnSpan: settingsRow.stacked ? 2 : 1
+                spacing: desk.gap
+                Ink {
+                    Layout.fillWidth: true
+                    text: desk.strings.t("title") + " " + Product.release
+                    horizontalAlignment: settingsRow.stacked ? Text.AlignLeft : Text.AlignRight
+                    font.pixelSize: C.Style.font.bodySmall
+                    opacity: .78
+                }
+                KeyHint {
+                    visible: desk.standalone
+                    label: desk.strings.t("quit")
+                    keyText: "Ctrl+Q"
+                }
+            }
+        }
+        Item {
+            visible: engine.failed || !engine.meters.length
+            Layout.leftMargin: desk.inset
+            Layout.rightMargin: desk.inset
+            Layout.fillHeight: true
+            Layout.fillWidth: true
+            ColumnLayout {
+                anchors.centerIn: parent
+                width: parent.width
+                spacing: desk.gap
+                Ink {
+                    Layout.fillWidth: true
+                    text: desk.strings.t(engine.failed ? "failure" : "loading")
+                    horizontalAlignment: Text.AlignHCenter
+                }
+                Press {
+                    Layout.alignment: Qt.AlignHCenter
+                    visible: engine.failed
+                    text: desk.strings.t("retry")
+                    onClicked: engine.retry()
+                }
+            }
+        }
+        RowLayout {
+            Layout.fillHeight: true
+            Layout.fillWidth: true
+            Layout.leftMargin: desk.inset
+            Layout.rightMargin: desk.inset
+            visible: !engine.failed && engine.meters.length > 0
+            spacing: desk.gap
+            Readouts {
+                id: rail
+                visible: desk.summary || (!desk.small && desk.page === "detail")
+                focus: desk.page === "overview"
+                Layout.fillHeight: true
+                Layout.fillWidth: desk.summary && !desk.splitOverview
+                Layout.preferredWidth: C.Style.space(306)
+                Layout.minimumHeight: 0
+                Layout.preferredHeight: 1
+                session: engine
+                picked: desk.channel
+                onInspect: key => desk.inspect(key)
+            }
+            Rectangle {
+                Layout.fillHeight: true
+                implicitWidth: 1
+                color: Qt.alpha(C.Color.menu.text, .14)
+                visible: (desk.page === "detail" || desk.splitOverview) && !desk.small
+            }
+            Loader {
+                id: detail
+                Layout.fillHeight: true
+                Layout.fillWidth: true
+                visible: active
+                active: desk.page === "detail" || desk.splitOverview
+                focus: desk.page === "detail"
+                sourceComponent: Details {
+                    session: engine
+                    channel: desk.channel
+                    // Once the user interacts with the initial graph, it too
+                    // should stay open when the desktop is tiled more narrowly.
+                    onEngaged: if (desk.splitOverview && desk.page === "overview" && channel) {
+                        desk.selected = channel
+                        desk.page = "detail"
+                    }
+                    onInspectJobs: field => desk.showBy(field)
+                }
+            }
+            Loader {
+                id: report
+                Layout.fillHeight: true
+                Layout.fillWidth: true
+                visible: active
+                active: desk.page === "insights"
+                focus: active
+                sourceComponent: Insights {
+                    session: engine
+                    onInspectJobs: (field, scope, name) => desk.showBy(field, scope, name)
+                    onInspectProcess: (field, key) => desk.showBy(field, "", "", key)
+                }
+            }
+            Loader {
+                id: jobs
+                Layout.fillHeight: true
+                Layout.fillWidth: true
+                visible: active
+                active: desk.page === "tasks"
+                focus: active
+                sourceComponent: Worklist { session: engine }
+            }
+        }
+        Rectangle {
+            id: actions
+            Layout.fillWidth: true
+            implicitHeight: C.Style.space(42)
+            color: Qt.alpha(C.Color.menu.text, .04)
+            Rectangle {
+                width: parent.width
+                height: C.Style.spacing.hairline
+                color: Qt.alpha(C.Color.menu.text, .12)
+            }
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: desk.inset
+                anchors.rightMargin: desk.inset
+                spacing: C.Style.space(4)
+                Horizon {
+                    visible: !desk.summary
+                    displaySize: Math.max(16, C.Style.space(16))
+                    Layout.preferredWidth: displaySize
+                    Layout.preferredHeight: displaySize
+                    Layout.rightMargin: C.Style.space(4)
+                }
+                Ink {
+                    text: engine.notice ? desk.strings.t(engine.notice)
+                        : engine.failed || !engine.meters.length ? ""
+                        : engine.paused && engine.points.length ? desk.strings.t("lastRead").arg(
+                            Qt.formatTime(new Date(engine.points[engine.points.length - 1].time), "hh:mm:ss"))
+                        : desk.small && desk.uptime ? desk.uptime
+                        : desk.strings.t("every").arg(Units.pretty(engine.intervalMs / 1000, "s"))
+                          + (desk.uptime && desk.width >= C.Style.space(845) ? "    " + desk.uptime : "")
+                    Layout.fillWidth: true
+                    font.pixelSize: C.Style.font.bodySmall
+                    opacity: engine.notice || engine.paused ? 1 : .74
+                }
+                Repeater {
+                    model: ["overview", "tasks", "insights"]
+                    PageLink {
+                        required property string modelData
+                        required property int index
+                        objectName: "nav-" + modelData
+                        enabled: !engine.failed
+                        text: desk.strings.t(modelData)
+                        current: (desk.page === "detail" ? "overview" : desk.page) === modelData
+                        number: index + 1
+                        showKeys: desk.width >= C.Style.space(702)
+                        onClicked: desk.go(modelData)
+                    }
+                }
+            }
+        }
+    }
+}

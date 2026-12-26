@@ -1,0 +1,116 @@
+# Inside Systems
+
+## What the readings mean
+
+- A dash or “Unavailable” means the reading is unavailable. CPU and transfer rates need two samples. A sleeping card is marked asleep.
+- The graphics page identifies each device by its PCI address where available. It reads NVIDIA cards through the driver's optional NVML library and other devices through Linux driver files. The figures apply to the whole card. Memory activity measures time spent reading or writing GPU memory. Video memory used measures allocated bytes. Clock limits appear only where the driver reports them. Fan readings start on the next sample after you open that card. The display label counts connected, enabled physical outputs. It refreshes at discovery, approximately every 30 seconds, or after waking. A display connection tells you where the picture goes. It cannot identify the GPU rendering a particular app.
+- Storage checks local capacity on entry, when disks change and at the next sample after five seconds on the Storage page or 25 seconds elsewhere. Per-drive throughput, time busy, average request latency and queue depth update at the normal sampling interval.
+- Network shows bytes received and sent since the first observation, including local network traffic. The bar takes an initial reading when it loads. A private file in the login runtime directory holds interface names, counters and timestamps so readings can span panel openings without continuous polling. Without a usable login ID or private state, counting starts when the panel opens. Interface resets or changes between samples can cause undercounting. The date and time in the detail view mark the start of counting.
+- The overview flags a wait when Linux reports at least 5% pressure on the processor, memory or storage. It flags low space when less than both 5% and 10 GB remain on the volume with your home directory. These are display thresholds. The pressure reading estimates how often work had to wait over the last ten seconds. Tasks can show a separate memory limit and pressure reading for their Linux control group.
+- Process CPU is a share of the whole machine. App memory adds up resident memory and may count shared pages more than once.
+- Tasks and Insights scan processes. Sorting and filtering reuse the last sample. Insights ranks up to three active processes per resource in a single sample. Hovering a CPU, memory or disk graph can show the highest measured individual process for samples taken in Insights. This alone cannot establish why a delay occurred.
+- **Track apps** opts into process scans on the CPU, memory and disk graphs. For each sample, the graph stores only the name and value of the current user's top identifiable app for each resource. The helper uses the same grouping rules as Tasks and skips window titles, anonymous background tasks, sorting and group pressure checks. It never infers a leader for a previous reading. Historical points offer no process controls. Leaving these graphs switches off app tracking.
+- Insights checks up to 192 control groups for recent CPU throttling, memory events and average waits of at least 5% over 10 seconds. It records up to five findings per reading and keeps the latest twelve distinct findings for up to five minutes. Group findings are collected only while Insights is open. This computer lists Linux, CPU policy and firmware details when available.
+
+## Drive capacity
+
+[Devices](../engine/devices.py) identifies hardware-backed disks from Linux sysfs. It uses device numbers, partition relationships and the block devices beneath mapped volumes to connect drives to the current mount table. A drive's physical capacity and a filesystem's usable capacity can differ because of partitioning, encryption, formatting and reserved blocks. Systems never adds together free space from different mounts of the same filesystem.
+
+[Volumes](../engine/volumes.py) measures local filesystems with `statvfs` and uses `f_bavail` for space available to the current user. Bind mounts and Btrfs subvolumes share a reading. Remote, automounted and FUSE paths are excluded from measurement. An unmounted or locked drive has no current filesystem reading. Sampling never opens a raw device or changes a mount.
+
+### Drive controls
+
+Only the Storage page requests action metadata. Each choice identifies one eligible filesystem and binds the operation to the device sequence, partition boundaries, filesystem identity and mount snapshot. Direct ext2/3/4, XFS, F2FS, FAT, exFAT and NTFS data volumes are candidates. Unmount requires a single measured mount under `/run/media/<user>`, `/media` or `/mnt` without nested mounts. Home, system, startup, encrypted, stacked, shared and ambiguous volumes are excluded.
+
+After confirmation a [separate job](../ui/DriveJob.qml) runs the [drive helper](../engine/drive.py). It takes a nonblocking per-user lock, recomputes the choice, checks the desktop service's block identity, configuration and mount points with `busctl`, and rechecks the choice immediately before acting. Configured volumes such as fstab entries are declined. The helper calls [UDisks2 Filesystem](https://storaged.org/udisks/docs/gdbus-org.freedesktop.UDisks2.Filesystem.html) through `gdbus` with interactive authorization and an empty options dictionary. The desktop handles permission prompts. No password passes through Systems. A timeout has an unknown outcome and never causes an automatic retry.
+
+The sampling process has no mount command. It invalidates the capacity cache after each request. Tests use fake block metadata and simulated operations, so they never request changes to the workstation.
+
+## Network history
+
+[History](../engine/history.py) stores a private checkpoint in `$XDG_STATE_HOME/systems/network-history.json`, normally `~/.local/state/systems/network-history.json`. The file contains the latest per-interface counters, a boot identifier, timestamps, total bytes received and sent, and aggregate counts for up to 90 recorded days and 24 recorded months. Only the current user can read it. A single writer owns the checkpoint, and each save replaces the file atomically.
+
+The first reading establishes a baseline. An existing saved session can seed history once if it began on the same local day. Linux interface counters can include earlier bytes with unknown dates. Systems shows these separately. It prefers physical adapters, falling back to non-loopback adapters when physical counters are unavailable. Network traffic includes local transfers.
+
+The open panel or desktop window samples counters with the other readings and checkpoints them every two minutes, on a date change and on orderly shutdown. If an adapter appears or disappears, or its counters reset, Systems saves immediately. It retries a failed history write at the next reading. When its panel is closed, the bar starts a short counter-only check about every five minutes and near midnight. When paused, the open helper checks only network byte counters on entry and follows the same schedule. Its reply leaves the graphs, rates and task selection untouched. Resuming requests a fresh calendar. With both views closed there is no resident sampler. Device resets, interface changes, reboots or a gap before shutdown can leave bytes unobserved. After a reboot, the first sample establishes a new baseline without losing prior totals.
+
+When both views are open, one helper holds the history lock. The other calculates current totals from the latest saved counters and can’t change the recording preference. It retries the lock on each sample and reloads the checkpoint when it takes over. The login counter uses a separate lock and the same handoff principle. This keeps overlapping views from adding the same bytes twice.
+
+A transfer spanning a local date change counts toward the cumulative total. If both samples were in the same month it also counts toward that month. Systems leaves it out of any day or month it cannot identify and marks the affected periods **Partial**. Gaps that also affect the running total are marked separately. Older checkpoints with an undated gap keep the caveat on the running total. Missing periods never appear as days of zero usage.
+
+The first complete sample sends the recorded days and months to the panel. On the same local date, the helper sends fresh totals and skips building the calendar again. The panel updates the rows for today and this month by date. A date change or an unavailable reading triggers a fresh calendar on the next successful sample.
+
+Saving history is on by default. The Network control saves the choice in a private `network-recording` file beside the checkpoint. While saving is off, the panel reads the checkpoint without updating it. Resuming starts a new baseline and marks the gap, even after restarting the panel. The session counter continues to use a separate owner-only file in `$XDG_RUNTIME_DIR`. The two files with transfer counts contain unencrypted JSON. None of these records include URLs or file names.
+
+## How it works
+
+[Systems.qml](../Systems.qml) opens the panel. The [desktop entry](../desktop/starbay.systems.desktop) uses Omarchy’s launch-or-focus command and starts a [resizable window](../desktop/shell.qml) in its own Quickshell instance. Both load [Desk.qml](../ui/Desk.qml) and use the same Omarchy menu colors, typography and keyboard hints as Hatchway. A wide window shows the selected graph beside the overview. Narrowing the window keeps an explicitly selected resource open.
+
+Each [session](../ui/Session.qml) shares one [Python helper](../monitor.py) between the overview, resource details and tasks. The helper uses the standard library and exchanges JSON over private pipes. Closing the panel or locking the session unloads the panel and stops its process and hardware sampling. The independent window samples until paused or closed.
+
+[Workloads](../engine/workloads.py) groups processes using window information and app scopes. AppImage launchers and app scopes can share an identity when there is evidence for the same user and application. Unmatched work goes under Background tasks. Searching returns matching background tasks directly. The full Processes view remains flat.
+
+End task and Force stop require separate confirmation for a selected process. The helper checks process identity and ownership again before sending a signal through a Linux PID file descriptor. Force stop becomes available only after the helper acknowledges the initial signal and a later sample finds the same selected process. Changing the query or pausing clears that eligibility. An unanswered window close can reveal a single verified window owner for inspection. Systems never escalates to a signal on its own.
+
+## Why this stack
+
+### Readings and window requests
+
+The task table uses resident memory for a quick comparison. **Measure memory share** opts the selected app into proportional set size from Linux `smaps_rollup`. The helper checks the process identity before and after each read and caches results for one snapshot. It tries the 128 largest members first and stops starting new reads after 75 ms. A read already in progress can take longer. Partial results never include resident memory as a substitute.
+
+The app close confirmation records the exact Wayland handles, addresses, app IDs and owning process identities. If a refresh is already in progress, the confirmation waits for it to finish. A new task sample taken after confirmation and a live window check must still agree. Systems requests a normal close through Wayland. A changed target cancels the request. There is no automatic escalation to a signal.
+
+The NVIDIA app view queries the selected awake card on demand. Where available it merges duplicate graphics and compute clients, then groups verified processes belonging to the current user. The table shows up to eight rows ordered by measured graphics memory. The activity column uses the highest of the member processes’ latest measured streaming multiprocessor activity readings in the previous second. These percentages can overlap. The driver reports PIDs without start times, so this read-only attribution is approximate.
+
+### Runtime
+
+QML lets the widget share Omarchy’s keyboard handling, theme and panel placement. Small JavaScript functions format readings. The helper runs in a separate Python process so that reading devices and grouping processes stay off the UI thread. The standard library handles procfs, sysfs, local filesystems and the optional NVIDIA driver interface without a package installer.
+
+Only the visible page of tasks crosses the pipe. The helper reuses one ordered listing while the selection moves. A fresh sample or a change to the window list, scope, search, grouping, expansion or sort invalidates that listing. The selected process must still be visible to become actionable.
+
+[The request benchmark](../tools/measure.py) measures time from writing a request to receiving a reply. It includes the helper’s JSON encoding and pipe transfer. It excludes startup, QML layout, rendering and real window discovery. Apps uses synthetic window associations. The [performance report](performance.md) covers the full desktop window, the background cost of a paused view and comparisons with terminal monitors.
+
+## Local checks
+
+For a local update, run `/usr/bin/python3 -IBS tools/package.py /absolute/new/path/starbay.systems` with an existing parent directory. Validate the result with `omarchy plugin validate /absolute/new/path/starbay.systems`. The generated entry point includes the version and a fingerprint of the widget contents. Omarchy can otherwise reuse old QML at the same file path after detecting an update. Hover over the bar wave to check the loaded version.
+
+To install or update the desktop application, run `/usr/bin/python3 -IBS tools/desktop.py /absolute/new/path/starbay.systems` against the validated package. This writes the launcher in `$XDG_DATA_HOME/applications`, its SVG in `icons/hicolor/scalable/apps` and a versioned copy in `starbay/systems` under the same data directory (normally `~/.local/share`). The app uses the installed Omarchy Ui and Commons modules. It can run independently of the bar plugin and the checkout. Close any previous window and reopen Systems to use the new build.
+
+The package checks the desktop ID and version in [Product.js](../ui/Product.js) against the manifest. Both interfaces display the running version in their options. The bar offers **Open window** when Quickshell can find the visible desktop entry. It runs the same desktop launcher as Hatchway.
+
+Run these commands at the repository root with Omarchy installed and the Deck checkout alongside this directory.
+
+```sh
+omarchy plugin validate .
+/usr/bin/python3 -IBS -m unittest discover -s tests
+/usr/bin/python3 -IBS tools/measure.py
+/usr/bin/python3 -IBS tools/measure.py --track-apps
+../deck/tools/run-limited.sh --high 768M --max 1G --swap 0 --capacity
+../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 40 -- /usr/bin/python3 -IBS tests/check_ui.py
+../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 40 -- /usr/bin/python3 -IBS tests/check_ui.py --curve
+../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 40 -- /usr/bin/python3 -IBS tests/check_window.py
+```
+
+The graphical tests use disposable headless sessions. The panel test sends pointer events during a refresh, uses synthetic processes and guards against sending signals. The curve test renders the bar icon at 100%, 125%, 160% and 200% with Mesa OpenGL and checks the edges for intermediate shades. The desktop test launches the packaged app twice, checks that a single window remains, resizes it, navigates with the keyboard and quits. Real Hyprland window activation, process termination and hardware sleep transitions still need separate testing. The current interface is in English.
+
+## Release checks
+
+Use [the installation guide](../INSTALL.md) to test the bar and desktop from the same package. For a release, keep the manifest and Product.js version in sync, add a matching [changelog](../CHANGELOG.md) entry, update the installation examples, and commit the tested files. From a clean checkout, create a new output directory for the candidate.
+
+```sh
+mkdir -p dist
+/usr/bin/python3 -IBS tools/release.py dist/0.1.1
+(cd dist/0.1.1 && sha256sum --check SHA256SUMS)
+```
+
+The tool takes one committed tree and creates the source archive, an Omarchy bundle with the packaged widget and desktop installer, and SHA256SUMS. It omits Git metadata and normalizes archive timestamps and ownership. Extract each archive in a private folder. Rebuild from source and compare the result with the packaged widget. Validate the manifest and install the bundle into a disposable XDG data directory before updating a live installation. Checksums detect changed files. Publishing and signing are separate steps.
+
+## Reuse
+
+Systems is an original implementation. The application code is MIT-licensed. For contributions, only incorporate external source code or assets with verified MIT terms. Record the source, exact revision and applicable notices with the contribution. Keep third-party notices intact. The installed shell, Python runtime and graphics drivers are external dependencies.
+
+## Systems icon
+
+Use [the full cream-wave mark](../assets/logo-dark.svg) for every app identity, including the window title bar, launcher, in-app header and footer, and T3. It has explicit SVG fills so desktop renderers that ignore color-scheme media queries still draw the pink edge and cream signal. [Horizon.qml](../ui/Horizon.qml) renders it at the display's pixel density. The desktop installer uses [icon.svg](../assets/icon.svg) and the project alias is [starbay.systems.svg](../assets/starbay.systems.svg). The release check requires both files to match the full mark byte for byte. After regenerating the [master drawings](../branding/master), copy the full mark to both paths.
+
+The bar control has its own monochrome treatment. [SignalIcon.qml](../ui/SignalIcon.qml) draws the small drawing’s wave in the bar foreground color, with antialiasing at fractional scales.

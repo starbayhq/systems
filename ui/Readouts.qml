@@ -1,0 +1,155 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Layouts
+import QtQuick.Controls as Controls
+import qs.Commons as C
+import "Overview.js" as Overview
+import "Tone.js" as Tone
+import "Units.js" as Units
+
+ListView {
+    id: rail
+    required property var session
+    required property string picked
+    signal inspect(string key)
+    readonly property int rowSize: C.Style.space(58)
+    readonly property var cards: session.meters.filter(m => m.kind === "gpu")
+    readonly property color accent: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
+    readonly property color selection: Tone.selection(C.Color.menu.text, C.Color.menu.background, C.Color.menu.selectedBackground)
+    readonly property color selectedInk: Tone.accent(C.Color.menu.text, Qt.tint(C.Color.menu.background, selection), C.Color.menu.selectedText)
+    implicitHeight: Math.max(3, count) * rowSize
+    clip: true
+    property var rowKeys: []
+    model: rowKeys.length
+    keyNavigationWraps: true
+    boundsBehavior: Flickable.StopAtBounds
+    activeFocusOnTab: true
+    highlightMoveDuration: 0
+    Controls.ScrollBar.vertical: Controls.ScrollBar {
+        policy: rail.contentHeight > rail.height ? Controls.ScrollBar.AsNeeded : Controls.ScrollBar.AlwaysOff
+    }
+    // The keyboard cursor and open resource may differ. Keep the cursor on
+    // its resource when a card or battery appears above it during a refresh.
+    function syncRows() {
+        const meters = session.meters
+        if (meters.length === rowKeys.length && meters.every((m, i) => m.key === rowKeys[i])) return
+        const cursor = rowKeys[currentIndex]
+        const key = activeFocus && cursor ? cursor : picked || cursor
+        rowKeys = meters.map(m => m.key)
+        // Enter must not open the replacement if the focused resource went away.
+        currentIndex = key ? rowKeys.indexOf(key) : rowKeys.length ? 0 : -1
+    }
+    Connections {
+        target: rail.session
+        function onMetersChanged() { rail.syncRows() }
+    }
+    Component.onCompleted: syncRows()
+    function alignSelection() {
+        if (picked) currentIndex = rowKeys.indexOf(picked)
+    }
+    onPickedChanged: alignSelection()
+    function choose() {
+        const key = rowKeys[currentIndex]
+        if (key && session.meters[currentIndex]?.key === key) inspect(key)
+    }
+    Keys.onReturnPressed: choose()
+    Keys.onEnterPressed: choose()
+    Keys.onSpacePressed: choose()
+    delegate: Rectangle {
+        id: row
+        required property int index
+        readonly property var datum: rail.session.meters[index]
+        readonly property string kind: datum?.kind || ""
+        readonly property string label: Overview.label(datum, rail.session.meters, rail.session.strings)
+        readonly property string context: kind === "gpu" && !datum.sleeping && rail.cards.length > 1
+            ? Overview.gpuRole(datum, rail.session.strings)
+            : kind === "network" && datum.session?.started
+                ? Overview.value(datum, rail.session.strings, false) : ""
+        readonly property bool chosen: rail.picked === datum?.key
+        readonly property bool keyed: ListView.isCurrentItem && rail.activeFocus
+        readonly property string subtitle: Overview.subtitle(datum, rail.session.strings)
+        width: rail.width
+        height: rail.rowSize
+        radius: C.Style.cornerRadius
+        color: chosen ? rail.selection : Qt.alpha(C.Color.menu.text, hit.containsMouse || keyed ? .04 : 0)
+        border.width: keyed ? 1 : 0
+        border.color: rail.accent
+        Accessible.role: Accessible.Button
+        Accessible.name: label + " " + subtitle + " " + value.text + " " + context
+        Accessible.onPressAction: rail.inspect(datum.key)
+        Rectangle {
+            width: C.Style.space(3)
+            height: parent.height
+            color: rail.selectedInk
+            visible: row.chosen
+        }
+        GridLayout {
+            id: readings
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.margins: C.Style.space(10)
+            readonly property bool showGraph: row.width >= C.Style.space(400) && row.kind !== "disk"
+            columns: showGraph ? 3 : 2
+            columnSpacing: C.Style.space(9)
+            rowSpacing: C.Style.space(4)
+            Ink {
+                Layout.fillWidth: true
+                text: row.label
+                font.bold: true
+            }
+            History {
+                visible: readings.showGraph
+                opacity: Number.isFinite(row.datum?.value) ? 1 : 0
+                Layout.rowSpan: 2
+                Layout.preferredWidth: C.Style.space(69)
+                Layout.preferredHeight: C.Style.space(24)
+                miniature: true
+                span: rail.session.span
+                samples: rail.session.points
+                channel: row.datum?.key || ""
+            }
+            Ink {
+                id: value
+                Layout.alignment: Qt.AlignRight
+                Layout.minimumWidth: readings.showGraph ? C.Style.space(136) : 0
+                horizontalAlignment: Text.AlignRight
+                text: row.kind === "network" ? Number.isFinite(row.datum.value)
+                    ? Units.friendly(row.datum.value, "B/s")
+                    : rail.session.strings.t(rail.session.points.length < 2 ? "measure" : "noReading")
+                    : Overview.value(row.datum, rail.session.strings, rail.session.points.length < 2)
+                font.pixelSize: C.Style.font.subtitle
+                font.features: ({ "tnum": 1 })
+                font.bold: true
+            }
+            Ink {
+                Layout.fillWidth: true
+                Layout.columnSpan: row.context || readings.showGraph ? 1 : 2
+                font.pixelSize: C.Style.font.bodySmall
+                opacity: 0.8
+                // Preserve the amount of free space after a long volume name.
+                elide: row.kind === "disk" ? Text.ElideLeft : Text.ElideRight
+                text: row.subtitle
+            }
+            Ink {
+                Layout.alignment: Qt.AlignRight
+                text: row.context
+                visible: !!text
+                font.pixelSize: C.Style.font.bodySmall
+                opacity: .82
+            }
+        }
+        MouseArea {
+            id: hit
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            property string keyAtPress: ""
+            onPressed: keyAtPress = row.datum?.key || ""
+            onClicked: if (keyAtPress && row.datum?.key === keyAtPress) {
+                rail.currentIndex = row.index
+                rail.inspect(keyAtPress)
+            }
+        }
+    }
+}

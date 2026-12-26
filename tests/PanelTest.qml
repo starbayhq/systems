@@ -1,0 +1,698 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtTest as Testing
+import Quickshell
+import "plugin" as Plugin
+import "plugin/ui" as Local
+import "plugin/ui/Overview.js" as Overview
+import "plugin/ui/Product.js" as Product
+import "plugin/ui/Tone.js" as Tone
+import "plugin/ui/Units.js" as Units
+
+ShellRoot {
+    id: test
+    property int stage: 0
+    property int ticks: 0
+    property var firstSession
+    property var firstPoint
+    property var savedTotal
+    property var linkPositions
+    property bool dismissed: false
+    property int windowRequests: 0
+
+    QtObject {
+        id: host
+        property bool sessionLocked: false
+        property bool vertical: false
+        property int barSize: 32
+        property string position: "top"
+        property string fontFamily: "monospace"
+        property color barForeground: "white"
+        property color urgent: "red"
+        property bool foregroundAnimationEnabled: false
+        property var activePopout: false
+        function requestPopout(key) { activePopout = key }
+        function releasePopout(key) { activePopout = false }
+        function showTooltip(item, text) {}
+        function hideTooltip(item) {}
+    }
+
+    FloatingWindow {
+        visible: true
+        implicitWidth: 160
+        implicitHeight: host.barSize
+        Plugin.Systems { id: panel; bar: host; anchors.centerIn: parent }
+        Loader {
+            id: tile
+            width: 1104
+            height: 680
+            active: false
+            sourceComponent: Local.Desk {
+                standalone: true
+                strings: test.firstSessionWords
+                onOpenWindow: test.windowRequests++
+                onDismiss: test.dismissed = true
+            }
+        }
+    }
+    Local.CheckpointTimer { id: schedule; enabled: false }
+    property var firstSessionWords
+
+    function literal(item) {
+        if (item.text === "<b>lark</b>" && item.textFormat === Text.PlainText && item.visible) return true
+        for (const child of item.children)
+            if (literal(child)) return true
+        return false
+    }
+
+    CloseTest { id: closeTest }
+    Testing.TestEvent { id: pointerEvents }
+
+    function checkGraphics(desk) {
+        const session = desk.session
+        session.meters = session.meters.concat([
+            {kind: "gpu", key: "gpu:a", name: "Example A", value: 45, displays: 2, canListApps:true,
+                facts: [["VRAM used", 12 * 1024 ** 3, "B"], ["VRAM total", 16 * 1024 ** 3, "B"]]},
+            {kind: "gpu", key: "gpu:b", name: "Example B", value: 0, displays: 0,
+                facts: [["VRAM used", 0, "B"]]}
+        ])
+        desk.inspect("gpu:a")
+        const expected = desk.strings.tn("gpu.driving", 2).arg("2")
+        const memory = desk.strings.t("gpu.memoryUse").arg("12 GiB").arg("16 GiB")
+        if (!test.findVisible(desk, item => item.text === expected)
+            || !test.findVisible(desk, item => item.text === memory)
+            || !test.label(desk, "gpu.apps") || !test.label(desk, "gpu.memory") || !test.press(desk, "technicalDetails")
+            || test.label(desk, "gpu.memory") || !test.label(desk, "VRAM total")) return false
+        session.showGpuApps = true
+        session.gpuReport = {key:"gpu:a", data:{partial:false, total:12, otherUsers:true, queryFailed:true,
+            rows:[{name:"Example renderer", memory:500000000, activity:23, members:1, partial:false}]}}
+        if (!test.label(desk, "gpu.peak") || !test.findVisible(desk, item =>
+            typeof item.text === "string" && item.text.includes("Example renderer"))) return false
+        const report = test.findVisible(desk, item => typeof item.summary === "function" && item.report)
+        if (!report || !report.summary().includes(desk.strings.t("gpu.shortened").arg("1").arg("12"))
+            || !report.summary().includes(desk.strings.t("gpu.otherUsers"))
+            || !report.summary().includes(desk.strings.t("gpu.queryFailed"))
+            || report.summary().includes(desk.strings.t("gpu.partial"))) return false
+        desk.inspect("gpu:b")
+        return !session.showGpuApps && !session.gpuReport && !!test.label(desk, "gpu.secondary")
+            && !test.label(desk, "gpu.memory") && !test.label(desk, "gpu.peak") && !test.label(desk, "gpu.apps")
+    }
+
+    function checkOverview(words) {
+        const gpu = {kind: "gpu", key: "gpu:1", value: 100, facts: []}
+        const meters = ["cpu", "memory", "disk"].map(kind =>
+            ({kind, key: kind, facts: [["Pressure (10s)", 4.99, "%"]]}))
+        meters.push({kind: "gpu", key: "gpu:0", facts: []}, gpu)
+        if (Overview.label(gpu, meters, words) !== words.t("gpu.number").arg("2")
+            || Overview.label(gpu, [gpu], words) !== words.t("gpu")
+            || Units.memory(256 * 1024 ** 2) !== "256 MiB" || Units.memory(null) !== "—"
+            || Units.friendly(500e9, "B") !== "500 GB"
+            || Units.friendly(500e6, "B/s") !== "500 MB/s") return false
+        function matches(text, key = "") {
+            const status = Overview.status(meters, words)
+            return status.text === text && status.target === key
+        }
+        if (!matches(words.t("wait.clear"))) return false
+        for (const meter of meters.slice(0, 3)) {
+            meter.facts[0][1] = 5
+            if (!matches(words.t("wait." + meter.kind), meter.key)) return false
+            meter.facts[0][1] = 0
+        }
+        meters[0].facts = []
+        if (!matches(words.t("wait.unknown"))) return false
+        gpu.facts = [["Heat limiting clocks", true, ""]]
+        if (!matches(words.t("heatWarning"), gpu.key)) return false
+        gpu.facts = []
+        const home = {home: true, total: 20e9, available: 500e6}
+        meters[2].volumes = [{home: false, available: 1, total: 20e9}, home]
+        if (!matches(words.t("spaceLow").arg("500 MB"), "disk")) return false
+        const fullness = (percent, available) => Overview.value({kind:"disk",
+            volumes:[{home:true, percent, available}]}, words, false)
+        if (fullness(99.88, 1.2e9) !== words.t("spaceFull").arg(">99%")
+            || fullness(100, 0) !== words.t("spaceFull").arg("100%")
+            || fullness(0.4, 996e9) !== words.t("spaceFull").arg("<1%")) return false
+        home.available = null
+        return matches(words.t("wait.unknown"))
+            && Overview.value(meters[0], words, true) === words.t("measure")
+            && Overview.value(meters[0], words, false) === words.t("noReading")
+            && Overview.value({kind: "gpu", value: null}, words, false) === words.t("noReading")
+            && Overview.subtitle(meters[1], words) === words.t("noReading")
+    }
+
+    function checkStorage(desk) {
+        const disk = desk.session.meters.find(m => m.kind === "disk")
+        const words = desk.strings
+        if (disk?.devices?.length !== 4 || disk.volumes[0].percent !== 75) return false
+        const reordered = Object.assign({}, disk, {volumes: disk.volumes.slice().reverse()})
+        if (Overview.value(disk, words, false) !== words.tn("storage.count", 4).arg("4")
+            || Overview.subtitle(reordered, words) !== Overview.subtitle(disk, words)) return false
+        // The bar label must agree with Overview even when the heading counts drives.
+        const meters = desk.session.meters
+        const volumes = disk.volumes.slice()
+        volumes[0] = Object.assign({}, volumes[0], {percent:99.88, available:1.2e9, total:1e12})
+        desk.session.meters = meters.map(m => m.kind === "disk" ? Object.assign({}, m, {volumes}) : m)
+        const almostFull = findVisible(desk, item => item.text === words.t("spaceFull").arg(">99%"))
+        desk.session.meters = meters
+        if (!almostFull) return false
+        const lookup = name => findVisible(desk, item => item.objectName === "storage-" + name)
+        return disk.devices.every(d => lookup("drive-" + d.name))
+            && lookup("status-sdb")?.text === words.t("storage.unmounted")
+            && lookup("status-sdc")?.text === words.t("storage.locked")
+            && lookup("volume-1")?.text.includes("Photos")
+            && lookup("space-0")?.text === words.t("spaceFree")
+                .arg(Units.friendly(8 * 1024 ** 3, "B")).arg(Units.friendly(32 * 1024 ** 3, "B"))
+            && !!lookup("bar-1") && !!lookup("mount-hint") && !lookup("space-2")
+    }
+
+    function storageItem(desk, name) {
+        return findVisible(desk, item => item.objectName === "storage-" + name)
+    }
+
+    function findVisible(item, matches) {
+        if (!item.visible) return null
+        if (matches(item)) return item
+        for (const child of item.children) {
+            const found = findVisible(child, matches)
+            if (found) return found
+        }
+        return null
+    }
+
+    function label(desk, key) {
+        const text = desk.strings.t(key)
+        return findVisible(desk, item => item.text === text)
+    }
+
+    function oneMark(desk) {
+        const mark = findVisible(desk, item => item instanceof Local.Horizon)
+        return !!mark && mark.source.toString().endsWith("/assets/logo-dark.svg")
+            && !findVisible(desk, item => item !== mark && item instanceof Local.Horizon)
+    }
+
+    function checkCursor(desk) {
+        const rail = findVisible(desk, item => typeof item.choose === "function")
+        const meters = desk.session.meters
+        if (!rail || meters.length < 2) return false
+        rail.currentIndex = 1
+        // Reorder live rows without changing the count, then remove the focused one.
+        desk.session.meters = [meters[1], meters[0]].concat(meters.slice(2))
+        const followed = rail.currentIndex === 0
+        desk.session.meters = meters.filter(m => m.key !== meters[1].key)
+        rail.choose()
+        const ignored = desk.page === "overview" && rail.currentIndex === -1
+        desk.session.meters = meters
+        return followed && ignored
+    }
+
+    function pinHint(desk) {
+        const pinned = desk.strings.t("graph.pinned")
+        return findVisible(desk, item => (item.label === pinned && item.keyText === "Esc")
+            || (typeof item.text === "string" && item.text.startsWith(pinned + " · ")))
+    }
+
+    function checkLinks(desk, page) {
+        const title = findVisible(desk, item => item.objectName === "pageTitle")
+        if (!title) return false
+        const positions = [title.mapToItem(desk, 0, 0).x]
+        for (const key of ["overview", "tasks", "insights"]) {
+            const link = findVisible(desk, item => item.objectName === "nav-" + key)
+            if (!link || link.current !== (key === page) || link.width < link.implicitWidth - 1) return false
+            const point = link.mapToItem(desk, 0, 0)
+            positions.push(point.x, point.y, link.width)
+        }
+        if (!linkPositions) linkPositions = positions
+        return positions.every((x, i) => Math.abs(x - linkPositions[i]) <= 1)
+    }
+
+    function checkTheme() {
+        const paper = Qt.rgba(1, 1, 1, 1), ink = Qt.rgba(.1, .1, .1, 1)
+        const faint = Qt.rgba(1, .87, .6, 1)
+        const selected = Qt.tint(paper, Tone.selection(ink, paper, ink))
+        return Tone.contrast(ink, selected) >= 4.5
+            && Tone.contrast(Tone.accent(ink, selected, faint), selected) >= 4.5
+            && Qt.colorEqual(Tone.accent(paper, ink, faint), faint)
+    }
+
+    function checkTransfers(desk) {
+        const session = desk.session
+        const points = session.points
+        if (!points.some(p => Number.isFinite(p.values.Download) && Number.isFinite(p.values.Upload)
+            && Number.isFinite(p.values.Read) && Number.isFinite(p.values.Write))) return false
+        const timestamp = Date.now()
+        session.points = [
+            {at:11, time:timestamp - 2000, values:{network:651, Download:520, Upload:131}},
+            {at:13, time:timestamp, values:{network:818, Download:640, Upload:178}}
+        ]
+        const chart = findVisible(desk, item => item.channel === "network" && item.ready)
+        if (!chart || !press(desk, "Upload") || !chart.rate || chart.high !== 178) return false
+        chart.select(0)
+        if (chart.value !== 131 || !findVisible(desk, item => item.text === "520 B/s")) return false
+        if (!press(desk, "Download") || chart.high !== 640 || chart.pinned) return false
+        if (!press(desk, "graph.combined") || chart.high !== 818) return false
+        session.points = points
+        return true
+    }
+
+    function press(desk, key) {
+        const text = desk.strings.t(key)
+        const button = findVisible(desk, item => item.text === text && typeof item.clicked === "function")
+        if (!button?.enabled) return false
+        button.clicked()
+        return true
+    }
+
+    function finish(success) {
+        poll.stop()
+        console.log(success ? "PANEL_PASS" : "PANEL_FAIL step " + stage)
+        Qt.quit()
+    }
+
+    Timer {
+        id: poll
+        running: true
+        repeat: true
+        interval: 100
+        onTriggered: {
+            const desk = panel.desk
+            const session = desk?.session
+            const network = session?.meters.find(m => m.key === "network")
+            if (++test.ticks > 140 || session?.failed) return test.finish(false)
+            switch (test.stage) {
+            case 0:
+                if (panel.opened || desk) return test.finish(false)
+                panel.open()
+                break
+            case 1:
+                if (!session?.meters.length || !session.points.length) return
+                if (desk.page !== "overview" || session.tasks) return test.finish(false)
+                if (!test.oneMark(desk) || !test.checkCursor(desk)) return test.finish(false)
+                if (!test.checkOverview(desk.strings) || !test.checkTheme()) return test.finish(false)
+                test.firstSessionWords = desk.strings
+                if (!closeTest.run(desk.strings)) return test.finish(false)
+                test.firstSession = session
+                const warning = test.findVisible(desk, item => item.target === "cpu" && item.actionable)
+                if (!warning || warning.description !== desk.strings.t("wait.cpu")) return test.finish(false)
+                warning.activate()
+                break
+            case 2:
+                if (desk?.page !== "detail" || desk.selected !== "cpu" || test.firstSession !== session) return test.finish(false)
+                if (!test.oneMark(desk)) return test.finish(false)
+                if (test.label(desk, "cores") || !test.press(desk, "technicalDetails"))
+                    return test.finish(false)
+                break
+            case 3:
+                if (!test.label(desk, "cores") || !test.label(desk, "hideTechnicalDetails"))
+                    return test.finish(false)
+                desk.inspect("memory")
+                break
+            case 4:
+                if (desk?.page !== "detail" || test.firstSession !== session) return test.finish(false)
+                if (!test.checkLinks(desk, "overview")) return test.finish(false)
+                if (!test.findVisible(desk, item => item.channel === "memory" && item.technical === false))
+                    return test.finish(false)
+                if (session.points.length < 2 || session.waiting) return
+                const graph = test.findVisible(desk, item => item.channel === "memory" && item.ready)
+                if (!graph || graph.nearest(graph.xAt(graph.start)).at !== graph.start) return test.finish(false)
+                if (session.trackApps) {
+                    if (!session.points[session.points.length - 1].apps) return
+                    if (!test.findVisible(desk, item => typeof item.text === "string" && item.text.includes("Reader"))
+                        || !test.label(desk, "graph.memoryHint")) return test.finish(false)
+                    graph.select(0)
+                    if (!test.label(desk, "graph.notTracked")) return test.finish(false)
+                    panel.show("tasks")
+                    break
+                }
+                graph.select(graph.series.length - 1)
+                if (graph.pinned?.at !== graph.end || graph.value !== 75 || !test.pinHint(desk))
+                    return test.finish(false)
+                graph.step(-1)
+                if (!(graph.pinned?.at < graph.end)) return test.finish(false)
+                graph.pinned = null
+                if (test.pinHint(desk)) return test.finish(false)
+                if (!test.press(desk, "graph.trackApps") || !session.trackApps) return test.finish(false)
+                return
+            case 5:
+                if (!session?.tasks) return
+                if (!test.checkLinks(desk, "tasks")) return test.finish(false)
+                if (session.trackApps) return test.finish(false)
+                if (desk.page !== "tasks" || session !== test.firstSession || session.tasks.count !== 1)
+                    return test.finish(false)
+                if (session.query.mode !== "apps" || test.label(desk, "work.pid") || test.label(desk, "work.user"))
+                    return test.finish(false)
+                const group = session.tasks.rows[0]
+                if (!group.group || !group.background || group.members !== 2 || group.canEnd || test.literal(desk))
+                    return test.finish(false)
+                session.change({ sort: "memory", asc: false, selected: group.key })
+                break
+            case 6:
+                if (!session.tasks.detail || session.waiting) return
+                if (!test.label(desk, "work.background")
+                    || !test.press(desk, "work.showProcesses")) return test.finish(false)
+                break
+            case 7:
+                if (session.tasks.count !== 3 || session.waiting) return
+                const children = session.tasks.rows.slice(1)
+                if (!children.every(row => row.child && row.background) || children[0].pid !== 732
+                    || children[1].pid !== 731 || !test.literal(desk)) return test.finish(false)
+                session.paused = true
+                if (session.sentOp !== "checkpoint" || !session.waiting) return test.finish(false)
+                test.firstPoint = session.points[0].at
+                session.change({ search: "lark", selected: children[0].key, expanded: "" })
+                break
+            case 8:
+                if (session.tasks.count !== 1 || !session.tasks.detail || !test.literal(desk)) return
+                if (session.tasks.detail.pid !== 732 || !session.paused || session.points[0].at !== test.firstPoint)
+                    return test.finish(false)
+                if (test.label(desk, "work.threads") || !test.press(desk, "showDetails"))
+                    return test.finish(false)
+                break
+            case 9:
+                if (!test.label(desk, "work.threads") || !session.paused || session.points[0].at !== test.firstPoint)
+                    return test.finish(false)
+                session.checkpoint()
+                if (!session.waiting || session.sentOp !== "checkpoint") return test.finish(false)
+                session.paused = false
+                break
+            case 10:
+                if (!session.points.length || session.points[0].at <= test.firstPoint) return
+                session.change({ search: "", selected: "", mode: "apps" })
+                break
+            case 11:
+                if (session.waiting || session.tasks.detail || session.sentRevision !== session.revision) return
+                if (session.query.selected || session.tasks.count !== 1 || !session.tasks.rows[0].group
+                    || !test.press(desk, "work.processes")) return test.finish(false)
+                break
+            case 12:
+                if (session.waiting) return
+                if (session.query.mode !== "processes" || !test.label(desk, "work.pid") || session.tasks.count !== 2)
+                    return test.finish(false)
+                desk.back()
+                break
+            case 13:
+                if (desk?.page === "detail") desk.back()
+                break
+            case 14:
+                if (desk?.page !== "overview" || session.tasks) return test.finish(false)
+                host.sessionLocked = true
+                break
+            case 15:
+                panel.show("tasks")
+                if (panel.opened || panel.desk) return test.finish(false)
+                host.sessionLocked = false
+                panel.open()
+                break
+            case 16:
+                if (!session?.meters.length) return
+                if (desk.page !== "overview" || session === test.firstSession || session.tasks)
+                    return test.finish(false)
+                panel.show("tasks")
+                break
+            case 17:
+                if (!session?.tasks) return
+                if (desk.page !== "tasks" || session.query.mode !== "apps") return test.finish(false)
+                desk.inspect("network")
+                break
+            case 18:
+                if (network?.history === undefined || session.waiting) return
+                if (test.label(desk, "graph.trackApps")) return test.finish(false)
+                if (!network.history?.days?.length || !network.history.months?.length) return test.finish(false)
+                if (session.points.length < 2 || network.history.today[0] <= network.history.days[0].download) {
+                    session.dispatch("tick")
+                    return
+                }
+                session.paused = true
+                if (!test.checkTransfers(desk)) return test.finish(false)
+                if (!network.session?.started || !network.history?.started
+                    || !test.label(desk, "traffic.totals")?.selected || !test.label(desk, "traffic.months")
+                    || !test.label(desk, "traffic.today") || !test.label(desk, "traffic.month")
+                    || !test.label(desk, "traffic.downloaded") || !test.label(desk, "traffic.uploaded")
+                    || !test.press(desk, "traffic.days")) return test.finish(false)
+                break
+            case 19:
+                const days = test.findVisible(desk, item => item.period === "days" && item.records)
+                if (!session.paused || days?.rows[0][1] !== network.history.today[0]) return test.finish(false)
+                if (days.viewportHeight >= 440 && days.pageSize < 7) return test.finish(false)
+                if (!test.label(desk, "traffic.days")?.selected || !test.findVisible(desk, item => typeof item.text === "string" && item.text.startsWith(desk.strings.t("traffic.observed")))
+                    || !test.findVisible(desk, item => item.text === Qt.formatDate(
+                        new Date(network.history.started * 1000), "d MMM yyyy"))
+                    || !test.press(desk, "traffic.months")) return test.finish(false)
+                break
+            case 20:
+                const months = test.findVisible(desk, item => item.period === "months" && item.records)
+                if (!session.paused || months?.rows[0][1] !== network.history.month[0]) return test.finish(false)
+                if (!test.label(desk, "traffic.months")?.selected || test.label(desk, "traffic.today")
+                    || !test.findVisible(desk, item => item.text === Qt.formatDate(
+                        new Date(network.history.started * 1000), "MMM yyyy"))
+                    || !test.press(desk, "traffic.totals")) return test.finish(false)
+                break
+            case 21:
+                if (!test.label(desk, "traffic.totals")?.selected || !test.label(desk, "traffic.today")
+                    || test.findVisible(desk, item => typeof item.text === "string" && item.text.startsWith(desk.strings.t("traffic.observed")))) return test.finish(false)
+                desk.inspect("disk")
+                break
+            case 22:
+                if (!test.checkStorage(desk)) return test.finish(false)
+                if (!test.press(desk, "Write") || !test.findVisible(desk, item => item.channel === "Write" && item.rate))
+                    return test.finish(false)
+                if (!test.checkGraphics(desk)) return test.finish(false)
+                if (!test.press(desk, "insights")) return test.finish(false)
+                break
+            case 23:
+                if (!session.insights || session.waiting) return
+                if (!test.checkLinks(desk, "insights")) return test.finish(false)
+                if (session.incidents[0]?.path !== "/build.slice" || session.incidents[0]?.pressure !== 8.2)
+                    return test.finish(false)
+                desk.showBy("memory", session.incidents[0].path, session.incidents[0].name)
+                break
+            case 24:
+                if (!session.tasks || session.waiting) return
+                if (session.tasks.count !== 1 || session.tasks.rows[0].pid !== 731) return test.finish(false)
+                desk.back()
+                break
+            case 25:
+                if (desk?.page !== "insights") return test.finish(false)
+                if (!session.insights) return
+                if (!test.findVisible(desk, item => item.text === desk.strings.t("work.processCount").arg("2")))
+                    return test.finish(false)
+                if (!test.label(desk, "computer.boot") || !test.label(desk, "memory")
+                    || test.label(desk, "Kernel") || !test.press(desk, "technicalDetails"))
+                    return test.finish(false)
+                break
+            case 26:
+                if (!test.label(desk, "Kernel") || !test.press(desk, "hideTechnicalDetails"))
+                    return test.finish(false)
+                const leader = test.findVisible(desk, item => item.target === "732:77" && item.actionable)
+                if (!leader || !leader.description.includes("<b>lark</b>")) return test.finish(false)
+                session.change({limit: 1})
+                leader.activate()
+                break
+            case 27:
+                if (!session.tasks || session.waiting) return
+                if (desk.page !== "tasks" || session.query.sort !== "memory" || session.query.asc
+                    || session.query.mode !== "processes" || session.query.scope || session.query.mine
+                    || session.tasks.detail?.key !== "732:77" || !session.tasks.detail.visible)
+                    return test.finish(false)
+                session.dispatch("tick")
+                break
+            case 28:
+                if (session.waiting || session.tasks?.offset !== 1 || !session.tasks.detail?.visible) return
+                if (session.tasks.rows[0]?.key !== "732:77" || session.query.selected !== "732:77")
+                    return test.finish(false)
+                desk.back()
+                break
+            case 29:
+                if (desk.page !== "insights") return test.finish(false)
+                if (!session.insights || session.waiting) return
+                session.paused = true
+                if (test.findVisible(desk, item => item.target === "732:77" && item.actionable)) return test.finish(false)
+                desk.showBy("memory")
+                break
+            case 30:
+                if (!session.tasks || session.waiting) return
+                session.lastWindows = [{pid:732, app:"org.example.Reader"}]
+                session.change({limit:50, selected:"", mode:"apps"})
+                break
+            case 31:
+                if (session.waiting || session.revision !== session.sentRevision) return
+                const reader = session.tasks.rows.find(row => row.displayName === "Reader")
+                if (!reader) return test.finish(false)
+                session.change({selected:reader.key})
+                break
+            case 32:
+                if (session.waiting || !session.tasks.detail) return
+                if (session.tasks.detail.pss || test.label(desk, "work.memoryShare")
+                    || !test.press(desk, "showDetails") || !test.press(desk, "work.memoryShare"))
+                    return test.finish(false)
+                desk.width = 430
+                desk.height = 320
+                break
+            case 33:
+                if (session.waiting || session.revision !== session.sentRevision) return
+                const inspector = test.findVisible(desk, item => item.detailsOpen && item.selectedKey)
+                const table = test.findVisible(desk, item => item.keyNavigationEnabled === false && item.model > 0)
+                if (!inspector || inspector.contentHeight <= inspector.height || !table || table.height < 2 * table.itemAtIndex(0).height)
+                    return test.finish(false)
+                if (session.tasks.detail?.pss?.bytes !== 155 * 1024 || !test.press(desk, "hideDetails")
+                    || session.query.pss) return test.finish(false)
+                desk.inspect("network")
+                break
+            case 34:
+                if (session.waiting) return
+                if (!network.recording || !network.history?.total) return test.finish(false)
+                const view = test.findVisible(desk, item => item.channel === "network" && item.reveal)
+                view.reveal(test.label(desk, "traffic.save"))
+                break
+            case 35:
+                if (session.waiting) return
+                // Send actual pointer events to this private test window. The
+                // refresh begins after press and is still running at release.
+                const stop = test.label(desk, "traffic.save")
+                if (!stop.checked || !pointerEvents.mousePress(stop, stop.width / 2, stop.height / 2, Qt.LeftButton, 0, 0))
+                    return test.finish(false)
+                session.dispatch("tick")
+                if (!session.waiting || !stop.enabled || !pointerEvents.mouseRelease(
+                    stop, stop.width / 2, stop.height / 2, Qt.LeftButton, 0, 0) || !session.historyChange)
+                    return test.finish(false)
+                break
+            case 36:
+                if (session.waiting) return
+                if (network.recording !== false || test.label(desk, "traffic.save").checked || !network.history?.total || !test.label(desk, "traffic.stopped")
+                    || test.label(desk, "traffic.unavailable") || !test.press(desk, "traffic.days"))
+                    return test.finish(false)
+                test.savedTotal = network.history.total[0]
+                session.dispatch("tick")
+                break
+            case 37:
+                if (session.waiting) return
+                const stopped = test.findVisible(desk, item => item.period === "days" && item.records)
+                if (!stopped || stopped.rows[0][1] !== test.savedTotal || !test.press(desk, "traffic.months")
+                    || stopped.rows[0][1] !== test.savedTotal || !test.press(desk, "traffic.totals")
+                    || !test.press(desk, "traffic.save")) return test.finish(false)
+                break
+            case 38:
+                if (session.waiting) return
+                if (!network.recording || !test.label(desk, "traffic.save").checked || network.history?.total[0] !== test.savedTotal
+                    || !network.history?.partial || !test.label(desk, "traffic.months")
+                    || !test.findVisible(desk, item => item.text === desk.strings.t("traffic.partial")
+                        .arg(desk.strings.t("traffic.today"))))
+                    return test.finish(false)
+                session.dispatch("tick")
+                if (!test.press(desk, "pause")) return test.finish(false)
+                break
+            case 39:
+                if (session.waiting) return
+                if (!session.paused || session.historyChange) return test.finish(false)
+                if (!desk.tuning) { desk.toggleOptions(); return }
+                // DesktopEntries loads asynchronously on first use.
+                if (!desk.windowAvailable) return
+                if (panel.moduleName !== "starbay.systems" || !test.findVisible(desk, item => item.objectName === "openWindow")
+                    || !test.findVisible(desk, item => item.text === "Systems " + Product.release)) return test.finish(false)
+                desk.back()
+                if (desk.tuning || desk.page !== "detail") return test.finish(false)
+                panel.close()
+                break
+            case 40:
+                if (panel.opened || panel.desk || host.activePopout) return test.finish(false)
+                tile.active = true
+                break
+            case 41:
+                if (!tile.item.session.meters.length) return
+                if (!tile.item.splitOverview) return test.finish(false)
+                tile.item.inspect("memory")
+                tile.item.session.trackApps = true
+                tile.item.session.dismiss()
+                tile.width = 460
+                break
+            case 42:
+                if (test.dismissed || tile.item.summary || !tile.item.session.trackApps
+                    || tile.item.channel !== "memory") return test.finish(false)
+                tile.item.go("tasks")
+                tile.width = 1104
+                break
+            case 43:
+                tile.item.back()
+                if (!tile.item.splitOverview || tile.item.channel !== "memory") return test.finish(false)
+                tile.item.inspect("network")
+                const rail = test.findVisible(tile.item, item => typeof item.choose === "function")
+                if (!rail || rail.session.meters[rail.currentIndex]?.key !== "network") return test.finish(false)
+                tile.item.back()
+                if (tile.item.channel !== "cpu" || rail.currentIndex !== 0) return test.finish(false)
+                if (!test.press(tile.item, "graph.trackApps") || !tile.item.session.trackApps) return test.finish(false)
+                tile.width = 460
+                break
+            case 44:
+                if (tile.item.summary || !tile.item.session.trackApps || tile.item.channel !== "cpu")
+                    return test.finish(false)
+                tile.item.toggleOptions()
+                if (test.label(tile.item, "openWindow")) return test.finish(false)
+                // Exercise the action on a receiver that only counts requests.
+                tile.item.standalone = false
+                if (test.label(tile.item, "openWindow")) return test.finish(false)
+                tile.item.windowAvailable = true
+                if (!test.press(tile.item, "openWindow") || test.windowRequests !== 1) return test.finish(false)
+                tile.active = false
+                panel.open()
+                break
+            case 45:
+                if (!session?.meters.length) return
+                desk.inspect("disk")
+                break
+            case 46: {
+                if (session.waiting) return
+                const mount = test.storageItem(desk, "mount-sdb2")
+                if (!mount?.enabled || test.storageItem(desk, "mount-sdc") || test.storageItem(desk, "unmount-nvme0n1"))
+                    return test.finish(false)
+                mount.clicked()
+                if (!test.storageItem(desk, "target")?.text.includes("/dev/sdb2")
+                        || test.storageItem(desk, "cancel")?.nextItemInFocusChain(true)?.objectName !== "storage-confirm")
+                    return test.finish(false)
+                desk.back()
+                if (test.storageItem(desk, "prompt") || session.driveAction || desk.channel !== "disk")
+                    return test.finish(false)
+                mount.clicked()
+                const old = session.meters
+                session.meters = old.map(m => m.kind === "disk"
+                    ? Object.assign({}, m, {devices:m.devices.filter(d => d.name !== "sdb")}) : m)
+                if (test.storageItem(desk, "confirm") || session.driveAction) return test.finish(false)
+                session.meters = old
+                test.storageItem(desk, "mount-sdb2").clicked()
+                test.storageItem(desk, "confirm").clicked()
+                if (session.driveAction?.op !== "mount" || session.canPause
+                        || !test.storageItem(desk, "pending")) return test.finish(false)
+                break
+            }
+            case 47: {
+                if (session.driveAction || session.waiting) return
+                if (session.driveResult?.message !== "storage.mounted" || !session.refreshTicket
+                        || !test.storageItem(desk, "unmount-sdb2") || test.storageItem(desk, "mount-sdb2")
+                        || !test.storageItem(desk, "space-2")
+                        || !test.storageItem(desk, "result")?.text.includes(desk.strings.t("storage.mounted")))
+                    return test.finish(false)
+                test.storageItem(desk, "unmount-sda1").clicked()
+                if (!test.label(desk, "storage.closeFiles")) return test.finish(false)
+                test.storageItem(desk, "confirm").clicked()
+                if (session.driveAction?.op !== "unmount") return test.finish(false)
+                break
+            }
+            case 48:
+                if (session.driveAction || session.waiting) return
+                if (session.driveResult?.message !== "storage.busy" || !session.canPause) return test.finish(false)
+                session.togglePause()
+                if (test.storageItem(desk, "unmount-sda1")?.enabled) return test.finish(false)
+                const near = new Date(2026, 11, 31, 23, 59, 59).getTime()
+                if (schedule.running || schedule.delay(near - 600000) !== 300000
+                        || schedule.delay(near - 3000) !== 3000 || schedule.delay(near) !== 1250
+                        || schedule.delay(near + 1001) !== 300000) return test.finish(false)
+                test.firstPoint = session.points[0].at
+                break
+            case 49:
+                if (session.waiting) return
+                if (!session.paused || session.sentOp !== "checkpoint" || session.points[0].at !== test.firstPoint)
+                    return test.finish(false)
+                panel.close()
+                return test.finish(true)
+            }
+            test.stage++
+        }
+    }
+}

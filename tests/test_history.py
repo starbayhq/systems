@@ -1,0 +1,459 @@
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from engine.history import History
+
+
+# Naive timestamps deliberately follow the machine's local calendar.
+NOON = datetime(2025, 1, 30, 12).timestamp()
+
+
+class HistoryTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "history.json"
+
+    def history(self, boot="boot-a"):
+        return closing(History(path=self.path, boot=boot))
+
+    def test_first_reading_and_reopen(self):
+        with self.history() as history:
+            first = history.sample({"a": (9000, 7000)}, 100, NOON)
+            self.assertEqual(first["started"], NOON)
+            for key in ("today", "month", "total"):
+                self.assertEqual(first[key], [0, 0])
+            history.sample({"a": (9010, 7020)}, 101, NOON + 1)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        with self.history() as history:
+            result = history.sample({"a": (9050, 7023)}, 104, NOON + 4)
+            self.assertEqual(result["started"], NOON)
+            self.assertEqual(result["total"], [50, 23])
+            self.assertIsInstance(result["partial"], bool)
+
+    def test_known_day_skips_calendar_work_until_local_midnight(self):
+        midnight = datetime(2025, 1, 31).timestamp()
+        with self.history() as history:
+            first = history.sample({"a": (100, 200)}, 1, midnight - 2)
+            self.assertEqual(first["day"], "2025-01-30")
+            with patch("engine.history.sorted", side_effect=AssertionError, create=True):
+                current = history.sample({"a": (107, 211)}, 2, midnight - 1, known_day=first["day"])
+            self.assertNotIn("days", current)
+            self.assertNotIn("months", current)
+            self.assertEqual(current["day"], first["day"])
+            for key in ("today", "month", "total"):
+                self.assertEqual(current[key], [7, 11])
+                self.assertEqual(first[key], [0, 0])
+            new = history.sample({"a": (107, 211)}, 3, midnight, known_day=current["day"])
+            self.assertEqual(new["day"], "2025-01-31")
+            self.assertEqual(new["today"], [0, 0])
+            self.assertEqual(new["days"], [dict(date="2025-01-31", download=0, upload=0),
+                                           dict(date="2025-01-30", download=7, upload=11)])
+            self.assertEqual(new["months"], [dict(date="2025-01", download=7, upload=11)])
+
+    def test_known_day_distinguishes_missing_readings_from_first_valid_baseline(self):
+        midnight = datetime(2025, 2, 1).timestamp()
+        with self.history() as history:
+            history.sample({"a": (1, 2)}, 1, midnight - 2)
+            jan = history.sample({"a": (4, 7)}, 2, midnight - 1)
+            morning = history.sample({}, 3, midnight, known_day=jan["day"])
+            self.assertEqual(morning["day"], "2025-02-01")
+            self.assertEqual(morning["days"], [dict(jan["days"][0], partial=True)])
+            self.assertEqual(morning["months"], [dict(jan["months"][0], partial=True)])
+            gap = history.sample({}, 4, midnight + 1, known_day=morning["day"])
+            first = history.sample({"a": (1000, 2000)}, 5, midnight + 2, known_day=morning["day"])
+            for sample in (gap, first):
+                self.assertEqual(sample["day"], "2025-02-01")
+                self.assertEqual(sample["total"], [3, 5])
+                self.assertNotIn("days", sample)
+                self.assertNotIn("months", sample)
+            for key in ("today", "month"):
+                self.assertIsNone(gap[key])
+                self.assertEqual(first[key], [0, 0])
+            full = history.sample({"a": (1002, 2001)}, 6, midnight + 3)
+            self.assertEqual(full["days"][0], dict(date="2025-02-01", download=2, upload=1, partial=True))
+            self.assertEqual(full["months"][0], dict(date="2025-02", download=2, upload=1, partial=True))
+
+    def test_local_days_and_months(self):
+        jan31 = datetime(2025, 1, 31).timestamp()
+        feb1 = datetime(2025, 2, 1).timestamp()
+        with self.history() as history:
+            def sample(wall, rx, tx):
+                return history.sample({"a": (rx, tx)}, 100 + wall - NOON, wall)
+
+            sample(NOON, 10, 20)
+            sample(jan31 - 1, 20, 22)
+            next_day = sample(jan31, 20, 22)
+            self.assertEqual(next_day["today"], [0, 0])
+            self.assertEqual(next_day["month"], [10, 2])
+            sample(feb1 - 1, 27, 25)
+            next_month = sample(feb1, 27, 25)
+            self.assertEqual(next_month["month"], [0, 0])
+            result = sample(feb1 + 1, 36, 30)
+            self.assertEqual(result["today"], [9, 5])
+            self.assertEqual(result["month"], [9, 5])
+            self.assertEqual(result["total"], [26, 10])
+            self.assertIn(dict(date="2025-01-31", download=7, upload=3), result["days"])
+            self.assertIn(dict(date="2025-01", download=17, upload=5), result["months"])
+
+    def test_same_month_midnight_gap_goes_to_month_but_neither_day(self):
+        midnight = datetime(2025, 1, 31).timestamp()
+        with self.history() as history:
+            history.sample({"a": (100, 200)}, 99, midnight - 1)
+            result = history.sample({"a": (107, 202)}, 101, midnight + 1)
+            self.assertTrue(result["partial"])
+            self.assertTrue(result["partialToday"])
+            self.assertFalse(result["partialMonth"])
+            self.assertFalse(result["partialTotal"])
+            self.assertNotIn("partial", result["months"][0])
+            self.assertEqual(result["total"], [7, 2])
+            self.assertEqual(result["month"], [7, 2])
+            self.assertEqual(result["today"], [0, 0])
+            for row in result["days"]:
+                self.assertTrue(row["partial"])
+                self.assertEqual((row["download"], row["upload"]), (0, 0))
+
+    def test_cross_month_gap_goes_only_to_lifetime(self):
+        midnight = datetime(2025, 2, 1).timestamp()
+        with self.history() as history:
+            history.sample({"a": (100, 200)}, 99, midnight - 1)
+            result = history.sample({"a": (107, 202)}, 101, midnight + 1)
+            self.assertTrue(result["partial"])
+            self.assertTrue(result["partialToday"])
+            self.assertTrue(result["partialMonth"])
+            self.assertFalse(result["partialTotal"])
+            self.assertEqual(result["total"], [7, 2])
+            self.assertEqual(result["today"], [0, 0])
+            self.assertEqual(result["month"], [0, 0])
+            for row in result["days"] + result["months"]:
+                self.assertTrue(row["partial"])
+                self.assertEqual((row["download"], row["upload"]), (0, 0))
+
+    def test_reboot_marks_only_the_affected_periods_and_total(self):
+        with self.history() as history:
+            history.sample({"a": (100, 200)}, 11, NOON)
+            history.sample({"a": (107, 202)}, 12, NOON + 1)
+        with self.history("boot-b") as history:
+            reboot = history.sample({"a": (900, 500)}, 5, NOON + 2, known_day="2025-01-30")
+            self.assertNotIn("days", reboot)
+            self.assertTrue(reboot["partialToday"])
+            self.assertTrue(reboot["partialMonth"])
+            self.assertTrue(reboot["partialTotal"])
+            next_day = history.sample({"a": (900, 500)}, 6, datetime(2025, 1, 31).timestamp())
+            self.assertFalse(next_day["partialToday"])
+            self.assertTrue(next_day["partialMonth"])
+        with self.history("boot-b") as history:
+            fresh = history.sample({"a": (900, 500)}, 7, datetime(2025, 2, 1).timestamp())
+            self.assertFalse(fresh["partialToday"])
+            self.assertFalse(fresh["partialMonth"])
+            self.assertTrue(fresh["partialTotal"])
+            self.assertEqual(fresh["total"], [7, 2])
+            self.assertEqual([r["date"] for r in fresh["days"] if r.get("partial")], ["2025-01-30"])
+            self.assertEqual([r["date"] for r in fresh["months"] if r.get("partial")], ["2025-01"])
+
+    def test_legacy_checkpoint_keeps_cumulative_caveat_without_guessing_dates(self):
+        with self.history() as history:
+            history.sample({"a": (100, 200)}, 100, NOON)
+            history.sample({"a": (120, 230)}, 101, NOON + 1)
+        old = json.loads(self.path.read_bytes())
+        old.pop("gaps")
+        old["partial"] = True
+        self.path.write_text(json.dumps(old))
+        with self.history() as history:
+            fresh = history.sample({"a": (125, 235)}, 102, NOON + 2)
+            self.assertEqual(fresh["total"], [25, 35])
+            self.assertEqual(fresh["started"], NOON)
+            self.assertTrue(fresh["partialTotal"])
+            self.assertFalse(fresh["partialToday"])
+            self.assertFalse(fresh["partialMonth"])
+
+    def test_second_bar_cannot_overwrite_a_reset_or_pending_bytes(self):
+        with self.history() as timer:
+            with self.history() as panel:
+                panel.sample({"a": (100, 200)}, 100, NOON)
+                first = self.path.read_bytes()
+                panel.sample({"a": (180, 220)}, 101, NOON + 1)
+                self.assertEqual(self.path.read_bytes(), first)
+                panel.sample({"a": (5, 2)}, 102, NOON + 2)
+                checkpoint = self.path.read_bytes()
+                self.assertEqual(json.loads(checkpoint)["total"], [80, 20])
+                self.assertEqual(json.loads(checkpoint)["links"], {"a": [5, 2]})
+                result = panel.sample({"a": (15, 7)}, 104, NOON + 4)
+                self.assertEqual(result["total"], [90, 25])
+                self.assertIsNone(timer.sample({"a": (17, 8)}, 104.5, NOON + 4.5))
+                self.assertEqual(self.path.read_bytes(), checkpoint)
+            # Once the panel closes, the timer can retry and load its final checkpoint.
+            result = timer.sample({"a": (18, 8)}, 105, NOON + 5)
+            self.assertEqual(result["total"], [93, 26])
+        with self.history() as restored:
+            result = restored.sample({"a": (18, 8)}, 106, NOON + 6)
+            self.assertEqual(result["today"], [93, 26])
+            self.assertEqual(result["month"], [93, 26])
+            self.assertEqual(result["total"], [93, 26])
+            self.assertTrue(result["partial"])
+
+    def test_no_initial_reading_does_not_claim_a_checkpoint(self):
+        with self.history() as empty, self.history() as other:
+            self.assertIsNone(empty.sample({}, 1, NOON))
+            self.assertFalse(self.path.exists())
+            self.assertEqual(other.sample({"a": (10, 20)}, 2, NOON + 1)["total"], [0, 0])
+
+    def test_second_window_follows_without_saving_or_changing_preferences(self):
+        with closing(History(self.path, "boot-a", follow=True)) as reader:
+            with self.history() as owner:
+                owner.sample({"a": (100, 200)}, 1, NOON)
+                saved = self.path.read_bytes()
+                with patch("engine.history._save", side_effect=AssertionError):
+                    result = reader.sample({"a": (120, 230)}, 2, NOON + 1, recording=False)
+                    self.assertTrue(reader.read_only)
+                    self.assertTrue(reader.recording)
+                    self.assertEqual(result["total"], [20, 30])
+                    self.assertEqual(result["days"][0]["download"], 20)
+                    again = reader.sample({"a": (120, 230)}, 3, NOON + 2, known_day=result["day"])
+                    self.assertEqual(again["total"], [20, 30])
+                    self.assertNotIn("days", again)
+                self.assertEqual(self.path.read_bytes(), saved)
+                self.assertFalse(self.path.with_name("network-recording").exists())
+                owner.sample({"a": (135, 250)}, 4, NOON + 3)
+                owner.sample({"a": (1, 4)}, 5, NOON + 4)
+                self.assertEqual(reader.sample({"a": (9, 6)}, 6, NOON + 5)["total"], [43, 52])
+                owner.sample({"a": (10, 9)}, 7, NOON + 6)
+            result = reader.sample({"a": (11, 10)}, 8, NOON + 7)
+            self.assertFalse(reader.read_only)
+            self.assertEqual(result["total"], [45, 56])
+        self.assertEqual(json.loads(self.path.read_bytes())["total"], [45, 56])
+
+    def test_second_window_honours_stop_and_resume_even_if_first_resume_write_failed(self):
+        with self.history() as owner, closing(History(self.path, "boot-a", follow=True)) as reader:
+            owner.sample({"a": (10, 100)}, 1, NOON)
+            owner.sample({"a": (14, 106)}, 2, NOON + 1)
+            saved = owner.sample({"a": (15, 109)}, 3, NOON + 2, recording=False)
+            self.assertEqual(reader.sample({"a": (100, 200)}, 4, NOON + 3), saved)
+            self.assertFalse(reader.recording)
+            with patch("engine.history._save", side_effect=OSError):
+                self.assertIsNone(owner.sample({"a": (800, 900)}, 5, NOON + 4, recording=True))
+                self.assertEqual(reader.sample({"a": (810, 910)}, 6, NOON + 5)["total"], [4, 6])
+                self.assertTrue(reader.read_only)
+            owner.sample({"a": (820, 950)}, 7, NOON + 6)
+            self.assertEqual(reader.sample({"a": (830, 960)}, 8, NOON + 7)["total"], [34, 66])
+
+    def test_reader_refreshes_previous_month_after_earlier_midnight_projection(self):
+        midnight = datetime(2025, 2, 1).timestamp()
+        for handoff in (False, True):
+            path = self.path.with_name(f"history-{handoff}")
+            with (self.subTest(handoff=handoff), closing(History(path, "boot-a")) as owner,
+                  closing(History(path, "boot-a", follow=True)) as reader):
+                owner.sample({"a": (100, 200)}, 1, midnight - 10)
+                owner.sample({"a": (133, 266)}, 2, midnight - 1)
+                # The reader crosses midnight before the writer publishes its
+                # final January reading. January's figures are provisional.
+                first = reader.sample({"a": (133, 266)}, 3, midnight)
+                self.assertTrue(first["days"][1]["partial"])
+                self.assertTrue(first["months"][1]["partial"])
+                known = first["day"]
+                projected = reader.sample({"a": (133, 266)}, 4, midnight + 1, known_day=known)
+                self.assertNotIn("days", projected)
+                if handoff:
+                    owner.close()
+                else:
+                    owner.sample({"a": (133, 266)}, 5, midnight + 2)
+                final = reader.sample({"a": (133, 266)}, 6, midnight + 3, known_day=known)
+                self.assertEqual(reader.read_only, not handoff)
+                self.assertEqual(final["days"][1], dict(date="2025-01-31", download=33, upload=66))
+                self.assertEqual(final["months"][1], dict(date="2025-01", download=33, upload=66))
+                again = reader.sample({"a": (144, 277)}, 7, midnight + 4, known_day=known)
+                self.assertEqual(again["total"], [44, 77])
+                self.assertEqual(again["today"], [11, 11])
+                self.assertNotIn("days", again)
+
+    def test_checkpoint_does_not_consume_a_pending_calendar_refresh(self):
+        midnight = datetime(2025, 2, 1).timestamp()
+        with self.history() as owner, closing(History(self.path, "boot-a", follow=True)) as reader:
+            owner.sample({"a": (100, 200)}, 1, midnight - 10)
+            owner.sample({"a": (130, 220)}, 2, midnight - 1)
+            first = reader.sample({"a": (130, 220)}, 3, midnight)
+            self.assertTrue(first["months"][1]["partial"])
+            # Paused checkpoints have no visible calendar to update. Even
+            # after taking ownership, leave the refresh for the next tick.
+            with patch("engine.history._summary", side_effect=AssertionError):
+                owner.sample({"a": (130, 220)}, 4, midnight + 1, checkpoint=True)
+                reader.sample({"a": (137, 225)}, 5, midnight + 2, checkpoint=True)
+                self.assertTrue(reader.read_only)
+                owner.close()
+                reader.sample({"a": (139, 229)}, 6, midnight + 3, checkpoint=True)
+                self.assertFalse(reader.read_only)
+            fresh = reader.sample({"a": (140, 230)}, 7, midnight + 4, known_day=first["day"])
+            self.assertEqual(fresh["months"][1], dict(date="2025-01", download=30, upload=20))
+            self.assertEqual(fresh["total"], [40, 30])
+            self.assertEqual(fresh["today"], [10, 10])
+
+    def test_missing_periods_are_not_zero_usage_or_a_bridge_to_a_new_device(self):
+        jan31 = datetime(2025, 1, 31).timestamp()
+        feb1 = datetime(2025, 2, 1).timestamp()
+        mar1 = datetime(2025, 3, 1).timestamp()
+        with self.history() as history:
+            history.sample({"a": (100, 200)}, 100, NOON)
+            history.sample({"a": (130, 212)}, 101, NOON + 1)
+            gap = history.sample({}, 102, NOON + 2)
+            self.assertEqual(gap["today"], [30, 12])
+            self.assertTrue(gap["partial"])
+            self.assertEqual(json.loads(self.path.read_bytes())["links"], {})
+            day = history.sample({}, 103, jan31)
+            self.assertIsNone(day["today"])
+            self.assertEqual(day["month"], [30, 12])
+        with self.history() as history:
+            month = history.sample({}, 104, feb1)
+            self.assertIsNone(month["today"])
+            self.assertIsNone(month["month"])
+            self.assertEqual(month["total"], [30, 12])
+            history.sample({"a": (9000, 5500)}, 105, mar1)
+            result = history.sample({"a": (9003, 5504)}, 106, mar1 + 1)
+            self.assertEqual([row["date"] for row in result["days"]], ["2025-03-01", "2025-01-30"])
+            self.assertEqual([row["date"] for row in result["months"]], ["2025-03", "2025-01"])
+            self.assertEqual(result["today"], [3, 4])
+            self.assertEqual(result["month"], [3, 4])
+            self.assertEqual(result["total"], [33, 16])
+
+    def test_failed_reset_save_retries_without_double_counting(self):
+        with self.history() as history:
+            history.sample({"a": (100, 200)}, 100, NOON)
+            original = self.path.read_bytes()
+            history.sample({"a": (110, 210)}, 101, NOON + 1)
+            with patch("engine.history.os.replace", side_effect=OSError):
+                self.assertIsNone(history.sample({"a": (1, 215)}, 102, NOON + 2))
+            self.assertEqual(self.path.read_bytes(), original)
+            result = history.sample({"a": (3, 223)}, 103, NOON + 3)
+            self.assertEqual(result["total"], [12, 23])
+            self.assertEqual(json.loads(self.path.read_bytes())["total"], [12, 23])
+
+    def test_same_boot_stale_and_duplicate_samples_do_not_move_baseline(self):
+        with self.history() as history:
+            history.sample({"a": (100, 200)}, 100, NOON)
+            history.sample({"a": (115, 230)}, 105, NOON + 5)
+        with self.history() as history:
+            for now, counts in ((102, (1, 2)), (105, (5000, 7000))):
+                result = history.sample({"a": counts}, now, NOON + 6)
+                self.assertEqual(result["total"], [15, 30])
+            result = history.sample({"a": (120, 235)}, 107, NOON + 7)
+            self.assertEqual(result["total"], [20, 35])
+
+    def test_retention_limits_observed_periods_without_losing_lifetime_bytes(self):
+        # Four distinct observations per month leave deliberate gaps in the calendar.
+        dates = [datetime(2023 + i // 12, i % 12 + 1, day, 12)
+                 for i in range(26) for day in (1, 8, 15, 22)]
+        with self.history() as history:
+            for i, stamp in enumerate(dates):
+                wall = stamp.timestamp()
+                now = wall - dates[0].timestamp()
+                history.sample({"a": (3 * i, 2 * i)}, now, wall)
+                history.sample({"a": (3 * i + 3, 2 * i + 2)}, now + 1, wall + 1)
+        with self.history() as history:
+            totals = [3 * len(dates), 2 * len(dates)]
+            result = history.sample({"a": totals}, now + 2, wall + 2)
+            self.assertEqual(result["started"], dates[0].timestamp())
+            self.assertEqual(result["total"], totals)
+            self.assertEqual(result["today"], [3, 2])
+            self.assertEqual(result["month"], [12, 8])
+            self.assertEqual([row["date"] for row in result["days"]],
+                             [dt.date().isoformat() for dt in dates[-90:][::-1]])
+            self.assertEqual([row["date"] for row in result["months"]],
+                             [dt.strftime("%Y-%m") for dt in dates[::4][-24:][::-1]])
+
+    def test_seed_persisted_session_only_once_and_keep_metadata_private(self):
+        session = dict(started=NOON - 60, download=35, upload=5, persisted=True,
+                       destination="198.51.100.42", app="SyntheticBrowser")
+        with self.history() as history:
+            first = history.sample({"a": (400, 500)}, 100, NOON, session)
+            self.assertEqual(first["today"], [35, 5])
+        with self.history() as history:
+            result = history.sample({"a": (400, 500)}, 101, NOON + 1, session)
+            self.assertEqual(result["total"], [35, 5])
+            updated = dict(session, download=45, upload=6)
+            result = history.sample({"a": (410, 501)}, 102, NOON + 2, updated)
+            self.assertEqual(result["total"], [45, 6])
+        for field in ("destination", "app"):
+            self.assertNotIn(session[field].encode(), self.path.read_bytes())
+
+    def test_gap_marks_expire_with_their_calendar_rows(self):
+        with self.history() as history:
+            for month in range(26):
+                for index in range(4):
+                    wall = datetime(2023 + month // 12, month % 12 + 1, 1 + index).timestamp()
+                    history.sample({"a": (4 * month + index, 0)}, wall, wall)
+        saved = json.loads(self.path.read_bytes())
+        self.assertEqual(set(saved["gaps"]), set(saved["days"]) | set(saved["months"]))
+        self.assertEqual(len(saved["gaps"]), 90 + 24)
+        with self.history() as history:
+            restored = history.sample({"a": (103, 0)}, wall + 1, wall + 1)
+            self.assertEqual(restored["total"], [103, 0])
+            self.assertFalse(restored["partialTotal"])
+
+    def test_invalid_gap_marks_do_not_overwrite_the_checkpoint(self):
+        with self.history() as history:
+            history.sample({"a": (100, 200)}, 1, NOON)
+        saved = json.loads(self.path.read_bytes())
+        with self.history() as history:
+            for gaps in (None, [], {"total": False}, {"2025-01-31": True}):
+                broken = json.dumps(dict(saved, gaps=gaps))
+                self.path.write_text(broken)
+                self.assertIsNone(history.sample({"a": (105, 205)}, 2, NOON + 1))
+                self.assertEqual(self.path.read_text(), broken)
+
+    def test_reset_and_reboot_do_not_add_previous_counts(self):
+        with self.history() as history:
+            history.sample({"a": (500, 700)}, 100, NOON)
+            history.sample({"a": (520, 710)}, 101, NOON + 1)
+            history.sample({"a": (2, 3)}, 102, NOON + 2)
+            result = history.sample({"a": (10, 8)}, 103, NOON + 3)
+            self.assertEqual(result["total"], [28, 15])
+        with self.history("boot-b") as history:
+            # A different boot can already have higher counters and uptime.
+            result = history.sample({"a": (4000, 6000)}, 120, NOON + 200)
+            self.assertEqual(result["total"], [28, 15])
+            result = history.sample({"a": (4001, 6007)}, 121, NOON + 201)
+            self.assertEqual(result["total"], [29, 22])
+
+    def test_malformed_state_is_preserved(self):
+        self.path.write_bytes(b'{"truncated":')
+        self.path.chmod(0o600)
+        with self.history() as history:
+            self.assertIsNone(history.sample({"a": (100, 200)}, 100, NOON))
+        self.assertEqual(self.path.read_bytes(), b'{"truncated":')
+
+    def test_missing_period_state_releases_lock_and_recovers_after_repair(self):
+        with self.history() as owner:
+            owner.sample({"a": (100, 200)}, 100, NOON)
+            owner.sample({"a": (106, 211)}, 101, NOON + 1)
+        valid = self.path.read_bytes()
+        with self.history() as retry:
+            for field in ("days", "months"):
+                damaged = json.loads(valid)
+                damaged[field] = {}
+                broken = json.dumps(damaged).encode()
+                self.path.write_bytes(broken)
+                self.assertIsNone(retry.sample({"a": (120, 230)}, 102, NOON + 2))
+                self.assertEqual(self.path.read_bytes(), broken)
+            self.path.write_bytes(valid)
+            with self.history() as other:
+                recovered = other.sample({"a": (125, 250)}, 103, NOON + 3)
+                self.assertEqual(recovered["total"], [25, 50])
+            recovered = retry.sample({"a": (127, 251)}, 104, NOON + 4)
+            self.assertEqual(recovered["today"], [27, 51])
+
+    def test_symlink_to_valid_state_is_never_followed_or_replaced(self):
+        with self.history() as history:
+            history.sample({"a": (100, 200)}, 100, NOON)
+        target = self.path.rename(self.path.with_name("other.json"))
+        original = target.read_bytes()
+        self.path.symlink_to(target)
+        with self.history() as history:
+            self.assertIsNone(history.sample({"a": (110, 250)}, 101, NOON + 1))
+        self.assertTrue(self.path.is_symlink())
+        self.assertEqual(target.read_bytes(), original)

@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "starbay.systems",
+  "name": "Systems for Deck",
+  "version": "0.1.1",
+  "author": "Starbay",
+  "license": "MIT",
+  "description": "Check free space, network traffic, hardware activity and what is slowing down your work.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Systems.qml" },
+  "barWidget": {
+    "displayName": "Systems",
+    "description": "Live resource usage and running tasks",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

@@ -1,0 +1,371 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import Quickshell.Io
+import Quickshell.Hyprland
+
+Item {
+    id: model
+    required property var strings
+    required property string page
+    required property string detailKey
+    required property DriveJob driveJob
+    readonly property bool listing: page === "tasks"
+    readonly property bool inspecting: page === "insights"
+    readonly property bool canTrack: ["cpu", "memory", "disk"].includes(detailKey)
+    property bool trackApps: false
+    property bool showGpuApps: false
+    property var gpuReport: null
+    onDetailKeyChanged: {
+        showGpuApps = false
+        if (detailKey === "disk" && ready && !paused && !pausePending) dispatch("tick")
+    }
+    onShowGpuAppsChanged: {
+        gpuReport = null
+        if (showGpuApps && ready && !paused && detailKey.startsWith("gpu:")) {
+            Hyprland.refreshToplevels()
+            dispatch("tick")
+        }
+    }
+    onCanTrackChanged: if (!canTrack) trackApps = false
+    onTrackAppsChanged: {
+        if (trackApps && ready && canTrack && !paused) {
+            Hyprland.refreshToplevels()
+            // Give the compositor a chance to refresh, even on a five-second interval.
+            if (tick.running) {
+                tick.interval = 550
+                tick.restart()
+            }
+        }
+    }
+    readonly property int mode: page === "tasks" ? 1 : page === "insights" ? 2 : 0
+    property var insights: null
+    property var incidents: []
+    property bool paused: false
+    property int intervalMs: 2000
+    property int span: 60
+    property var meters: []
+    readonly property var networkHistory: meters.find(m => m.kind === "network")?.history
+    property var tasks: null
+    property var uptime: null
+    property var points: []
+    property bool failed: false
+    property bool waiting: false
+    property bool pausePending: false
+    property var historyChange: null
+    readonly property bool canPause: !failed && meters.length > 0 && !pausePending && !historyChange && !driveAction
+    property string notice: ""
+    property var query: ({search:"", mode:"apps", mine:false, sort:"cpu",
+                          asc:false, selected:"", expanded:"", offset:0, limit:50, scope:"", scopeName:""})
+
+    signal dismiss()
+    // Fired only after the returned snapshot has replaced the previous one.
+    // A confirmation can now recheck its exact target before sending a request.
+    signal replyProcessed(string effect)
+    property int serial: 0
+    property int revision: 0
+    property int sentRevision: 0
+    property bool needsPoll: false
+    property bool checkpointPending: false
+    property bool fresh: false
+    property bool ready: false
+    property bool hasSnapshot: false
+    property string sentOp: ""
+    property var lastWindows: []
+
+    // Keep stale controls disabled until the post-operation snapshot arrives,
+    // even when another reading was already in flight.
+    property var refreshingDrive: null
+    property int refreshTicket: 0
+    readonly property var driveAction: driveJob.active || refreshingDrive
+    readonly property var driveResult: driveJob.result
+    function requestDrive(action) {
+        if (!ready || failed || paused || pausePending || driveAction || detailKey !== "disk") return false
+        const devices = meters.find(m => m.kind === "disk")?.devices || []
+        for (const disk of devices) {
+            const current = disk.actions?.find(a => a.token === action.token && a.op === action.op && a.name === action.name)
+            if (current) return driveJob.start(current)
+        }
+        return false
+    }
+    Connections {
+        target: model.driveJob
+        function onCompleted(action) {
+            if (!model.ready || model.failed || model.paused) return
+            model.refreshingDrive = action
+            model.dispatch("tick")
+        }
+    }
+
+    function windows(includeDetails = true) {
+        const items = []
+        for (const win of Hyprland.toplevels.values) {
+            const info = win.lastIpcObject
+            if (info?.pid > 0 && win.wayland) {
+                const item = {pid: info.pid, app:String(win.wayland.appId || info.class || "").slice(0,64)}
+                if (includeDetails) {
+                    item.workspace = String(win.workspace?.name || "").slice(0,24)
+                    item.title = String(win.title || "").slice(0,128)
+                }
+                items.push(item)
+            }
+            if (items.length === 96) break
+        }
+        return items
+    }
+    function visit(pid) {
+        if (!pid || !listing || paused) return
+        for (const win of Hyprland.toplevels.values) {
+            if (win.lastIpcObject?.pid === pid && win.wayland) {
+                win.wayland.activate()
+                dismiss()
+                return
+            }
+        }
+        announce("missing")
+    }
+    function announce(key) {
+        notice = key
+        clearNotice.restart()
+    }
+    function change(patch) {
+        if ("selected" in patch && patch.selected !== query.selected) patch.pss = ""
+        query = Object.assign({}, query, patch)
+        revision++
+        if (listing) {
+            edit.interval = "search" in patch ? 95 : 0
+            edit.restart()
+        }
+    }
+    function endTask(key, force) {
+        if (waiting || paused || !listing || !key || revision !== sentRevision || query.selected !== key
+            || tasks?.detail?.key !== key || !tasks.detail.canEnd || !tasks.detail.visible) return
+        edit.stop()
+        dispatch("signal", {key, force})
+    }
+    function togglePause() {
+        if (!canPause) return
+        if (!paused && waiting && sentOp !== "view") pausePending = true
+        else paused = !paused
+    }
+    function saveHistory(enabled) {
+        if (!ready || historyChange || paused || pausePending || detailKey !== "network") return
+        historyChange = {enabled, ticket: 0}
+        if (!waiting) applyHistoryChange()
+    }
+    function applyHistoryChange() {
+        if (detailKey !== "network" || paused || fresh) {
+            historyChange = null
+            announce("traffic.settingFailed")
+            return
+        }
+        historyChange.ticket = serial + 1
+        dispatch("tick", {recordHistory:historyChange.enabled})
+    }
+    function record(packet) {
+        uptime = packet.uptime
+        if (showGpuApps && packet.gpuReport?.key === detailKey) gpuReport = packet.gpuReport
+        // Compact replies include live totals. Keep the last full calendar for
+        // the same local date, even if the user pauses before opening Network.
+        const history = packet.meters.find(m => m.kind === "network")?.history
+        if (history?.day && !history.days && history.day === networkHistory?.day) {
+            history.days = networkHistory.days
+            history.months = networkHistory.months
+        }
+        meters = packet.meters
+        const row = {at:packet.at, time:Date.now(), values:{}, leaders:packet.insights?.leaders}
+        if (trackApps && canTrack && packet.apps) row.apps = packet.apps
+        for (const item of meters) {
+            row.values[item.key] = item.value
+            // Retain both directions even when a different graph is open.
+            // No adapter details or process snapshots enter the chart history.
+            if (item.kind === "disk" || item.kind === "network")
+                for (const [name, value, unit] of item.facts)
+                    if (unit === "B/s") row.values[name] = value
+        }
+        const start = row.at - 300
+        if (packet.insights && inspecting) {
+            insights = packet.insights
+            const active = insights.constraints.map(c => Object.assign({},c,{at:row.at, time:Date.now()}))
+            incidents = active.concat(incidents.filter(old => old.at >= start && !active.some(
+                c => c.path === old.path && c.resource === old.resource && c.reason === old.reason))).slice(0,12)
+        }
+        const recent = points.filter(p => p.at >= start)
+        if (!recent.length || row.at - recent[recent.length - 1].at > 0.25)
+            points = recent.slice(-600).concat(row)
+    }
+    function dispatch(op, extra = {}) {
+        if (failed || !ready || (paused && op !== "view")) return
+        if (waiting) {
+            if (op !== "view") needsPoll = true
+            return
+        }
+        if (op === "view" && (!listing || !hasSnapshot)) return
+        if (op !== "view") {
+            tick.stop()
+            needsPoll = false
+        }
+        if (fresh && op === "tick") {
+            op = "restart"
+            fresh = false
+        }
+        const payload = Object.assign({seq:++serial, op, insights:inspecting, detail:detailKey}, extra)
+        if (refreshingDrive && op !== "view") {
+            payload.refreshStorage = true
+            refreshTicket = serial
+        }
+        if (op !== "view" && op !== "restart" && networkHistory?.day && networkHistory.today && networkHistory.month
+                && networkHistory.days && networkHistory.months)
+            payload.historyDay = networkHistory.day
+        if (listing) {
+            if (op !== "view") lastWindows = windows()
+            payload.query = Object.assign({}, query, {windows:lastWindows, frozen:paused})
+        } else if (trackApps && canTrack) {
+            payload.trackApps = true
+            payload.windows = windows(false)
+        } else if (showGpuApps && detailKey.startsWith("gpu:")) {
+            payload.gpuApps = true
+            payload.windows = windows(false)
+        }
+        sentRevision = revision
+        sendRequest(payload)
+    }
+    // Share the existing writer without sending window data, changing the
+    // current task query or advancing the frozen graph.
+    function checkpoint() {
+        if (!paused || failed || !ready) return
+        checkpointPending = waiting
+        if (!waiting) sendRequest({seq:++serial, op:"checkpoint"})
+    }
+    function sendRequest(payload) {
+        sentOp = payload.op
+        waiting = true
+        deadline.restart()
+        source.write(JSON.stringify(payload) + "\n")
+    }
+    function receive(line) {
+        if (failed) return
+        deadline.stop()
+        waiting = false
+        try {
+            const packet = JSON.parse(line)
+            if (packet.error || packet.seq !== serial) return fault()
+            if (sentOp === "checkpoint") {
+                if (packet.checkpoint !== true) return fault()
+                if (!paused) dispatch("tick")
+                else if (checkpointPending) checkpoint()
+                else if (listing && revision !== sentRevision && !edit.running) dispatch("view")
+                return
+            }
+            if (packet.effect) announce(packet.effect)
+            const poll = sentOp !== "view"
+            const warmingUp = trackApps && canTrack && !points[points.length - 1]?.apps
+            if (poll && !paused && !fresh) record(packet)
+            if (refreshingDrive && refreshTicket === packet.seq) refreshingDrive = null
+            if (packet.jobs && listing) {
+                hasSnapshot = true
+                if (revision === sentRevision && !fresh) tasks = packet.jobs
+            }
+            if (historyChange?.ticket === serial) historyChange = null
+            else if (historyChange) applyHistoryChange()
+            if (pausePending) {
+                pausePending = false
+                paused = true
+            }
+            replyProcessed(packet.effect || "")
+            // An explicit action may already have started the next request.
+            if (waiting) return
+            if (paused && checkpointPending) checkpoint()
+            else if (needsPoll && !paused) dispatch("tick")
+            else {
+                if (poll && !paused) {
+                    tick.interval = warmingUp || points.length < 2 || (packet.jobs && !tasks?.rows?.some(r => r.cpu != null)
+                                    && tasks?.rows?.length) ? 550 : intervalMs
+                    tick.restart()
+                }
+                if (listing && revision !== sentRevision && !edit.running) dispatch("view")
+            }
+        } catch (_) { fault() }
+    }
+    function fault() {
+        failed = true
+        refreshingDrive = null
+        historyChange = null
+        pausePending = false
+        trackApps = false
+        showGpuApps = false
+        ready = waiting = false
+        tick.stop()
+        deadline.stop()
+        source.running = false
+    }
+    function retry() {
+        if (!failed || source.running) return
+        failed = paused = hasSnapshot = fresh = false
+        points = []
+        meters = []
+        tasks = null
+        insights = null
+        incidents = []
+        deadline.restart()
+        source.running = true
+    }
+    // Wait for the page bindings to settle. A session-owned timer is
+    // cancelled if the panel closes in the same event as a page change.
+    onModeChanged: if (ready) modeUpdate.restart()
+    Timer { id: modeUpdate; interval: 0; onTriggered: model.updateMode() }
+    function updateMode() {
+        if (!ready) return
+        pausePending = false
+        if (query.pss) query = Object.assign({}, query, {pss:""})
+        revision++
+        hasSnapshot = false
+        tasks = null
+        insights = null
+        lastWindows = []
+        if (listing) Hyprland.refreshToplevels()
+        if (paused) paused = false
+        else dispatch("tick")
+    }
+    onPausedChanged: {
+        tick.stop()
+        checkpointPending = false
+        if (paused) checkpoint()
+        else if (ready) {
+            fresh = true
+            points = []
+            gpuReport = null
+            incidents = []
+            insights = null
+            dispatch("tick")
+        }
+    }
+    onIntervalMsChanged: if (tick.running) {
+        tick.interval = intervalMs
+        tick.restart()
+    }
+
+    CheckpointTimer {
+        enabled: model.ready && model.paused && !model.failed
+        onDue: model.checkpoint()
+    }
+    Timer { id: tick; onTriggered: model.dispatch("tick") }
+    Timer { id: edit; onTriggered: model.dispatch("view") }
+    Timer { id: deadline; interval: 6000; onTriggered: model.fault() }
+    Timer { id: clearNotice; interval: 3800; onTriggered: model.notice = "" }
+    Process {
+        id: source
+        command: ["/usr/bin/python3", "-IBS", decodeURIComponent(Qt.resolvedUrl("../monitor.py").toString().slice(7)), "--bar"]
+        stdinEnabled: true
+        onStarted: {
+            model.ready = true
+            if (model.listing) Hyprland.refreshToplevels()
+            model.dispatch("tick")
+        }
+        onRunningChanged: if (!running && !model.failed) model.fault()
+        stdout: SplitParser { onRead: line => model.receive(line) }
+    }
+    Component.onCompleted: {
+        deadline.start()
+        source.running = true
+    }
+}

@@ -1,0 +1,389 @@
+"""Linux system metrics. Missing counters and intervals without a baseline are null."""
+
+import re
+from pathlib import Path
+
+from .network import Network
+from .storage import Storage
+from .video import Nvidia
+from .volumes import Volumes
+
+
+def _text(path):
+    try:
+        return path.read_text(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _number(path, divisor=1):
+    try:
+        value = int(_text(path))
+        return value if divisor == 1 else value / divisor
+    except (ValueError, OverflowError):
+        return None
+
+
+def _percent(value):
+    return value if value is not None and 0 <= value <= 100 else None
+
+
+def _item(kind, value, facts, name="", **extra):
+    return dict(kind=kind, key=kind, name=name, value=value, facts=facts) | extra
+
+
+def _pressure(proc, resource):
+    # PSI "some" is the fraction of time one or more tasks stalled.
+    data = _text(proc / "pressure" / resource)
+    match = re.search(r"^some\s+avg10=([0-9]+(?:\.[0-9]+)?)\b", data, re.M)
+    if match and (value := _percent(float(match[1]))) is not None:
+        return [["Pressure (10s)", value, "%"]]
+    return []
+
+
+def _cpu_info(proc):
+    name, cores = "", set()
+    for paragraph in _text(proc / "cpuinfo").split("\n\n"):
+        fields = {}
+        for line in paragraph.splitlines():
+            key, _, value = line.partition(":")
+            fields[key.strip()] = value.strip()
+        if not name:
+            name = fields.get("model name") or fields.get("Hardware", "")
+        if "core id" in fields:
+            cores.add((fields.get("physical id"), fields["core id"]))
+    return name, len(cores) or None
+
+
+def _cpu_times(proc):
+    counters = {}
+    for line in _text(proc / "stat").splitlines():
+        if not line.startswith("cpu"):
+            break
+        cpu, *fields = line.split()
+        if len(fields) < 4 or (cpu != "cpu" and not cpu[3:].isdecimal()):
+            continue
+        try:
+            # Guest times are included in user and nice. Treat iowait as idle.
+            ticks = list(map(int, fields[:8]))
+        except ValueError:
+            continue
+        busy = sum(ticks[:3]) + sum(ticks[5:])
+        counters[cpu] = (busy, sum(ticks))
+    return counters
+
+
+def _memory(proc):
+    amounts = {}
+    for line in _text(proc / "meminfo").splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[2] == "kB" and fields[1].isdecimal():
+            amounts[fields[0].rstrip(":")] = int(fields[1]) * 1024
+    total, available = amounts.get("MemTotal"), amounts.get("MemAvailable")
+    swap, free = amounts.get("SwapTotal"), amounts.get("SwapFree")
+    used = total - available if total and available is not None and available <= total else None
+    value = 100 * used / total if used is not None else None
+    facts = [["Used", used, "B"], ["Available", available, "B"], ["Total", total, "B"]]
+    if swap is not None:
+        swapped = swap - free if free is not None and free <= swap else None
+        facts.extend([["Swap used", swapped, "B"], ["Swap total", swap, "B"]])
+    return _item("memory", value, facts + _pressure(proc, "memory"))
+
+
+def _traffic(kind, current, previous, elapsed, labels):
+    rates, totals = [None, None], [None, None]
+    for index in range(2):
+        if current:
+            totals[index] = sum(pair[index] for pair in current.values())
+        if elapsed > 0:
+            deltas = [pair[index] - previous[name][index] for name, pair in current.items()
+                      if name in previous and pair[index] >= previous[name][index]]
+            if deltas:
+                rates[index] = sum(deltas) / elapsed
+    facts = [[labels[i], rates[i], "B/s"] for i in range(2)]
+    facts.extend([labels[i + 2], totals[i], "B"] for i in range(2))
+    return _item(kind, sum(rates) if None not in rates else None, facts)
+
+
+def _battery(sys):
+    packs = [p for p in sorted((sys / "class/power_supply").glob("*"))
+             if _text(p / "type") == "Battery" and _text(p / "scope") != "Device"
+             and _text(p / "present") != "0"]
+    if not packs:
+        return []
+    capacities = [_percent(_number(p / "capacity")) for p in packs]
+    value = sum(capacities) / len(packs) if None not in capacities else None
+    # Weight multiple batteries by actual energy capacity when possible.
+    remaining = [_number(p / "energy_now") for p in packs]
+    full = [_number(p / "energy_full") for p in packs]
+    if (all(n is not None and n >= 0 for n in remaining)
+            and all(n is not None and n > 0 for n in full)
+            and (value is None or len(packs) > 1)):
+        value = _percent(100 * sum(remaining) / sum(full))
+    statuses = sorted(set(filter(None, (_text(p / "status") for p in packs))))
+    facts = [["Status", ", ".join(statuses) or None, ""]]
+    powers = [_number(p / "power_now", 1_000_000) for p in packs]
+    if None not in powers:
+        facts.append(["Power", sum(powers), "W"])
+    name = _text(packs[0] / "model_name") if len(packs) == 1 else ""
+    return [_item("battery", value, facts, name)]
+
+
+_VENDORS = {"0x1002": "AMD", "0x10de": "NVIDIA", "0x8086": "Intel"}
+_PCI_ADDRESS = re.compile(r"[0-9a-fA-F]+:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
+
+
+def _pci_name(database, vendor, model):
+    """Consult the system hardware database only for names missing in sysfs."""
+    brand = _VENDORS.get(vendor, "GPU")
+    if vendor and model:
+        try:
+            with database.open(errors="replace") as records:
+                for row in records:
+                    if row.startswith(vendor.removeprefix("0x") + " "):
+                        break
+                for row in records:
+                    if row.startswith("#") or not row.strip():
+                        continue
+                    if not row.startswith("\t"):
+                        break
+                    if row.startswith("\t" + model.removeprefix("0x") + " "):
+                        description = row[5:].strip()
+                        retail = re.search(r"\[((?:Radeon|GeForce|Quadro|Arc)[^\]]+)\]", description)
+                        return brand + " " + (retail[1] if retail else description)
+        except OSError:
+            pass
+    return (brand + " " + model).strip()
+
+
+def _driver(device):
+    try:
+        return (device / "driver").readlink().name
+    except OSError:
+        return ""
+
+
+# Physical DRM connectors only. Writeback and virtual outputs are not displays.
+_OUTPUT = re.compile(r"(?:VGA|DVI-[IAD]|Composite|SVIDEO|LVDS|Component|DIN|DP|HDMI-[AB]|"
+                     r"TV|eDP|DSI|DPI|SPI|USB)-[0-9]+(?:-[0-9]+)*")
+
+
+def _display_count(outputs):
+    if not outputs:
+        return None
+    count = 0
+    for output in outputs:
+        # Check the software enable flag before asking about hotplug status.
+        enabled = _text(output / "enabled")
+        if enabled == "disabled":
+            continue
+        status = _text(output / "status")
+        if status == "disconnected":
+            continue
+        if enabled != "enabled" or status != "connected":
+            return None
+        count += 1
+    return count
+
+
+def _graphics(sys):
+    # PCI display class includes VGA and headless 3D controllers. A DRM
+    # card can have several outputs and render nodes for the same device.
+    devices = {}
+    for device in (sys / "bus/pci/devices").glob("*"):
+        if _text(device / "class").startswith("0x03"):
+            devices[device.name] = device
+    cards, outputs = {}, {}
+    for card in (sys / "class/drm").glob("card[0-9]*"):
+        name, _, connector = card.name.partition("-")
+        if not name[4:].isdecimal():
+            continue
+        if connector:
+            if _OUTPUT.fullmatch(connector):
+                outputs.setdefault(name, []).append(card)
+            continue
+        try:
+            device = (card / "device").resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        devices.setdefault(device.name, device)
+        cards[name] = device.name
+    by_device = {}
+    for card, paths in outputs.items():
+        if card in cards:
+            by_device.setdefault(cards[card], []).extend(paths)
+    return dict(sorted(devices.items())), by_device
+
+
+def _driver_metrics(device, *, fan=True):
+    metrics = {"load": _percent(_number(device / "gpu_busy_percent")),
+               "used": _number(device / "mem_info_vram_used"),
+               "total": _number(device / "mem_info_vram_total")}
+    for monitor in (device / "hwmon").glob("hwmon*"):
+        power = "package" if _text(monitor / "power1_label") == "PPT" else "power"
+        for key, filename, scale in (
+            ("temperature", "temp1_input", 1000),
+            (power, "power1_average", 1_000_000),
+            (power, "power1_input", 1_000_000),
+            ("clock", "freq1_input", 1_000_000),
+            ("rpm", "fan1_input", 1),
+        ):
+            if key == "rpm" and not fan:
+                continue
+            if key not in metrics and (value := _number(monitor / filename, scale)) is not None:
+                metrics[key] = value
+    if "clock" not in metrics:
+        for path in device.glob("drm/card[0-9]*/gt_cur_freq_mhz"):
+            metrics["clock"] = _number(path)
+    return metrics
+
+
+class Instruments:
+    def __init__(self, proc=Path("/proc"), sys=Path("/sys"),
+                 pci_ids=Path("/usr/share/hwdata/pci.ids")):
+        self.proc, self.sys = proc, sys
+        self._pci_ids = pci_ids
+        self._last = None
+        self._ticks, self._disk, self._net = {}, {}, {}
+        self._refresh = None
+        self._names = {}
+        self._selected_gpu = None
+        self._nvidia = Nvidia()
+        self.storage = Storage(proc, sys)
+        self.volumes = Volumes(proc, sys=sys)
+        self.network = Network(proc, sys)
+
+    def close(self):
+        self._selected_gpu = None
+        self._nvidia.close()
+
+    def gpu_apps(self, key, now):
+        """Request process readings only for the GPU opened on this tick."""
+        address = self._selected_gpu
+        if not address or key != "gpu:" + address or now != self._last:
+            return None
+        device = self._devices[address]
+        if (not _PCI_ADDRESS.fullmatch(address) or _text(device / "vendor") != "0x10de"
+                or _driver(device) != "nvidia"
+                or _text(device / "power/runtime_status") not in ("active", "unsupported")):
+            return None
+        # A runtime-managed card released at the end of read() must remain
+        # free to suspend after the on-demand query as well.
+        release = not self._nvidia.active
+        try:
+            return self._nvidia.apps(address)
+        finally:
+            if release:
+                self._nvidia.close()
+
+    def _discover(self):
+        self._name, self._physical = _cpu_info(self.proc)
+        self._sensors = [p / "temp1_input" for p in (self.sys / "class/hwmon").glob("hwmon*")
+                         if _text(p / "name") in {"coretemp", "k10temp", "zenpower", "cpu_thermal"}]
+        if not self._sensors:
+            self._sensors = [p / "temp" for p in (self.sys / "class/thermal").glob("thermal_zone*")
+                             if _text(p / "type") in {"x86_pkg_temp", "cpu-thermal", "cpu_thermal"}]
+        self._devices, self._outputs = _graphics(self.sys)
+        self._displays = {}
+        self._names = {key: self._names[key] for key in self._devices if key in self._names}
+
+    def _cpu(self):
+        ticks = _cpu_times(self.proc)
+
+        def load(cpu):
+            if cpu not in self._ticks or cpu not in ticks:
+                return None
+            busy, total = (new - old for new, old in zip(ticks[cpu], self._ticks[cpu]))
+            if total > 0 and busy >= 0:
+                return min(100, 100 * busy / total)
+            return None
+
+        logical = sorted(int(key[3:]) for key in ticks if key != "cpu")
+        # Preserve CPU numbers if a logical processor goes offline.
+        cores = [load(f"cpu{i}") for i in range(logical[-1] + 1)] if logical else []
+        value = load("cpu")
+        self._ticks = ticks
+        temps = [_number(path, 1000) for path in self._sensors]
+        temperature = max((v for v in temps if v is not None and -50 <= v <= 150), default=None)
+        facts = [["Temperature", temperature, "°C"], ["Logical CPUs", len(logical) or None, ""]]
+        if self._physical:
+            facts.append(["Physical cores", self._physical, ""])
+        return _item("cpu", value, facts + _pressure(self.proc, "cpu"), self._name, cores=cores)
+
+    def _gpu(self, address, device, *, fan):
+        vendor = _text(device / "vendor")
+        pci = _PCI_ADDRESS.fullmatch(address)
+        state = _text(device / "power/runtime_status")
+        sleeping = state in {"suspended", "suspending", "resuming"}
+        metrics = {}
+        can_list_apps = False
+        if sleeping:
+            self._displays.pop(address, None)
+        else:
+            if address not in self._displays:
+                self._displays[address] = _display_count(self._outputs.get(address))
+            if pci and vendor == "0x10de" and _driver(device) == "nvidia":
+                metrics = self._nvidia.read(address, fan=fan)
+                can_list_apps = bool(metrics) and state in ("active", "unsupported")
+            if not metrics:
+                metrics = _driver_metrics(device, fan=fan)
+            name = metrics.get("name") or _text(device / "product_name")
+            if name:
+                self._names[address] = name
+        name = self._names.get(address)
+        if not name:
+            name = _pci_name(self._pci_ids, vendor, _text(device / "device"))
+            self._names[address] = name
+        facts = []
+        for key, label, unit in (
+            ("temperature", "Temperature", "°C"), ("used", "VRAM used", "B"),
+            ("total", "VRAM total", "B"), ("power", "Power", "W"),
+            ("package", "Package power", "W"),
+            ("memoryActivity", "Memory activity", "%"), ("encoder", "Video encode", "%"),
+            ("decoder", "Video decode", "%"), ("powerLimit", "Power limit", "W"),
+            ("clock", "Clock", "MHz"), ("fan", "Fan", "%"), ("rpm", "Fan", "RPM"),
+        ):
+            if metrics.get(key) is not None:
+                facts.append([label, metrics[key], unit])
+        for flag, label in (("thermalSlowdown", "Heat limiting clocks"), ("powerCapped", "Power limiting clocks")):
+            if flag in metrics:
+                facts.append([label, metrics[flag], ""])
+        if pci:
+            facts.append(["PCI address", address, ""])
+        return _item("gpu", metrics.get("load"), facts, name, key="gpu:" + address,
+                     sleeping=sleeping, displays=self._displays.get(address), canListApps=can_list_apps)
+
+    def read(self, now: float, *, detail=None, refresh_storage=False):
+        """Read fans only for the selected GPU. None retains all standalone readings."""
+        elapsed = now - self._last if self._last is not None else 0
+        self._last = now
+        if self._refresh is None or now >= self._refresh:
+            self._discover()
+            self._refresh = now + 30
+        drives, net = self.storage.sample(now), self.network.sample(now)
+        disks, links = self.storage.totals, self.network.totals
+        disk = _traffic("disk", disks, self._disk, elapsed, ("Read", "Write", "Read total", "Write total"))
+        disk["drives"] = drives
+        disk["volumes"] = self.volumes.sample(now, viewing=detail == "disk",
+                                              changed=refresh_storage or disks.keys() != self._disk.keys())
+        disk["devices"] = self.volumes.devices
+        disk["facts"].extend(_pressure(self.proc, "io"))
+        network = _traffic("network", links, self._net, elapsed, ("Download", "Upload", "Received", "Sent"))
+        network.update(net)
+        if net["retransmits"] is not None:
+            network["facts"].append(["TCP retransmits", net["retransmits"], ""])
+        self._disk, self._net = disks, links
+        result = [self._cpu(), _memory(self.proc)]
+        self._selected_gpu = None
+        for address, device in self._devices.items():
+            if device.exists():
+                selected = detail == "gpu:" + address
+                meter = self._gpu(address, device, fan=detail is None or selected)
+                result.append(meter)
+                if selected and meter["canListApps"]:
+                    self._selected_gpu = address
+        # Don't hold driver handles across samples on runtime-managed cards.
+        if self._nvidia.active and any(_text(p / "power/control") == "auto"
+                                       for p in self._devices.values() if _text(p / "vendor") == "0x10de"):
+            self._nvidia.close()
+        return [*result, disk, network, *_battery(self.sys)]

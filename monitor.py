@@ -1,0 +1,176 @@
+"""One private request stream for one visible monitor panel."""
+import json
+from pathlib import Path
+import sys
+import time
+
+if sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from engine.instruments import Instruments
+from engine.network import Network
+from engine.workloads import Workloads, gpu_groups
+from engine.traffic import Traffic
+from engine.history import History
+from engine.profile import profile
+
+
+def checkpoint(traffic, history):
+    # A paused writer still holds both locks. Use its accounting objects
+    # without touching any live graph, device or workload baseline.
+    now = time.monotonic()
+    totals = Network().counters()
+    session = traffic.sample(totals, now, checkpoint=True)
+    if history is not None:
+        history.sample(totals, now, time.time(), session, checkpoint=True)
+
+
+class Panel:
+    def __init__(self, persist=False):
+        self.devices = Instruments()
+        self.traffic = Traffic(persist=persist, follow=True)
+        self.history = History(follow=True) if persist else None
+        self.profile = None
+        self.next_profile = 0
+        self.work = Workloads()
+        self.listing = False
+        self.inspecting = False
+        self.tracking = False
+        self.selected = None
+
+    def present(self, jobs):
+        # Only a target shown in the inspector can be confirmed by the next request.
+        detail = jobs.get("detail")
+        self.selected = detail["key"] if detail and detail["canEnd"] and detail["visible"] else None
+        return jobs
+
+    def reply(self, message):
+        seq = message["seq"]
+        query = message.get("query")
+        inspect = message.get("insights") is True
+        operation = message.get("op", "tick")
+        if type(seq) is not int or (query is not None and not isinstance(query, dict)):
+            raise ValueError("incorrect request")
+        if inspect and query is not None:
+            raise ValueError("unexpected query")
+        if operation == "checkpoint":
+            if len(message) != 2:
+                raise ValueError("unexpected checkpoint options")
+            checkpoint(self.traffic, self.history)
+            return {"seq": seq, "checkpoint": True}
+        if operation == "view":
+            if self.listing and query is not None:
+                return {"seq": seq, "jobs": self.present(self.work.view(query))}
+            raise ValueError("no workload snapshot")
+        if operation == "restart":
+            self.devices.close()
+            self.devices = Instruments()
+            self.work.clear()
+            self.listing = False
+            self.inspecting = False
+            self.tracking = False
+        result = {"seq": seq}
+        if operation == "signal":
+            key, force = message.get("key"), message.get("force")
+            if not self.listing or query is None or not isinstance(key, str) or type(force) is not bool:
+                raise ValueError("incorrect selection")
+            result["effect"] = (self.work.signal(key, force)
+                                if key == self.selected == query.get("selected") else "denied")
+        elif operation not in ("tick", "restart"):
+            raise ValueError("unknown operation")
+
+        self.selected = None
+        now = time.monotonic()
+        result["at"] = now
+        detail = message.get("detail")
+        recording = message.get("recordHistory")
+        if not (operation == "tick" and detail == "network" and type(recording) is bool
+                and not inspect and query is None):
+            recording = None
+        track = (message.get("trackApps") is True and detail in ("cpu", "memory", "disk")
+                 and query is None and not inspect)
+        result["meters"] = self.devices.read(now, detail=detail if isinstance(detail, str) else "",
+                                             refresh_storage=message.get("refreshStorage") is True)
+        if (message.get("gpuApps") is True and isinstance(detail, str) and detail.startswith("gpu:")
+                and query is None and not inspect):
+            clients = self.devices.gpu_apps(detail, now)
+            report = None
+            if clients is not None:
+                report = gpu_groups(clients.readings, message.get("windows", []))
+                if clients.query_failed:
+                    report["queryFailed"] = True
+            result["gpuReport"] = dict(key=detail, data=report)
+        for meter in result["meters"]:
+            if meter["kind"] == "network":
+                totals = self.devices.network.totals
+                meter["session"] = self.traffic.sample(totals, now)
+                if self.history:
+                    meter["history"] = self.history.sample(
+                        totals, now, time.time(), meter["session"], recording=recording,
+                        known_day=message.get("historyDay") if recording is None else None)
+                    meter["recording"] = self.history.recording
+                    meter["historyReadOnly"] = self.history.read_only
+                    if recording is not None and self.history.recording is not recording:
+                        result["effect"] = "traffic.settingFailed"
+        result["uptime"] = int(time.clock_gettime(time.CLOCK_BOOTTIME))
+        if inspect:
+            result["insights"] = self.work.inspect(now)
+            if not self.inspecting or now >= self.next_profile:
+                self.profile = profile()
+                self.next_profile = now + 30
+            result["insights"]["profile"] = self.profile
+        elif query is not None:
+            result["jobs"] = self.present(self.work.poll(now, query))
+        elif track:
+            result["apps"] = self.work.app_leaders(now, message.get("windows", []))
+        elif self.listing or self.inspecting or self.tracking:
+            self.work.clear()
+        self.tracking = track
+        self.inspecting = inspect
+        self.listing = query is not None
+        return result
+
+    def close(self):
+        if self.history:
+            self.history.close()
+        self.traffic.close()
+        self.devices.close()
+
+
+def serve(source, destination, persist=False):
+    panel = Panel(persist=persist)
+    try:
+        while line := source.readline(262145):
+            if len(line) > 262144:
+                return
+            try:
+                message = json.loads(line)
+                if not isinstance(message, dict):
+                    raise ValueError
+                response = json.dumps(panel.reply(message), ensure_ascii=True, allow_nan=False,
+                                      separators=(",", ":"))
+            except (TypeError, KeyError, ValueError, OSError, OverflowError, RecursionError):
+                # Keep local data and exception strings out of shell logs.
+                response = '{"error":true}'
+            print(response, file=destination, flush=True)
+    finally:
+        panel.close()
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) == 4 and sys.argv[1] == "--drive":
+            from engine.drive import run
+            print(run(sys.argv[2], sys.argv[3]), flush=True)
+        elif sys.argv[1:] == ["--baseline"]:
+            counts = Traffic(persist=True)
+            history = History()
+            try:
+                checkpoint(counts, history)
+            finally:
+                history.close()
+                counts.close()
+        else:
+            serve(sys.stdin.buffer, sys.stdout, persist=sys.argv[1:] == ["--bar"])
+    except BrokenPipeError:
+        pass

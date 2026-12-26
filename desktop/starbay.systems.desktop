@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Systems
+GenericName=System Monitor
+Comment=Check apps, memory, graphics, disk space and network usage
+Keywords=Task Manager;Activity Monitor;Resource Monitor;CPU;GPU;RAM;Downloads;Starbay;Deck;
+Categories=System;Monitor;
+Icon=starbay.systems
+Exec=/usr/bin/omarchy-launch-or-focus "starbay[.]systems" -- /usr/bin/qs -n -p "@ENTRY@"
+StartupWMClass=starbay.systems
+Terminal=false
+X-Starbay-Systems=true

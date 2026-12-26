@@ -1,0 +1,23 @@
+# Systems for Deck
+
+## 0.1.1 · 26 December 2026
+
+The window title bar, launcher, header, footer and project icon now use the same cream wave, pink edge and green arc. The monochrome bar control continues to follow your theme.
+
+## 0.1.0 · 26 December 2026
+
+The first release candidate for Omarchy brings the bar panel and the desktop app together. [Install either or both](INSTALL.md).
+
+- **Overview** shows the resources in use and the space left on each mounted local filesystem. Select a drive to see its volumes. Supported data volumes offer Mount or Unmount with confirmation.
+- **Tasks** groups apps and separates background work. Search, inspect individual processes, measure shared memory or request a normal window close. Ending a process takes a separate confirmation.
+- **Insights** shows when Linux observed delays or a group of processes hit a limit. You can also find your hardware, operating system and display settings here.
+- **Network** keeps session, daily, monthly and running totals locally. Pausing freezes the graphs while lightweight counter checks continue. You can turn off saving in Network.
+- **Graphs** let you pin a reading and press Esc to return to live data. On processor, memory and storage graphs, turn on Track apps to see the busiest identifiable app at each new reading.
+
+### What to expect
+
+The interface is in English. Network totals include local traffic. Systems cannot reconstruct dates for transfers made before tracking began. It marks uncertain periods as partial, including transfers it cannot place on one side of midnight. With the desktop app alone, tracking requires an open window.
+
+NVIDIA app readings depend on driver support. An unmounted or locked volume has no free-space reading. The desktop handles permissions, and Systems leaves system volumes and busy filesystems alone.
+
+[Performance measurements](docs/performance.md) · [How the readings work](docs/engineering.md) · [MIT license](LICENSE)

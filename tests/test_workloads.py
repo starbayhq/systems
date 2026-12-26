@@ -1,0 +1,883 @@
+"""Synthetic Linux procfs and cgroup files, with all signalling mocked."""
+
+import os
+from pathlib import Path
+import signal
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from engine import workloads as jobs
+
+
+class WorkloadTests(unittest.TestCase):
+    def test_standalone_window_label(self):
+        self.assertEqual(jobs._app_label("starbay.systems"), "Systems")
+        self.assertEqual(jobs._app_label("starbay.systems.desktop"), "Systems")
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path(__file__).parent)))
+        self.proc = root / "proc"
+        self.cg = root / "cgroup"
+        self.proc.mkdir()
+        self.enterContext(patch.multiple(jobs, _PROC=self.proc, _CGROUP=self.cg, _HAS_PIDFD=True,
+                                         _user=lambda uid: f"user{uid}"))
+        self.enterContext(patch.object(os, "getuid", return_value=1000))
+        self.enterContext(patch.object(os, "getpid", return_value=999))
+        self.open_pid = self.enterContext(patch.object(os, "pidfd_open", return_value=123456))
+        self.send = self.enterContext(patch.object(signal, "pidfd_send_signal"))
+        self.host(1000)
+        self.jobs = jobs.Workloads()
+
+    def host(self, ticks):
+        (self.proc / "stat").write_text(f"cpu  {ticks} 0 0 0 0 0 0 0 {ticks} 0\n")
+        (self.proc / "uptime").write_text("200.00 500.00\n")
+
+    def task(self, pid, name="worker", uid=1000, parent=1, start=None, ticks=100,
+             disk=10, group="/user.slice", pages=4, flags=0):
+        folder = self.proc / str(pid)
+        folder.mkdir(exist_ok=True)
+        fields = [0] * 22
+        fields[0:2] = ["S", parent]
+        fields[6] = flags
+        fields[11:13] = [ticks, 5]
+        fields[17], fields[19], fields[21] = 3, start or jobs._HZ, pages
+        (folder / "stat").write_text(f"{pid} ({name}) " + " ".join(map(str, fields)) + "\n")
+        (folder / "status").write_text(f"Pid:\t{pid}\nUid:" + f"\t{uid}" * 4 + "\n")
+        (folder / "cgroup").write_text(f"0::{group}\n")
+        if disk is not None:
+            (folder / "io").write_text(f"read_bytes: {disk}\nwrite_bytes: {disk}\n")
+        return folder
+
+    def test_io_counters_use_exact_keys_and_require_both_directions(self):
+        folder = self.task(20)
+        io = folder / "io"
+        io.write_text("rchar: 500\ncancelled_write_bytes: 4096\nread_bytes: 12\nwrite_bytes: 13\n")
+        self.assertEqual(jobs._read_process(20).disk, 25)
+        io.write_text("read_bytes: 7\ncancelled_write_bytes: 9\n")
+        self.assertIsNone(jobs._read_process(20).disk)
+        io.write_text("write_bytes: 45\nread_bytes: 20")
+        self.assertEqual(jobs._read_process(20).disk, 65)
+
+    def test_incomplete_uid_cannot_grant_task_control(self):
+        directory = self.task(20)
+        (directory / "status").write_text("Pid: 20\nUid: 1000 1000 1000 1000")
+        self.assertNotIn(20, jobs._snapshot())
+        (directory / "status").write_text("Pid: 20\nUid: 1000 1000 1000 1000\nGroups: 1 2 3\n")
+        self.assertTrue(jobs._snapshot()[20].owned)
+        (directory / "status").write_text("Pid: 20\nUid: 1000 1000 1000 0\n")
+        self.assertFalse(jobs._snapshot()[20].owned)
+
+    def test_insights_rank_all_users_but_only_read_own_groups(self):
+        self.task(20, uid=1001, pages=80, group="/elsewhere")
+        self.task(21, uid=1000, pages=20, group="/my.slice")
+        with patch.object(jobs, "_file", wraps=jobs._file) as read:
+            result = self.jobs.inspect(1)
+            self.assertEqual([c.args[1] for c in read.call_args_list].count("cgroup"), 1)
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(result["leaders"]["memory"]["pid"], 20)
+        self.assertEqual(self.jobs._processes[21].cgroup, "/my.slice")
+        self.jobs.poll(2, {})
+        self.assertEqual(self.jobs._processes[20].cgroup, "/elsewhere")
+
+    def test_measured_parent_limit_opens_only_my_current_group(self):
+        self.task(20, "linker", group="/build.slice/job", ticks=100)
+        self.task(21, "other", group="/build.slice-other")
+        self.task(22, "private", group="/build.slice/job", uid=1001)
+        scope = self.cg / "build.slice"
+        scope.mkdir(parents=True)
+        (scope / "memory.events.local").write_text("high 14\n")
+        (scope / "memory.max").write_text(str(4 << 30))
+        (scope / "memory.current").write_text(str(35 * (1 << 30) // 10))
+        self.assertEqual(self.jobs.inspect(2)["constraints"], [])
+        (scope / "memory.events.local").write_text("high 17\n")
+        self.host(1200)
+        self.task(20, "linker", group="/build.slice/job", ticks=150)
+        current = self.jobs.inspect(4)
+        self.assertEqual(current["leaders"]["cpu"]["pid"], 20)
+        self.assertEqual(current["leaders"]["cpu"]["key"], f"20:{jobs._HZ}")
+        incident, = current["constraints"]
+        self.assertEqual((incident["path"], incident["events"]["high"], incident["limit"]),
+                         ("/build.slice", 3, 4 << 30))
+        self.assertEqual(self.jobs.signal("20:100", False), "missing")
+        rows = self.jobs.poll(5, {"scope": incident["path"]})["rows"]
+        self.assertEqual([item["pid"] for item in rows], [20])
+        self.assertFalse(self.jobs.inspect(6)["constraints"])
+
+    def test_insights_limits_each_ranking_to_three_positive_measured_processes(self):
+        for pid in (24, 23, 21, 20, 22):
+            self.task(pid, pages=pid - 20, disk=None if pid == 24 else 10)
+        first = self.jobs.inspect(2)
+        self.assertEqual(first["busiest"]["cpu"], [])
+        self.assertEqual(first["busiest"]["io"], [])
+        self.assertEqual([p["pid"] for p in first["busiest"]["memory"]], [24, 23, 22])
+        self.host(1200)
+        self.task(24, pages=4, ticks=180, disk=None)
+        self.task(23, pages=3, ticks=125)
+        self.task(22, pages=2, ticks=125, disk=30)
+        self.task(21, pages=1, ticks=105, disk=70)
+        self.task(20, pages=0)
+        report = self.jobs.inspect(4)
+        self.assertEqual(report["count"], 5)
+        self.assertEqual([p["pid"] for p in report["busiest"]["cpu"]], [24, 22, 23])
+        self.assertEqual([p["pid"] for p in report["busiest"]["io"]], [21, 22])
+        for field, entries in report["busiest"].items():
+            self.assertEqual(entries[0], report["leaders"][field])
+            for row in entries:
+                self.assertEqual(set(row), {"key", "name", "pid", "value"})
+                self.assertEqual(row["key"], f"{row['pid']}:{jobs._HZ}")
+                self.assertGreater(row["value"], 0)
+        self.assertEqual(self.jobs.inspect(6)["busiest"]["io"], [])
+
+    def test_paused_task_never_reads_fresh_limits(self):
+        self.task(31)
+        key = self.jobs.poll(1, {})["rows"][0]["key"]
+        fact = ["Cgroup memory", 500, "B"]
+        with patch.object(jobs, "_cgroup_facts", return_value=[fact]) as reader:
+            first = self.jobs.view({"selected": key, "frozen": True})
+            self.assertNotIn(fact, first["detail"]["facts"])
+            reader.assert_not_called()
+            self.jobs.view({"selected": key})
+            frozen = self.jobs.view({"selected": key, "frozen": True})
+            self.assertIn(fact, frozen["detail"]["facts"])
+            reader.assert_called_once()
+
+    def test_opt_in_pss_is_separate_from_rss_and_bound_to_snapshot_members(self):
+        first = self.task(20, pages=8)
+        second = self.task(21, parent=20, pages=16)
+        (first / "smaps_rollup").write_text("Rss: 32 kB\nPss_Anon: 2 kB\nPss:     18 kB\nSwapPss: 3 kB\n")
+        (second / "smaps_rollup").write_text("Pss:\t10 kB\n")
+        query = dict(mode="apps", windows=[dict(pid=20, app="Reader")])
+        with patch.object(jobs, "_process_pss", wraps=jobs._process_pss) as read:
+            app, = self.jobs.poll(1, query)["rows"]
+            query.update(selected=app["key"])
+            self.assertTrue(self.jobs.view(query)["detail"]["canMeasureMemory"])
+            self.assertNotIn("pss", self.jobs.view(dict(query, pss=True))["detail"])
+            query["pss"] = app["key"]
+            self.assertNotIn("pss", self.jobs.view(dict(query, frozen=True))["detail"])
+            read.assert_not_called()
+            expected = dict(bytes=28 * 1024, measured=2, total=2)
+            detail = self.jobs.view(query)["detail"]
+            self.assertEqual(detail["memory"], 24 * jobs._PAGE)
+            self.assertEqual(detail["pss"], expected)
+            (first / "smaps_rollup").write_text("Pss: 12 kB\n")
+            for options in [dict(frozen=True), dict(sort="memory"), dict(expanded=app["key"])]:
+                self.assertEqual(self.jobs.view(dict(query, **options))["detail"]["pss"], expected)
+            self.assertEqual(read.call_count, 2)
+            # A new window changes membership, even though the selected app key is unchanged.
+            split = dict(query, windows=query["windows"] + [dict(pid=21, app="Other")])
+            self.assertNotIn("pss", self.jobs.view(dict(split, frozen=True))["detail"])
+            self.assertEqual(self.jobs.view(split)["detail"]["pss"], dict(bytes=12 * 1024, measured=1, total=1))
+            self.assertEqual(self.jobs.poll(2, query)["detail"]["pss"], dict(bytes=22 * 1024, measured=2, total=2))
+            self.assertEqual(read.call_count, 5)
+
+    def test_pss_missing_partial_and_zero_are_distinct(self):
+        folder = self.task(20)
+        self.task(21, parent=20)  # No smaps_rollup.
+        query = dict(mode="apps", windows=[dict(pid=20, app="Reader")])
+        app, = self.jobs.poll(1, query)["rows"]
+        query.update(selected=app["key"], pss=app["key"])
+        for text in ("Pss_Anon: 1 kB", "Pss: -1 kB", "Pss: 9 MB", "Pss: unknown kB"):
+            (folder / "smaps_rollup").write_text(text)
+            result = self.jobs.poll(2, query)["detail"]["pss"]
+            self.assertEqual(result, dict(bytes=None, measured=0, total=2))
+        for value in (0, 13):
+            (folder / "smaps_rollup").write_text(f"Pss: {value} kB\n")
+            result = self.jobs.poll(3, query)["detail"]["pss"]
+            self.assertEqual(result, dict(bytes=value * 1024, measured=1, total=2))
+
+    def test_pss_checks_process_before_and_after_page_walk(self):
+        folder = self.task(20)
+        (folder / "smaps_rollup").write_text("Pss: 123 kB\n")
+        process = jobs._read_process(20)
+        read = jobs._file
+        for change in [dict(start=2 * jobs._HZ), dict(name="replacement"), dict(uid=1001)]:
+            self.task(20, **change)
+            with patch.object(jobs, "_file", wraps=read) as files:
+                self.assertIsNone(jobs._process_pss(process))
+                self.assertNotIn("smaps_rollup", [call.args[1] for call in files.call_args_list])
+            self.task(20)
+
+            def replaced(directory, name):
+                data = read(directory, name)
+                if name == "smaps_rollup":
+                    self.task(20, **change)
+                return data
+
+            with patch.object(jobs, "_file", side_effect=replaced):
+                self.assertIsNone(jobs._process_pss(process))
+
+    def test_pss_skips_foreign_background_hidden_and_individual_tasks(self):
+        self.task(20)
+        self.task(21, uid=1001)
+        self.task(22)
+        windows = [dict(pid=20, app="Reader"), dict(pid=21, app="Other")]
+        query = dict(mode="apps", windows=windows)
+        rows = self.jobs.poll(1, query)["rows"]
+        mine = next(r["key"] for r in rows if r["uid"] == 1000)
+        with patch.object(jobs, "_process_pss", side_effect=AssertionError):
+            for row in rows:
+                key = row["key"]
+                search = "missing" if key == mine else ""
+                detail = self.jobs.view(dict(query, selected=key, pss=key, search=search))["detail"]
+                self.assertFalse(detail["canMeasureMemory"])
+                self.assertNotIn("pss", detail)
+                self.assertEqual(detail["windowOwners"], [])
+            key = self.jobs.view({})["rows"][0]["key"]
+            detail = self.jobs.view(dict(selected=key, pss=key))["detail"]
+            self.assertFalse(detail["canMeasureMemory"])
+            self.assertNotIn("pss", detail)
+
+    def test_pss_caps_page_walks_and_prioritizes_large_processes(self):
+        for pid in (20, 21, 22):
+            self.task(pid, pages=pid)
+        processes = list(jobs._snapshot().values())
+        with patch.object(jobs, "_process_pss", return_value=512) as read, patch.object(jobs, "time") as clock:
+            clock.monotonic.return_value = 0
+            with patch.object(jobs, "_PSS_LIMIT", 2):
+                self.assertEqual(jobs._app_pss(processes), dict(bytes=1024, measured=2, total=3))
+            self.assertEqual([item.args[0].pid for item in read.call_args_list], [22, 21])
+            read.reset_mock()
+            clock.monotonic.side_effect = [0, 0, jobs._PSS_SECONDS]
+            self.assertEqual(jobs._app_pss(processes), dict(bytes=512, measured=1, total=3))
+            read.assert_called_once()
+
+    def test_close_owners_are_exact_visible_and_unambiguous(self):
+        self.task(20)
+        self.task(21, parent=20)
+        self.task(22)
+        windows = [dict(pid=pid, app="Editor") for pid in (22, 20, 22)]
+        query = dict(mode="apps", windows=windows)
+        app, = self.jobs.poll(1, query)["rows"]
+        query.update(selected=app["key"])
+        self.assertEqual(self.jobs.view(query)["detail"]["windowOwners"],
+                         [dict(pid=pid, key=f"{pid}:{jobs._HZ}", app="Editor") for pid in (20, 22)])
+        for changes in (dict(frozen=True), dict(scope="/user.slice"), dict(search="missing"),
+                        dict(windows=windows + [dict(pid=20, app="Other")]),
+                        dict(windows=[dict(pid=20, app="Editor"), dict(pid=22, app="editor")])):
+            self.assertEqual(self.jobs.view(dict(query, **changes))["detail"]["windowOwners"], [])
+        self.task(22, "Hyprland")
+        self.assertEqual(self.jobs.poll(2, query)["detail"]["windowOwners"], [])
+        self.open_pid.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_gpu_clients_follow_window_ancestry_and_aliases_without_polling_tasks(self):
+        scope = "/user.slice/app.slice/app-viewer-20.scope"
+        self.task(20, group=scope)
+        self.task(21, parent=20)
+        self.task(22, parent=21)
+        self.task(23, group=scope)
+        self.task(24, "game")
+        self.task(25, "unrelated")
+        windows = [dict(pid=20, app="org.example.Reader", title="Private window")]
+        readings = {21: dict(memory=100, activity=60), 22: dict(memory=90, activity=50),
+                    23: dict(memory=20), 24: dict(memory=60, activity=0)}
+        self.jobs.poll(1, {})
+        previous = self.jobs._visible
+        with (patch.object(jobs, "_snapshot", side_effect=AssertionError),
+              patch.object(jobs, "_read_process", wraps=jobs._read_process) as read):
+            result = jobs.gpu_groups(readings, windows)
+            self.assertEqual({call.args[0] for call in read.call_args_list}, {20, 21, 22, 23, 24})
+            self.assertTrue(all(not call.kwargs["counters"] for call in read.call_args_list))
+        self.assertEqual(result, dict(rows=[
+            dict(name="Reader", memory=210, activity=60, members=3, partial=False),
+            dict(name="game", memory=60, activity=0, members=1, partial=False)], partial=False))
+        self.assertIs(previous, self.jobs._visible)
+        self.send.assert_not_called()
+
+    def test_gpu_clients_keep_unknown_memory_distinct_from_zero(self):
+        self.task(20, group="/app-org.example.Viewer-20.scope")
+        self.task(21, group="/app-org.example.Viewer-21.scope")
+        self.task(22, "Editor")
+        self.task(23, "Player")
+        result = jobs.gpu_groups({20: dict(memory=100), 21: dict(activity=10),
+                                  22: dict(memory=0), 23: dict(activity=80)}, [])
+        self.assertEqual(result, dict(rows=[
+            dict(name="Viewer", memory=100, activity=10, members=2, partial=True),
+            dict(name="Editor", memory=0, activity=None, members=1, partial=False),
+            dict(name="Player", memory=None, activity=80, members=1, partial=True)], partial=True))
+        self.assertEqual(jobs.gpu_groups({}, []), dict(rows=[], partial=False))
+        self.assertEqual(jobs.gpu_groups(None, []), dict(rows=[], partial=True))
+
+    def test_gpu_excludes_unverifiable_and_reused_clients(self):
+        self.task(20, uid=1001)
+        self.task(21, flags=0x200000)
+        self.task(22, "first")
+        self.task(23, "")
+        self.task(24, "unknown")
+        readings = {pid: dict(memory=100) for pid in range(20, 26)}
+        readings[24] = dict(memory=2**64 - 1, activity=101)
+        read = jobs._read_process
+
+        def replaced(pid, **options):
+            result = read(pid, **options)
+            if pid == 22:
+                self.task(pid, "replacement", start=2 * jobs._HZ)
+            return result
+
+        with patch.object(jobs, "_read_process", side_effect=replaced):
+            result = jobs.gpu_groups(readings, [dict(pid=20, app="Private"), dict(pid=22, app="Old app")])
+            self.assertEqual(result, dict(rows=[], partial=True, otherUsers=True))
+
+    def test_hidden_accounts_do_not_expose_client_details_or_signal_failed_readings(self):
+        self.task(20, "hidden", uid=1001)
+        self.task(21, "mine", parent=20)
+        windows = [dict(pid=20, app="Private name")]
+        result = jobs.gpu_groups({20: dict(memory=333, activity=90)}, windows)
+        self.assertEqual(result, dict(rows=[], partial=False, otherUsers=True))
+        # An ancestor alone does not establish that another account uses the GPU.
+        mine = jobs.gpu_groups({21: dict(memory=111)}, windows)
+        self.assertEqual(mine, dict(rows=[dict(name="mine", memory=111, members=1,
+                                               activity=None, partial=False)], partial=False))
+        together = jobs.gpu_groups({20: dict(memory=333), 21: dict(memory=111)}, windows)
+        self.assertEqual(together, dict(mine, otherUsers=True))
+
+    def test_gpu_groups_bound_queries_and_sort_largest_allocations_first(self):
+        for pid in range(20, 31):
+            self.task(pid, "worker", parent=pid + 1)
+        readings = {pid: dict(memory=pid) for pid in range(20, 31)}
+        result = jobs.gpu_groups(readings, [])
+        # Matching names alone do not imply a common app.
+        self.assertFalse(result["partial"])
+        self.assertEqual(result["total"], 11)
+        self.assertEqual([row["memory"] for row in result["rows"]], list(range(30, 22, -1)))
+        with (patch.object(jobs, "_GPU_CLIENTS", 2), patch.object(jobs, "_GPU_ANCESTORS", 1),
+              patch.object(jobs, "_read_process", wraps=jobs._read_process) as read):
+            result = jobs.gpu_groups(readings, [dict(pid=99, app="Other")])
+            self.assertTrue(result["partial"])
+            self.assertEqual([row["memory"] for row in result["rows"]], [30, 29])
+            self.assertEqual({call.args[0] for call in read.call_args_list}, {29, 30, 31})
+            self.assertLessEqual(read.call_count, 5)
+
+    def test_app_leaders_use_group_totals_and_only_share_friendly_names_and_values(self):
+        windows = [dict(pid=20, app="org.example.audio_tools.desktop", title="Private document"),
+                   dict(pid=23, app="Other user")]
+        scope = "/user.slice/app.slice/app-archive-maker-22.scope"
+        self.task(20, pages=10)
+        self.task(21, parent=20, pages=11)
+        self.task(22, group=scope, pages=18)
+        self.task(23, uid=1001, pages=500)
+        self.task(24, "daemon", pages=800)
+        memory = dict(name="Audio Tools", value=21 * jobs._PAGE)
+        with (patch.object(jobs, "_snapshot", wraps=jobs._snapshot) as snapshot,
+              patch.object(self.jobs.constraints, "sample", side_effect=AssertionError),
+              patch.object(self.jobs, "_build_listing", side_effect=AssertionError),
+              patch.object(jobs._Process, "actionable", side_effect=AssertionError)):
+            self.assertEqual(self.jobs.app_leaders(1, windows), dict(memory=memory))
+            snapshot.assert_called_once_with(None)
+            self.host(1400)
+            self.task(20, pages=10, ticks=128, disk=20)
+            self.task(21, parent=20, pages=11, ticks=132, disk=20)
+            self.task(22, group=scope, pages=18, ticks=150, disk=100)
+            self.task(23, uid=1001, pages=500, ticks=300, disk=900)
+            self.task(24, "daemon", pages=800, ticks=300, disk=900)
+            self.assertEqual(self.jobs.app_leaders(3, windows), dict(
+                cpu=dict(name="Audio Tools", value=15), memory=memory,
+                io=dict(name="Archive Maker", value=90)))
+            self.host(1800)
+            self.assertEqual(self.jobs.app_leaders(5, windows), dict(memory=memory))
+            self.assertEqual(snapshot.call_count, 3)
+
+    def test_app_leaders_clear_visible_tasks_and_ignore_reused_pids(self):
+        self.task(20)
+        row, = self.jobs.poll(1, {})["rows"]
+        self.assertTrue(row["canEnd"])
+        self.assertEqual(self.jobs.app_leaders(2, []), {})
+        self.assertEqual(self.jobs.signal(row["key"], False), "missing")
+        self.task(20, "")
+        self.assertEqual(self.jobs.app_leaders(2.5, [dict(pid=20, title="Private")]), {})
+        self.task(20, "replacement", start=2 * jobs._HZ, ticks=500, disk=100, pages=0)
+        self.host(1600)
+        self.assertEqual(self.jobs.app_leaders(3, [dict(pid=20, app="Reader")]), {})
+        current = self.jobs.poll(4, dict(selected=row["key"]))
+        self.assertNotIn("detail", current)
+        self.assertNotEqual(current["rows"][0]["key"], row["key"])
+        self.assertEqual(self.jobs.signal(row["key"], True), "missing")
+        self.open_pid.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_views_keep_interval_baseline_and_pid_reuse_resets_it(self):
+        self.task(20, "a ) task")
+        first = self.jobs.poll(1, {})["rows"][0]
+        self.assertIsNone(first["cpu"])
+        self.assertIsNone(first["io"])
+        self.assertEqual(first["memory"], 4 * jobs._PAGE)
+        self.assertEqual(first["age"], 199)
+        self.assertEqual(first["name"], "a ) task")
+        self.host(1200)
+        self.task(20, "a ) task", ticks=150, disk=60)
+        with patch.object(jobs, "_snapshot", side_effect=AssertionError):
+            self.assertEqual(self.jobs.view({"search": "A )", "sort": "pid"})["rows"], [first])
+            self.assertEqual(self.jobs.view({"search": "missing"})["count"], 0)
+        second = self.jobs.poll(3, {})["rows"][0]
+        self.assertEqual(second["cpu"], 25)
+        self.assertEqual(second["io"], 50)
+        self.task(20, start=1, ticks=160, disk=90)
+        self.host(1300)
+        third = self.jobs.poll(4, {})["rows"][0]
+        self.assertNotEqual(first["key"], third["key"])
+        self.assertIsNone(third["cpu"])
+        self.assertIsNone(third["io"])
+        self.jobs.clear()
+        self.assertEqual(self.jobs.view({})["count"], 0)
+        self.assertEqual(self.jobs.signal(third["key"], False), "missing")
+        self.assertIsNone(self.jobs.poll(5, {})["rows"][0]["io"])
+
+    def test_user_scope_sort_paging_and_unavailable_counters(self):
+        self.task(10, "one", pages=30, disk=None)
+        self.task(11, "two", pages=12)
+        self.task(12, "three", pages=1, uid=1001)
+        (self.proc / "13").mkdir()  # departed mid-scan
+        first = self.jobs.poll(1, {"mine": True, "limit": 1, "sort": "memory"})
+        self.assertEqual(first["count"], 2)
+        self.assertEqual(first["rows"][0]["pid"], 10)
+        self.assertEqual(self.jobs.view({"search": "USER1001"})["count"], 1)
+        view = self.jobs.view({"offset": 999, "sort": "memory", "asc": True, "limit": 2})
+        self.assertEqual(view["offset"], 2)
+        self.assertEqual(view["rows"][0]["pid"], 10)
+        self.task(11, "two", disk=15)
+        self.task(12, "three", disk=17, uid=1001)
+        view = self.jobs.poll(2, {"sort": "io", "asc": True})
+        self.assertEqual([row["pid"] for row in view["rows"]], [11, 12, 10])
+        self.assertIsNone(view["rows"][-1]["io"])
+
+    def test_apps_expand_search_and_preserve_background_processes(self):
+        self.task(20, "writer")
+        self.task(21, "spell checker", parent=20)
+        self.task(22, "other user", parent=20, uid=1001)
+        self.task(23, "daemon")
+        self.task(24, "reader", parent=20)
+        self.task(25, "renderer", parent=24)
+        query = {"mode": "apps", "windows": [
+            {"pid": 20, "title": "Book", "app": "Write", "workspace": "3"},
+            {"pid": 24, "title": "Page", "app": "Read", "workspace": "2"}]}
+        view = self.jobs.poll(1, query)
+        self.assertEqual(view["count"], 3)
+        background = view["rows"][-1]
+        self.assertTrue(background["background"])
+        self.assertEqual(background["members"], 2)
+        expanded = self.jobs.view(dict(query, expanded=background["key"]))
+        self.assertEqual({r["pid"] for r in expanded["rows"] if r["child"]}, {22, 23})
+        group, = self.jobs.view(dict(query, search="SPELL"))["rows"]
+        self.assertEqual((group["name"], group["members"], group["windowPid"]), ("Write", 2, 20))
+        self.assertIsNone(group["pid"])
+        self.assertFalse(group["canEnd"])
+        self.assertEqual(group["memory"], 8 * jobs._PAGE)
+        self.assertEqual(self.jobs.signal(group["key"], True), "denied")
+        view = self.jobs.view(dict(query, search="book", expanded=group["key"], limit=1, offset=1))
+        self.assertEqual(view["count"], 3)
+        self.assertTrue(view["rows"][0]["child"])
+        self.assertEqual(view["rows"][0]["workspace"], "3")
+        self.send.assert_not_called()
+
+    def test_shared_browser_pid_does_not_take_the_first_web_apps_name(self):
+        scope = "/app.slice/app-Hyprland-browser-6f4d8c83.scope"
+        self.task(20, "browser", group=scope)
+        self.task(21, "renderer", parent=20, group=scope)
+        self.task(22, "helper", group=scope)
+        browser = dict(pid=20, app="browser", title="Browser window")
+        web = dict(pid=20, app="chrome-web.example.org__-Default", title="Web app")
+        other = dict(pid=20, app="chrome-chat.example.org__-Default")
+        query = dict(mode="apps", windows=[browser])
+        group, = self.jobs.poll(1, query)["rows"]
+        query["selected"] = group["key"]
+        for windows in ([web, browser], [browser, web], [web, other, web]):
+            view = self.jobs.view(dict(query, windows=windows))
+            row, = view["rows"]
+            self.assertEqual((row["key"], row["name"], row["members"]), (group["key"], "browser", 3))
+            self.assertEqual(row["title"], windows[0]["title"])
+            self.assertFalse(view["detail"]["windowOwners"])
+            self.assertEqual(self.jobs.app_leaders(2, windows)["memory"]["name"], "browser")
+            gpu, = jobs.gpu_groups({21: dict(memory=8), 22: dict(memory=12)}, windows)["rows"]
+            self.assertEqual((gpu["name"], gpu["memory"]), ("browser", 20))
+        self.assertEqual(self.jobs.view(query)["detail"]["windowOwners"],
+                         [dict(pid=20, app="browser", key=f"20:{jobs._HZ}")])
+        self.assertEqual(web["app"], "chrome-web.example.org__-Default")
+
+    def test_close_excludes_another_apps_windows_with_the_same_id(self):
+        self.task(20, "browser", group="/app-browser-20.scope")
+        self.task(21, "chat", group="/app-chat-21.scope")
+        windows = [dict(pid=20, app="browser"), dict(pid=20, app="Chat"), dict(pid=21, app="Chat")]
+        query = dict(mode="apps", windows=windows)
+        roots = self.jobs.poll(1, query)["rows"]
+        self.assertEqual({item["name"] for item in roots}, {"Chat", "browser"})
+        for row in roots:
+            self.assertEqual(self.jobs.view(dict(query, selected=row["key"]))["detail"]["windowOwners"], [])
+        self.send.assert_not_called()
+
+    def test_menu_browser_selection_survives_an_installed_web_app_opening_and_closing(self):
+        unit = r"/app.slice/app-Hyprland-gtk\x2dlaunch-ea888e99.scope"
+        self.task(20, "browser", group=unit)
+        self.task(21, "helper", group=unit)
+        desktop = dict(pid=20, app="org.example.Browser")
+        web = dict(pid=20, app="chrome-" + "abcdefghijklmnop" * 2 + "-Default")
+        query = dict(mode="apps", windows=[desktop])
+        app, = self.jobs.poll(1, query)["rows"]
+        query["selected"] = app["key"]
+        for windows in ([web, desktop], [desktop, web], [desktop]):
+            detail = self.jobs.view(dict(query, windows=windows))["detail"]
+            self.assertEqual((detail["displayName"], detail["members"]), ("Browser", 2))
+            self.assertEqual(bool(detail["windowOwners"]), len(windows) == 1)
+
+    def test_uwsm_scopes_and_services_strip_the_desktop_and_instance(self):
+        self.task(20, "worker", group="/app.slice/app-Hyprland-spotify-1f4c9ab2.scope")
+        self.task(21, "worker", group=r"/app.slice/app-Hyprland-photo\x2dtools-12345678.scope")
+        self.task(22, "worker", group="/app.slice/app-uwsm-org.example.Editor@16AD89BC.service")
+        self.task(23, "worker", group="/app.slice/app-archive-maker-23.scope")
+        rows = self.jobs.poll(1, dict(mode="apps"))["rows"]
+        self.assertEqual({item["displayName"] for item in rows}, {"spotify", "Photo Tools", "Editor", "Archive Maker"})
+
+    def test_menu_launch_labels_are_per_unit_and_never_group_by_process_name(self):
+        first = r"/app.slice/app-Hyprland-gtk\x2dlaunch-1234afae.scope"
+        second = "/app.slice/app-Hyprland-gtk-launch-1122abff.scope"
+        self.task(20, "renderer", group=first, parent=21, start=3)
+        self.task(21, "Music", group=first, parent=22, start=2)
+        self.task(22, "gtk-launch", group=first, start=1)
+        self.task(23, "Photos", group=second)
+        self.task(24, "Music", group="/app.slice/app-Hyprland-gtk-launch-e125ae14.scope")
+        self.task(25, "Foreign", uid=1001, group=first, start=1)
+        query = dict(mode="apps", mine=True)
+        roots = self.jobs.poll(1, query)["rows"]
+        self.assertEqual(sorted((row["name"], row["members"]) for row in roots),
+                         [("Music", 1), ("Music", 3), ("Photos", 1)])
+        self.assertEqual(self.jobs.app_leaders(2, [])["memory"]["name"], "Music")
+        with patch.object(jobs, "_snapshot", side_effect=AssertionError):
+            gpu = jobs.gpu_groups({20: dict(memory=8), 23: dict(memory=5)}, [])
+            self.assertEqual([row["name"] for row in gpu["rows"]], ["Music", "Photos"])
+        query["windows"] = [dict(pid=21, app="org.example.MusicPlayer")]
+        roots = self.jobs.view(query)["rows"]
+        self.assertEqual(sorted((row["displayName"], row["members"]) for row in roots),
+                         [("Music", 1), ("MusicPlayer", 3), ("Photos", 1)])
+
+    def test_appimage_launcher_and_app_have_one_explicit_id(self):
+        base = "/user.slice/app.slice/"
+        launcher = base + "wispr-flow-appimage-20.scope"
+        app = base + r"app-wispr\x2dflow-21.scope"
+        self.task(20, "AppRun", group=launcher)
+        self.task(21, "Wispr Flow", parent=20, group=app)
+        self.task(22, "renderer", parent=21, group=launcher)
+        self.task(23, "helper", parent=21, group=app)
+        self.task(24, "crashpad", group=launcher)
+        self.task(25, "mount", group=base + "wispr-flow-appimage-25.scope")
+        self.task(26, "Wispr Flow")  # A matching process name is not evidence.
+        self.task(27, "AppRun")
+        query = dict(mode="apps")
+        group, other = self.jobs.poll(1, query)["rows"]
+        self.assertEqual((group["name"], group["members"], group["windowPid"]), ("Wispr Flow", 6, None))
+        self.assertEqual(other["members"], 2)
+        query["windows"] = [dict(pid=21, app="Wispr Flow")]
+        group, other = self.jobs.view(query)["rows"]
+        self.assertEqual((group["name"], group["members"], group["windowPid"]), ("Wispr Flow", 6, 21))
+        rows = self.jobs.view(dict(query, expanded=group["key"]))["rows"]
+        children = {row["pid"]: row["windowPid"] for row in rows if row["child"]}
+        self.assertEqual(children, {20: None, 21: 21, 22: 21, 23: 21, 24: None, 25: None})
+
+    def test_ambiguous_window_scope_does_not_claim_unowned_helpers(self):
+        scope = "/user.slice/app.slice/app-tool-40.scope"
+        self.task(40, "tool", group=scope)
+        self.task(41, "worker", group=scope)
+        self.task(42, "worker", group=scope)
+        self.task(43, "other", uid=1001, group=scope)
+        query = dict(mode="apps", windows=[dict(pid=41, app="Editor"), dict(pid=42, app="Reader")])
+        rows = self.jobs.poll(1, query)["rows"]
+        self.assertEqual({(row["name"], row["uid"], row["windowPid"]) for row in rows},
+                         {("tool", 1000, None), ("tool", 1001, None),
+                          ("Editor", 1000, 41), ("Reader", 1000, 42)})
+
+    def test_friendly_app_names_sort_and_search_without_merging_ids(self):
+        ids = ["org.example.audio_tools.desktop", "audio-tools", "T3Code", "little-arms"]
+        windows = []
+        for pid, app in enumerate(ids, 20):
+            self.task(pid, "worker")
+            windows.append(dict(pid=pid, app=app))
+        query = dict(mode="apps", sort="name", windows=windows)
+        rows = self.jobs.poll(1, query)["rows"]
+        self.assertEqual([r["displayName"] for r in rows], ["Audio Tools", "Audio Tools", "Little Arms", "T3Code"])
+        self.assertEqual({r["name"] for r in rows}, set(ids))
+        matches = self.jobs.view(dict(query, search="AUDIO TOOLS"))["rows"]
+        self.assertEqual(matches, rows[:2])
+        self.assertNotEqual(matches[0]["key"], matches[1]["key"])
+        group, = self.jobs.view(dict(query, search="org.example"))["rows"]
+        detail = self.jobs.view(dict(query, selected=group["key"]))["detail"]
+        self.assertEqual(detail["name"], ids[0])
+        flat = self.jobs.view(dict(query, mode="processes"))["rows"]
+        self.assertTrue(all(row["name"] == "worker" and "displayName" not in row for row in flat))
+
+    def test_background_group_search_paging_and_safe_selection(self):
+        self.task(10, "writer")
+        self.task(11, "kworker", uid=0, flags=0x200000)
+        self.task(12, "daemon", pages=30)
+        self.task(13, "helper", uid=1001)
+        query = dict(mode="apps", windows=[dict(pid=10, app="Writer")])
+        self.jobs.poll(1, query)
+        for sort in ("name", "pid", "memory", "cpu", "io"):
+            for asc in (True, False):
+                app, group = self.jobs.view(dict(query, sort=sort, asc=asc))["rows"]
+                self.assertEqual(app["name"], "Writer")
+                self.assertTrue(group["group"] and group["background"])
+                self.assertFalse(group["child"] or group["canEnd"])
+                self.assertIsNone(group["windowPid"])
+                self.assertIsNone(group["uid"])
+                self.assertEqual(group["members"], 3)
+        key = group["key"]
+        self.assertEqual(self.jobs.signal(key, False), "denied")
+        self.assertEqual(self.jobs.view(dict(query, selected=key))["detail"]["facts"], [["Threads", 9, ""]])
+        expanded = dict(query, expanded=key, sort="pid")
+        page = self.jobs.view(dict(expanded, limit=2, offset=2))
+        self.assertEqual(page["parent"], group)
+        worker, daemon = page["rows"]
+        self.assertEqual((worker["pid"], daemon["pid"]), (11, 12))
+        self.assertFalse(worker["canEnd"])
+        self.assertTrue(daemon["child"] and daemon["background"])
+        target = daemon["key"]
+        detail = self.jobs.view(dict(expanded, selected=target))["detail"]
+        self.assertTrue(detail["background"] and detail["canEnd"])
+        for search in ("", "kworker"):
+            result = self.jobs.view(dict(query, selected=target, search=search))
+            self.assertFalse(result["detail"]["canEnd"])
+            self.assertEqual(self.jobs.signal(target, True), "missing")
+        result = self.jobs.view(dict(query, search="DAEM"))
+        match, = result["rows"]
+        self.assertEqual(match["pid"], 12)
+        self.assertTrue(match["background"])
+        self.assertFalse(match["group"] or match["child"])
+        self.assertNotIn("parent", result)
+        self.assertEqual(self.jobs.view(dict(query, search="helper", mine=True))["count"], 0)
+        self.assertEqual(self.jobs.view(dict(query, mine=True))["rows"][-1]["members"], 1)
+        flat = self.jobs.view(dict(query, mode="processes"))["rows"]
+        self.assertEqual(len(flat), 4)
+        self.assertFalse(any(r["child"] or r["group"] or r["background"] for r in flat))
+        self.open_pid.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_memory_sorted_app_across_three_pages(self):
+        # The second app uses more than any one child, but less than the group.
+        # With 99 members, reversing the sort moves the last child onto page 3.
+        self.task(100, "editor", pages=1)
+        for pid in range(101, 199):
+            self.task(pid, "renderer", parent=100, pages=pid - 99)
+        self.task(200, "reader", pages=1000)
+        self.task(201, "daemon", pages=10000)
+        query = dict(mode="apps", sort="memory", limit=50,
+                     windows=[dict(pid=100, app="Editor"), dict(pid=200, app="Reader")])
+        editor, reader, background = self.jobs.poll(1, query)["rows"]
+        self.assertEqual((editor["name"], editor["members"]), ("Editor", 99))
+        self.assertEqual(editor["memory"], sum(range(1, 100)) * jobs._PAGE)
+        self.assertEqual(reader["name"], "Reader")
+        self.assertTrue(background["background"])
+        query["expanded"] = editor["key"]
+        heaviest = self.jobs.view(query)["rows"][1]
+        self.assertEqual(heaviest["pid"], 198)
+        query["selected"] = heaviest["key"]
+
+        for asc in (False, True):
+            with self.subTest(asc=asc):
+                pages = [self.jobs.view(dict(query, asc=asc, offset=n)) for n in (0, 50, 100)]
+                self.assertEqual([len(p["rows"]) for p in pages], [50, 50, 2])
+                self.assertTrue(all(p["count"] == 102 for p in pages))
+                self.assertNotIn("parent", pages[0])
+                self.assertEqual(pages[1]["parent"], editor)
+                if asc:
+                    self.assertEqual(pages[2]["parent"], editor)
+                else:
+                    self.assertNotIn("parent", pages[2])
+
+                rows = [row for page in pages for row in page["rows"]]
+                self.assertEqual(len({row["key"] for row in rows}), 102)
+                self.assertEqual(rows[-1], background)
+                self.assertEqual(rows[0 if asc else -2], reader)
+                start = 2 if asc else 1
+                self.assertEqual(rows[start - 1], editor)
+                children = rows[start:start + 99]
+                self.assertTrue(all(r["child"] and r["windowPid"] == 100 for r in children))
+                self.assertEqual([r["pid"] for r in children], sorted(range(100, 199), reverse=not asc))
+                for index, page in enumerate(pages):
+                    detail = page["detail"]
+                    visible = index == (2 if asc else 0)
+                    self.assertEqual((detail["key"], detail["pid"]), (heaviest["key"], 198))
+                    self.assertEqual((detail["visible"], detail["canEnd"]), (visible, visible))
+        self.open_pid.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_same_names_and_memory_keep_distinct_groups_and_selection(self):
+        # A window can share its display name with another user or the system group.
+        self.task(20, "worker", pages=4)
+        self.task(21, "worker", uid=1001, pages=4)
+        self.task(22, "worker", pages=4)
+        query = dict(mode="apps", sort="memory", windows=[
+            dict(pid=20, app="Background tasks"), dict(pid=21, app="Background tasks")])
+        roots = self.jobs.poll(1, query)["rows"]
+        self.assertEqual(len({row["key"] for row in roots}), 3)
+        self.assertEqual([row["background"] for row in roots], [False, False, True])
+        mine = next(row for row in roots if row["uid"] == 1000)
+        query.update(expanded=mine["key"], limit=1, offset=roots.index(mine) + 1)
+        page = self.jobs.view(query)
+        self.assertEqual(page["parent"], mine)
+        child, = page["rows"]
+        self.assertEqual(child["pid"], 20)
+        query.update(expanded=roots[-1]["key"], selected=child["key"], offset=3)
+        page = self.jobs.view(query)
+        self.assertEqual(page["parent"], roots[-1])
+        self.assertEqual(page["rows"][0]["pid"], 22)
+        self.assertEqual(page["detail"]["pid"], 20)
+        self.assertFalse(page["detail"]["visible"] or page["detail"]["canEnd"])
+
+    def test_cached_navigation_rechecks_visibility_and_identity(self):
+        self.task(20, "editor")
+        self.task(21, "helper", parent=20)
+        query = dict(mode="apps", sort="pid", windows=[dict(pid=20, app="Editor")])
+        group, = self.jobs.poll(1, query)["rows"]
+        query["expanded"] = group["key"]
+        _, first, second = self.jobs.view(query)["rows"]
+        query["selected"] = first["key"]
+        with patch.object(self.jobs, "_build_listing", side_effect=AssertionError):
+            self.assertTrue(self.jobs.view(query)["detail"]["canEnd"])
+            page = self.jobs.view(dict(query, limit=1, offset=2))
+            self.assertEqual(page["rows"], [second])
+            self.assertFalse(page["detail"]["visible"])
+            self.assertFalse(page["detail"]["canEnd"])
+            self.assertEqual(self.jobs.signal(first["key"], False), "missing")
+            query["selected"] = second["key"]
+            self.assertTrue(self.jobs.view(query)["detail"]["canEnd"])
+        self.task(21, "replacement", parent=20, start=2 * jobs._HZ)
+        self.assertNotIn("detail", self.jobs.poll(2, query))
+        self.assertEqual(self.jobs.signal(second["key"], False), "missing")
+        self.open_pid.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_group_and_selection_pages_track_live_order(self):
+        self.task(20, "editor", pages=2)
+        self.task(21, "renderer", parent=20, pages=1)
+        self.task(22, "reader", pages=5)
+        self.task(23, "writer", pages=4)
+        query = dict(mode="apps", sort="memory", limit=2, offset=2,
+                     windows=[dict(pid=20, app="Editor"), dict(pid=22, app="Reader"), dict(pid=23, app="Writer")])
+        editor, = self.jobs.poll(1, query)["rows"]
+        query["expanded"] = editor["key"]
+        _, child = self.jobs.view(query)["rows"]
+        query.update(offset=4, selected=child["key"])
+        page = self.jobs.view(query)
+        self.assertEqual((page["parentOffset"], page["selectedOffset"]), (2, 2))
+        self.assertFalse(page["detail"]["canEnd"])
+        self.task(20, "editor", pages=10)
+        page = self.jobs.poll(2, query)
+        self.assertNotIn("parent", page)
+        self.assertEqual(page["selectedOffset"], 0)
+        self.assertFalse(page["detail"]["canEnd"])
+        self.assertEqual(self.jobs.signal(child["key"], False), "missing")
+        page = self.jobs.view(dict(query, offset=2))
+        self.assertEqual((page["parent"]["key"], page["parentOffset"]), (editor["key"], 0))
+        page = self.jobs.view(dict(query, offset=page["selectedOffset"]))
+        self.assertEqual(page["detail"]["key"], child["key"])
+        self.assertTrue(page["detail"]["canEnd"])
+        self.assertNotIn("selectedOffset", page)
+        self.open_pid.assert_not_called()
+
+    def test_cached_collapsed_app_cannot_signal_a_previously_visible_child(self):
+        self.task(20, "editor")
+        self.task(21, "helper", parent=20)
+        query = dict(mode="apps", windows=[dict(pid=20, app="Editor")])
+        group, = self.jobs.poll(1, query)["rows"]
+        expanded = dict(query, expanded=group["key"])
+        child = next(row["key"] for row in self.jobs.view(expanded)["rows"] if row["pid"] == 21)
+        self.assertTrue(self.jobs.view(dict(expanded, selected=child))["detail"]["canEnd"])
+        self.jobs.view(query)
+        with patch.object(self.jobs, "_build_listing", side_effect=AssertionError):
+            page = self.jobs.view(dict(query, selected=child))
+            self.assertNotIn("selectedOffset", page)
+            detail = page["detail"]
+            self.assertFalse(detail["visible"])
+            self.assertFalse(detail["canEnd"])
+            for force in (False, True):
+                self.assertEqual(self.jobs.signal(child, force), "missing")
+        self.open_pid.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_listing_invalidates_on_window_filter_and_order_changes(self):
+        self.task(20, "writer", pages=5, group="/job")
+        self.task(21, "helper", parent=20)
+        self.task(22, "other", uid=1001)
+        query = dict(mode="apps", windows=[dict(pid=20, app="Editor")], sort="name")
+        group, _ = self.jobs.poll(1, query)["rows"]
+        self.assertEqual(group["members"], 2)
+        query["windows"][0]["title"] = "Document"
+        self.assertEqual(self.jobs.view(query)["rows"][0]["title"], "Document")
+        query["mode"] = "processes"
+        self.assertEqual(self.jobs.view(query)["count"], 3)
+        query["mine"] = True
+        self.assertEqual(self.jobs.view(query)["count"], 2)
+        query["asc"] = False
+        self.assertEqual(self.jobs.view(query)["rows"][0]["pid"], 20)
+        query["sort"] = "pid"
+        self.assertEqual(self.jobs.view(query)["rows"][0]["pid"], 21)
+        query["scope"] = "/job"
+        self.assertEqual(self.jobs.view(query)["count"], 1)
+        query["search"] = "absent"
+        self.assertEqual(self.jobs.view(query)["count"], 0)
+
+    def test_cgroup_app_limits_and_optional_psi(self):
+        group = "/user.slice/app-org.example.Reader-123.scope"
+        self.task(42, group=group)
+        self.task(43, group=group)
+        directory = self.cg / group[1:]
+        directory.mkdir(parents=True)
+        (directory / "memory.current").write_text("800")
+        (directory / "memory.max").write_text("max")
+        (directory.parent / "memory.max").write_text("1200")
+        (directory / "memory.pressure").write_text("some avg10=1.25 avg60=0.00 total=111\n")
+        row, = self.jobs.poll(1, {"mode": "apps"})["rows"]
+        self.assertEqual(row["name"], "org.example.Reader")
+        detail = self.jobs.view({"mode": "apps", "selected": row["key"]})["detail"]
+        self.assertIn(["Cgroup memory", 800, "B"], detail["facts"])
+        self.assertIn(["Memory limit", 1200, "B"], detail["facts"])
+        self.assertIn(["Memory pressure (10 s)", 1.25, "%"], detail["facts"])
+
+    def test_uid_transition_or_no_pidfds_disables_end(self):
+        folder = self.task(20)
+        (folder / "status").write_text("Pid:\t20\nUid:\t1000\t0\t0\t0\n")
+        row, = self.jobs.poll(1, {})["rows"]
+        self.assertFalse(row["canEnd"])
+        self.assertEqual(self.jobs.signal(row["key"], True), "denied")
+        self.task(20)
+        with patch.object(jobs, "_HAS_PIDFD", False):
+            row, = self.jobs.poll(2, {})["rows"]
+            self.assertFalse(row["canEnd"])
+            self.assertEqual(self.jobs.signal(row["key"], True), "denied")
+        self.open_pid.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_signal_requires_visible_eligible_verified_identity(self):
+        self.task(20)
+        self.task(21, "systemd")
+        self.task(22, "Hyprland")
+        self.task(23, uid=1001)
+        self.task(24, "launcher")
+        self.task(999, parent=24)
+        rows = self.jobs.poll(1, {"sort": "pid", "asc": True})["rows"]
+        target = rows[0]["key"]
+        for row in rows[1:]:
+            self.assertFalse(row["canEnd"])
+            self.assertEqual(self.jobs.signal(row["key"], False), "denied")
+        detail = self.jobs.view({"search": "Hyprland", "selected": target})["detail"]
+        self.assertFalse(detail["canEnd"])
+        self.assertFalse(detail["visible"])
+        self.assertEqual(self.jobs.signal(target, True), "missing")
+        self.open_pid.assert_not_called()
+        self.jobs.view({})
+        original_close = os.close
+        with patch.object(os, "close", side_effect=lambda fd: None if fd == 123456 else original_close(fd)):
+            for change in [{"start": 2}, {"name": "renamed"}, {"uid": 1001}]:
+                self.task(20, **change)
+                self.assertEqual(self.jobs.signal(target, False), "missing")
+            self.send.assert_not_called()
+            self.task(20)
+            self.assertEqual(self.jobs.signal(target, False), "sent")
+            self.send.assert_called_once_with(123456, signal.SIGTERM)
+            self.assertEqual(self.jobs.signal(target, True), "sent")
+            self.send.assert_called_with(123456, signal.SIGKILL)
+            self.open_pid.side_effect = ProcessLookupError
+            self.assertEqual(self.jobs.signal(target, True), "missing")
+            self.open_pid.side_effect = PermissionError
+            self.assertEqual(self.jobs.signal(target, False), "denied")

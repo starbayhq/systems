@@ -1,0 +1,586 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Layouts
+import QtQuick.Controls as Controls
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui as Ui
+import "Tone.js" as Tone
+import "Units.js" as Units
+
+FocusScope {
+    id: root
+    required property var session
+    readonly property var strings: session.strings
+    readonly property var query: session.query
+    readonly property var result: session.tasks || ({})
+    readonly property var rows: result.rows || []
+    // A periodic refresh of the same query should not take focus from its controls.
+    property int displayedRevision: -1
+    // Follow an Insights jump or an explicit pick until the user scrolls away.
+    property bool followSelection: true
+    property var pageMove: null
+    onResultChanged: {
+        const changed = displayedRevision !== session.sentRevision
+        displayedRevision = session.tasks ? session.sentRevision : -1
+        if (pageMove) Qt.callLater(pickPageEdge)
+        else if (changed && query.selected) Qt.callLater(revealSelection)
+    }
+    readonly property bool resultsReady: !!session.tasks && session.sentRevision === session.revision
+        && (!session.waiting || displayedRevision === session.revision)
+    property int firstRequested: -1
+    // Session clears waiting just before publishing the rows for this revision.
+    onResultsReadyChanged: if (resultsReady && firstRequested >= 0) Qt.callLater(pickFirst)
+    readonly property int count: result.count || 0
+    readonly property int offset: result.offset || 0
+    readonly property int selection: rows.findIndex(row => row.key === query.selected)
+    readonly property var selected: selection < 0 ? null : rows[selection]
+    readonly property bool apps: query.mode === "apps"
+    readonly property bool childrenShown: !!selected?.group && !!rows[selection + 1]?.child
+    onSelectionChanged: if (followSelection && query.selected) Qt.callLater(revealSelection)
+    readonly property bool compact: width < Style.space(540)
+    readonly property int gap: Style.space(4)
+    readonly property int margin: Style.space(compact ? 4 : 8)
+    readonly property int gutter: apps ? Style.space(compact ? 16 : 20) : 0
+    readonly property int nameInset: margin + gutter
+    readonly property int rowHeight: Style.space(height < Style.space(380) ? 24 : 28)
+    readonly property color ink: Commons.Color.menu.text
+    readonly property color accent: Tone.accent(ink, Commons.Color.menu.background, Commons.Color.accent)
+    readonly property color selectedFill: Tone.selection(ink, Commons.Color.menu.background, Commons.Color.menu.selectedBackground)
+    readonly property color selectedInk: Tone.accent(ink, Qt.tint(Commons.Color.menu.background, selectedFill), Commons.Color.menu.selectedText)
+    readonly property int extra: Math.max(0, Math.min(Style.space(32), Math.floor((width - Style.space(620)) / 9)))
+    readonly property int userWidth: apps || width < Style.space(620) ? 0 : Style.space(80) + extra
+    readonly property int pidWidth: apps ? 0 : Style.space(compact ? 56 : 68) + extra
+    readonly property int cpuWidth: Style.space(apps ? (compact ? 70 : 116) : (compact ? 56 : 72)) + extra
+    readonly property int memoryWidth: Style.space(apps ? (compact ? 80 : 100) : (compact ? 68 : 84)) + extra
+    readonly property int ioWidth: Style.space(compact ? 84 : 104) + extra
+    readonly property int nameWidth: Math.max(0, width - userWidth - pidWidth - cpuWidth - memoryWidth - ioWidth - gap)
+
+    function focusSearch() {
+        inspector.cancel()
+        filter.forceActiveFocus()
+        filter.selectAll()
+    }
+
+    function requestFirst() {
+        firstRequested = session.revision
+        pickFirst()
+    }
+
+    function pickFirst() {
+        if (!resultsReady) return
+        const wanted = filter.activeFocus && firstRequested === session.revision
+        firstRequested = -1
+        if (wanted) pick(0, false)
+    }
+
+    function dismissInput() {
+        if (inspector.confirming) {
+            inspector.cancel()
+        } else if (filter.text.length || query.search) {
+            filter.clear()
+            refine({ search: "" })
+            table.forceActiveFocus()
+        } else {
+            return false
+        }
+        return true
+    }
+
+    function refine(changes) {
+        firstRequested = -1
+        inspector.cancel()
+        session.change(Object.assign({ offset: 0, selected: "", expanded: "" }, changes))
+        table.positionViewAtBeginning()
+    }
+
+    function page(direction, selectEdge = false) {
+        const next = offset + direction * query.limit
+        if (!resultsReady || next >= count || (next < 0 && !offset)) return
+        inspector.cancel()
+        session.change({ offset: Math.max(0, next), selected: "" })
+        pageMove = selectEdge ? { revision: session.revision, direction } : null
+        if (!selectEdge || direction > 0) table.positionViewAtBeginning()
+        table.forceActiveFocus()
+    }
+
+    function pickPageEdge() {
+        const move = pageMove
+        pageMove = null
+        if (!move || !table.activeFocus || !resultsReady || move.revision !== displayedRevision
+            || offset !== query.offset || query.selected) return
+        pick(move.direction > 0 ? 0 : rows.length - 1, false)
+    }
+
+    function returnToGroup() {
+        if (!resultsReady || !query.expanded) return
+        const index = rows.findIndex(row => row.group && row.key === query.expanded)
+        if (index >= 0) pick(index, false)
+        else if (result.parent?.key === query.expanded) {
+            inspector.cancel()
+            followSelection = true
+            session.change({ offset: result.parentOffset, selected: query.expanded })
+        }
+    }
+
+    function pick(index, toggle) {
+        const row = rows[index]
+        if (!resultsReady || !row) return
+        inspector.cancel()
+        table.forceActiveFocus()
+        followSelection = true
+        const changes = { selected: row.key }
+        if (toggle && row.group)
+            changes.expanded = query.expanded === row.key ? "" : row.key
+        if (toggle || row.key !== query.selected) session.change(changes)
+        table.positionViewAtIndex(index, ListView.Contain)
+    }
+
+    function revealSelection() {
+        // The pointer can select a row while the bar lacks keyboard focus.
+        // Respect focus within this scope, including a switch to the search field.
+        if (!resultsReady || !table.focus || !followSelection || table.moving || !query.selected) return
+        // A newly selected task can move to another page when a group folds
+        // or a live sort changes. Never substitute a different row at its old index.
+        if (selection < 0) {
+            if (result.detail?.key === query.selected && result.selectedOffset !== undefined)
+                session.change({ offset: result.selectedOffset })
+            return
+        }
+        if (childrenShown) table.positionViewAtIndex(selection + 1, ListView.Contain)
+        table.positionViewAtIndex(selection, ListView.Contain)
+    }
+
+    function move(step, byScreen = false) {
+        let index = selection
+        const firstVisible = Math.floor((table.contentY - table.originY) / rowHeight)
+        // Page keys move through the visible list even when there are fewer
+        // than 50 matches. Cross the data page only after reaching its edge.
+        const stride = byScreen ? Math.max(1, Math.floor(table.height / rowHeight) - 1) : 1
+        if (index < 0) index = firstVisible + (byScreen && step > 0 ? stride : 0)
+        else if (index + step < 0 || index + step >= rows.length) return page(step, true)
+        else index += step * stride
+        pick(Math.max(0, Math.min(rows.length - 1, index)), false)
+    }
+
+    Keys.onPressed: function(event) {
+        if (event.matches(StandardKey.Find) || (!filter.activeFocus && event.text === "/")) {
+            focusSearch()
+            event.accepted = true
+        }
+    }
+
+    RowLayout {
+        id: tools
+        anchors { top: parent.top; left: parent.left; right: parent.right }
+        spacing: root.gap
+
+        Ui.ButtonGroup {
+            fontFamily: Style.font.menuFamily
+            foreground: root.ink
+            background: Commons.Color.menu.background
+            accent: root.accent
+            spacing: root.gap
+            options: [
+                {value: "apps", label: root.strings.t("work.apps")},
+                {value: "processes", label: root.strings.t("work.processes")}
+            ]
+            value: root.query.mode
+            onChanged: mode => {
+                if (mode === root.query.mode) return
+                root.refine(mode === "apps" && root.query.sort === "pid"
+                    ? { mode, sort: "cpu", asc: false } : { mode })
+            }
+        }
+        Item {
+            Layout.fillWidth: true
+            Layout.preferredHeight: filter.implicitHeight
+            Layout.leftMargin: root.gap
+            Layout.rightMargin: root.gap
+
+            Ui.TextField {
+                id: filter
+                font.family: Style.font.menuFamily
+                anchors.fill: parent
+                text: root.query.search
+                maximumLength: 128
+                foreground: root.ink
+                accent: root.accent
+                clip: true
+                trailingPadding: clearFilter.visible ? clearFilter.width : 0
+                readonly property string filterHint: root.strings.t(root.apps ? "work.findApp" : "work.search")
+                placeholderText: width < Style.space(224) ? root.strings.t("work.filter") : filterHint
+                placeholderTextColor: Util.alpha(root.ink, 0.76)
+                Accessible.name: filterHint
+                onTextEdited: root.refine({ search: text })
+                onActiveFocusChanged: if (!activeFocus) root.firstRequested = -1
+                onAccepted: root.requestFirst()
+                Keys.onDownPressed: root.requestFirst()
+                Keys.onEscapePressed: if (!root.dismissInput()) table.forceActiveFocus()
+                background: Rectangle {
+                    color: Util.alpha(root.ink, 0.04)
+                    border.color: filter.activeFocus ? root.accent : Util.alpha(root.ink, 0.45)
+                }
+            }
+            Press {
+                id: clearFilter
+                anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                visible: filter.length > 0
+                bordered: false
+                text: "×"
+                Accessible.name: root.strings.t("work.clear")
+                onClicked: root.dismissInput()
+            }
+        }
+        Setting {
+            checked: root.query.mine
+            enabled: !root.query.scope
+            text: root.strings.t(root.compact ? "work.mineShort" : "work.mine")
+            tooltipText: root.compact ? root.strings.t("work.mine") : ""
+            onClicked: root.refine({ mine: !checked })
+        }
+    }
+
+    component Cell: Ink {
+        height: root.rowHeight
+        horizontalAlignment: Text.AlignRight
+        verticalAlignment: Text.AlignVCenter
+        rightPadding: root.margin
+        leftPadding: root.gap
+        font.pixelSize: root.compact ? Style.font.bodySmall : Style.font.body
+        font.features: ({ "tnum": 1 })
+    }
+
+    component Heading: Rectangle {
+        id: heading
+        required property string field
+        property bool sortable: field !== "user"
+        readonly property bool current: root.query.sort === field
+        readonly property string label: {
+            if (root.apps && field === "cpu" && !root.compact) return root.strings.t("work.processor")
+            if (field === "memory") return root.strings.t("memory")
+            if (root.apps && field === "io") return root.strings.t(root.compact ? "work.disk" : "usage.io")
+            return root.strings.t("work." + field)
+        }
+        function sort() {
+            if (!sortable) return
+            root.refine({ sort: field, selected: root.query.selected, expanded: root.query.expanded,
+                                        asc: current ? !root.query.asc : field === "name" || field === "pid" })
+        }
+
+        height: root.rowHeight
+        activeFocusOnTab: sortable
+        color: mouse.containsMouse || activeFocus ? Util.alpha(root.ink, 0.08) : "transparent"
+        border.color: activeFocus ? root.accent : "transparent"
+        Accessible.role: sortable ? Accessible.Button : Accessible.StaticText
+        Accessible.name: current ? label + " " + sortMark.text : label
+        Accessible.onPressAction: sort()
+        Keys.onReturnPressed: sort()
+        Keys.onEnterPressed: sort()
+        Keys.onSpacePressed: sort()
+        RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: heading.field === "name" ? root.nameInset : root.gap
+            anchors.rightMargin: root.margin
+            spacing: root.gap
+            Item { visible: heading.field !== "name"; Layout.fillWidth: true }
+            Ink {
+                text: heading.label
+                font.bold: heading.current
+                font.pixelSize: Style.font.bodySmall
+            }
+            Ink {
+                id: sortMark
+                visible: heading.current
+                text: root.query.asc ? "↑" : "↓"
+                color: root.accent
+                font.bold: true
+                font.pixelSize: Style.font.bodySmall
+                Accessible.ignored: true
+            }
+            Item { visible: heading.field === "name"; Layout.fillWidth: true }
+        }
+        MouseArea {
+            id: mouse
+            anchors.fill: parent
+            enabled: heading.sortable
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: heading.sort()
+        }
+    }
+
+    RowLayout {
+        id: scopeBar
+        anchors { top: tools.bottom; topMargin: root.gap * 2; left: parent.left; right: parent.right }
+        visible: !!root.query.scope
+        height: visible ? implicitHeight : 0
+        Ink {
+            Layout.fillWidth: true
+            text: root.strings.t("scope").arg(root.query.scopeName || "")
+            elide: Text.ElideMiddle
+        }
+        Press {
+            text: root.strings.t("clearScope")
+            onClicked: root.refine({scope:"", scopeName:"", mine:false})
+        }
+    }
+
+    Rectangle {
+        id: header
+        anchors { top: scopeBar.bottom; topMargin: scopeBar.visible ? root.gap : 0; left: parent.left; right: parent.right }
+        height: root.rowHeight
+        color: Util.alpha(root.ink, 0.055)
+        Row {
+            Heading { field: "name"; width: root.nameWidth }
+            Heading { field: "user"; visible: width > 0; width: root.userWidth }
+            Heading { field: "pid"; visible: width > 0; width: root.pidWidth }
+            Heading { field: "cpu"; width: root.cpuWidth }
+            Heading { field: "memory"; width: root.memoryWidth }
+            Heading { field: "io"; width: root.ioWidth }
+        }
+    }
+
+    ListView {
+        id: table
+        anchors { top: header.bottom; left: parent.left; right: parent.right }
+        // Give the last visible row a complete hit target above the inspector.
+        height: Math.max(0, Math.floor((inspector.y - y) / root.rowHeight) * root.rowHeight)
+        snapMode: ListView.SnapToItem
+        clip: true
+        focus: true
+        activeFocusOnTab: true
+        keyNavigationEnabled: false
+        boundsBehavior: Flickable.StopAtBounds
+        onMovementStarted: root.followSelection = false
+        onActiveFocusChanged: if (activeFocus && root.followSelection && root.query.selected)
+            Qt.callLater(root.revealSelection)
+        // Numeric model preserves scroll position and delegates across samples.
+        model: root.rows.length
+        currentIndex: -1
+        Accessible.role: Accessible.List
+        Accessible.name: root.strings.t(root.apps ? "work.apps" : "work.processes")
+
+        Keys.onPressed: function(event) {
+            const key = Util.readingKey(event)
+            const row = root.selected
+            if (key === Qt.Key_Down || key === Qt.Key_Up) root.move(key === Qt.Key_Down ? 1 : -1)
+            else if (key === Qt.Key_Home) root.pick(0, false)
+            else if (key === Qt.Key_End) root.pick(root.rows.length - 1, false)
+            else if (key === Qt.Key_PageDown || key === Qt.Key_PageUp) root.move(key === Qt.Key_PageDown ? 1 : -1, true)
+            else if (key === Qt.Key_Left && (row?.child || (!row && root.result.parent))) root.returnToGroup()
+            else if (row?.group && (key === Qt.Key_Left || key === Qt.Key_Right)) {
+                const expanded = root.query.expanded === row.key
+                if ((key === Qt.Key_Right) !== expanded) root.pick(root.selection, true)
+                else if (expanded) root.move(1)
+            } else if (key === Qt.Key_Return || key === Qt.Key_Enter || key === Qt.Key_Space) {
+                if (!root.resultsReady || event.isAutoRepeat) {
+                    event.accepted = true
+                    return
+                }
+                if (!row) root.move(1)
+                else if (key !== Qt.Key_Space && row.windowPid && !row.background && !root.session.paused)
+                    root.session.visit(row.windowPid)
+                else if (row.group) root.pick(root.selection, true)
+            } else if (key === Qt.Key_Delete && !event.isAutoRepeat) inspector.ask(false)
+            else return
+            event.accepted = true
+        }
+
+        Controls.ScrollBar.vertical: Controls.ScrollBar {
+            policy: table.contentHeight > table.height ? Controls.ScrollBar.AlwaysOn : Controls.ScrollBar.AlwaysOff
+            width: root.gap
+            onPressedChanged: if (pressed) root.followSelection = false
+            padding: 0
+            background: Item {}
+            contentItem: Rectangle { color: Util.alpha(root.ink, 0.38) }
+        }
+
+        delegate: Rectangle {
+            id: lineItem
+            required property int index
+            readonly property var itemRow: root.rows[index] || ({})
+            readonly property bool chosen: itemRow.key === root.query.selected
+            width: table.width
+            height: root.rowHeight
+            radius: Style.cornerRadius
+            color: chosen ? root.selectedFill : hover.containsMouse ? Util.alpha(root.ink, .04) : "transparent"
+            Accessible.role: Accessible.ListItem
+            Accessible.name: inspector.displayName(itemRow)
+            Accessible.selected: chosen
+            Accessible.selectable: true
+            Accessible.expandable: !!itemRow.group
+            Accessible.expanded: !!itemRow.group && root.query.expanded === itemRow.key
+            Accessible.description: itemRow.group ? inspector.processCount(itemRow.members) + ". " + root.strings.t("work.toggle") : ""
+            Accessible.onPressAction: root.pick(index, true)
+            Row {
+                Cell {
+                    width: root.nameWidth
+                    leftPadding: root.nameInset + (lineItem.itemRow.child ? root.gutter : 0)
+                    rightPadding: root.margin + (ownerLabel.visible ? ownerLabel.width + root.gap * 2 : 0)
+                    horizontalAlignment: Text.AlignLeft
+                    font.bold: lineItem.chosen || lineItem.itemRow.group === true
+                    text: {
+                        const r = lineItem.itemRow
+                        if (!r.group) return r.name || ""
+                        return inspector.displayName(r) + " (" + Commons.I18n.formatNumber(r.members) + ")"
+                    }
+                    Ink {
+                        id: ownerLabel
+                        anchors { right: parent.right; rightMargin: root.margin; verticalCenter: parent.verticalCenter }
+                        visible: !!lineItem.itemRow.child && !!lineItem.itemRow.pid
+                            && lineItem.itemRow.windowPid === lineItem.itemRow.pid
+                            && root.nameWidth >= implicitWidth + Style.space(156)
+                        text: root.strings.t("work.windowOwner")
+                        font.pixelSize: Style.font.bodySmall
+                        opacity: .8
+                    }
+                    Item {
+                        visible: root.apps && (!!lineItem.itemRow.group || !!lineItem.itemRow.child)
+                        anchors { left: parent.left; leftMargin: root.margin }
+                        width: root.gutter
+                        height: root.rowHeight
+                        Ink {
+                            visible: !!lineItem.itemRow.group
+                            anchors.centerIn: parent
+                            text: "›"
+                            rotation: root.query.expanded === lineItem.itemRow.key ? 90
+                                : Commons.I18n.rightToLeft ? 180 : 0
+                            font.pixelSize: Style.font.heading
+                            font.bold: true
+                            Accessible.ignored: true
+                        }
+                        Rectangle {
+                            visible: !!lineItem.itemRow.child
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: 1
+                            height: root.rows[lineItem.index + 1]?.child ? parent.height : parent.height / 2
+                            color: Util.alpha(root.ink, 0.36)
+                        }
+                        Rectangle {
+                            visible: !!lineItem.itemRow.child
+                            anchors { left: parent.horizontalCenter; verticalCenter: parent.verticalCenter }
+                            width: root.gutter
+                            height: 1
+                            color: Util.alpha(root.ink, 0.36)
+                        }
+                    }
+                }
+                Cell {
+                    visible: width > 0
+                    width: root.userWidth
+                    text: lineItem.itemRow.user || ""
+                }
+                Cell {
+                    visible: width > 0
+                    width: root.pidWidth
+                    text: lineItem.itemRow.pid ? Commons.I18n.formatNumber(lineItem.itemRow.pid) : "–"
+                }
+                Cell {
+                    width: root.cpuWidth
+                    text: Units.pretty(lineItem.itemRow.cpu, "%", root.compact && lineItem.itemRow.cpu >= 100 ? 0 : 1)
+                }
+                Cell {
+                    width: root.memoryWidth
+                    text: Units.memory(lineItem.itemRow.memory)
+                }
+                Cell {
+                    width: root.ioWidth
+                    text: Units.friendly(lineItem.itemRow.io, "B/s")
+                }
+            }
+            Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Util.alpha(root.ink, 0.07) }
+            Rectangle { visible: lineItem.chosen; height: parent.height; width: Style.space(3); color: root.selectedInk }
+            MouseArea {
+                id: hover
+                property string pressedKey
+                property var pressedWindow
+                property bool pressedArrow
+                function overArrow(x) {
+                    return !!lineItem.itemRow.group && (Commons.I18n.rightToLeft ? width - x : x) < root.nameInset
+                }
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onPressed: mouse => {
+                    root.followSelection = false
+                    pressedKey = lineItem.itemRow.key
+                    pressedWindow = lineItem.itemRow.windowPid
+                    pressedArrow = overArrow(mouse.x)
+                }
+                onClicked: mouse => {
+                    if (pressedKey === lineItem.itemRow.key && pressedArrow === overArrow(mouse.x))
+                        root.pick(lineItem.index, pressedArrow)
+                }
+                onDoubleClicked: mouse => {
+                    const r = lineItem.itemRow
+                    if (pressedArrow || overArrow(mouse.x) || !root.resultsReady
+                            || pressedKey !== r.key || pressedWindow !== r.windowPid || r.key !== root.query.selected) return
+                    if (r.windowPid && !r.background && !root.session.paused) root.session.visit(r.windowPid)
+                    else if (r.group) root.pick(lineItem.index, true)
+                }
+            }
+        }
+
+        Ink {
+            anchors.centerIn: parent
+            visible: !root.rows.length
+            text: root.strings.t(!root.resultsReady ? "work.loading" : "work.empty")
+        }
+    }
+
+    WorkInspector {
+        id: inspector
+        anchors { left: parent.left; right: parent.right; bottom: pager.top }
+        availableHeight: pager.y - header.y - header.height - root.rowHeight * (confirming ? 1 : 2)
+        session: root.session
+        resultsReady: root.resultsReady
+        onHeightChanged: if (visible && root.followSelection) Qt.callLater(root.revealSelection)
+        onReturnToList: table.forceActiveFocus()
+        onToggle: root.pick(root.selection, true)
+        onShowOwner: key => {
+            root.followSelection = true
+            root.session.change({expanded:root.query.selected, selected:key})
+            table.forceActiveFocus()
+        }
+    }
+
+    RowLayout {
+        id: pager
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+        spacing: root.gap * 2
+        visible: paging || continued
+        height: visible ? Math.max(Style.space(28), implicitHeight) : 0
+        readonly property bool continued: !!root.result.parent && (!root.selected || !!root.selected.child)
+        readonly property bool paging: root.offset > 0 || root.rows.length < root.count
+        Ink {
+            Layout.fillWidth: true
+            text: pager.continued ? root.strings.t("work.continued").arg(inspector.displayName(root.result.parent))
+                : !root.selected && !inspector.confirming ? root.strings.t(root.apps ? "work.appHint" : "work.hint") : ""
+            font.pixelSize: Style.font.bodySmall
+        }
+        Ink {
+            text: root.strings.t("work.range")
+                .arg(Commons.I18n.formatNumber(root.rows.length ? root.offset + 1 : 0))
+                .arg(Commons.I18n.formatNumber(root.offset + root.rows.length))
+                .arg(Commons.I18n.formatNumber(root.count))
+            font.pixelSize: Style.font.bodySmall
+        }
+        Press {
+            visible: pager.paging
+            text: Commons.I18n.rightToLeft ? "→" : "←"
+            opacity: enabled ? 1 : 0.48
+            enabled: root.offset > 0
+            Accessible.name: root.strings.t("work.previous")
+            onClicked: root.page(-1)
+        }
+        Press {
+            visible: pager.paging
+            text: Commons.I18n.rightToLeft ? "←" : "→"
+            opacity: enabled ? 1 : 0.48
+            enabled: root.offset + root.query.limit < root.count
+            Accessible.name: root.strings.t("work.next")
+            onClicked: root.page(1)
+        }
+    }
+}

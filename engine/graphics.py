@@ -1,0 +1,47 @@
+"""Optional activity and clock limits on an already attached NVML device."""
+
+from ctypes import Structure, byref, c_uint, c_ulonglong
+
+
+class _Utilization(Structure):
+    _fields_ = [("gpu", c_uint), ("memory", c_uint)]
+
+
+def _reasons(query, kind):
+    mask = c_ulonglong()
+    for suffix in ("ClocksEventReasons", "ClocksThrottleReasons"):
+        if query(kind + suffix, byref(mask)):
+            return mask.value if mask.value != c_ulonglong(-1).value else None
+
+
+def extra(query):
+    """Read independent sensors, omitting unsupported or invalid measurements."""
+    result = {}
+    usage = _Utilization()
+    if query("UtilizationRates", byref(usage)):
+        if usage.gpu <= 100:
+            result["load"] = usage.gpu
+        # Fraction of sample time with device memory reads or writes.
+        if usage.memory <= 100:
+            result["memoryActivity"] = usage.memory
+
+    for key, method in (("encoder", "EncoderUtilization"), ("decoder", "DecoderUtilization")):
+        percent, period_us = c_uint(), c_uint()
+        if query(method, byref(percent), byref(period_us)) and percent.value <= 100:
+            result[key] = percent.value
+
+    limit = c_uint()
+    if query("EnforcedPowerLimit", byref(limit)) and 0 < limit.value < c_uint(-1).value:
+        result["powerLimit"] = limit.value / 1000
+
+    active = _reasons(query, "Current")
+    if active is not None:
+        supported = _reasons(query, "Supported") or 0
+        # NVML SW/HW thermal and SW power cap. Generic HW slowdown (0x08)
+        # and an external power brake (0x80) cannot identify either cause.
+        for key, mask in (("thermalSlowdown", 0x20 | 0x40), ("powerCapped", 0x04)):
+            if active & mask:
+                result[key] = True
+            elif supported & mask == mask:
+                result[key] = False
+    return result
