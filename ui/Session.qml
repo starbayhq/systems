@@ -11,11 +11,25 @@ Item {
     required property DriveJob driveJob
     readonly property bool listing: page === "tasks"
     readonly property bool inspecting: page === "insights"
-    readonly property bool canTrack: ["cpu", "memory", "disk"].includes(detailKey)
+    readonly property bool canTrack: !trendSpan && ["cpu", "memory", "disk"].includes(detailKey)
+    property int trendSpan: 0
+    property var trends: null
+    property var trendData: null
+    property var trendChange: null
+    property real trendReadAt: 0
+    onTrendSpanChanged: {
+        trendData = null
+        trendReadAt = 0
+        if (trendSpan) {
+            showGpuApps = false
+            if (ready && !paused && !pausePending) dispatch("tick")
+        }
+    }
     property bool trackApps: false
     property bool showGpuApps: false
     property var gpuReport: null
     onDetailKeyChanged: {
+        trendSpan = 0
         showGpuApps = false
         if (detailKey === "disk" && ready && !paused && !pausePending) dispatch("tick")
     }
@@ -53,7 +67,7 @@ Item {
     property bool waiting: false
     property bool pausePending: false
     property var historyChange: null
-    readonly property bool canPause: !failed && meters.length > 0 && !pausePending && !historyChange && !driveAction
+    readonly property bool canPause: !failed && meters.length > 0 && !pausePending && !historyChange && !trendChange && !driveAction
     property string notice: ""
     property var query: ({search:"", mode:"apps", mine:false, sort:"cpu",
                           asc:false, selected:"", expanded:"", offset:0, limit:50, scope:"", scopeName:""})
@@ -162,9 +176,32 @@ Item {
         historyChange.ticket = serial + 1
         dispatch("tick", {recordHistory:historyChange.enabled})
     }
+    function setTrends(change) {
+        if (!ready || paused || pausePending || trendChange || !trends?.available || !trendSpan) return
+        trendChange = {key:detailKey, span:trendSpan, revision:trends.revision, change, ticket:0}
+        if (!waiting) applyTrendChange()
+    }
+    function applyTrendChange() {
+        const request = trendChange
+        if (detailKey !== request.key || trendSpan !== request.span || paused || fresh) {
+            trendChange = null
+            announce("trends.failed")
+            return
+        }
+        request.ticket = serial + 1
+        dispatch("tick", Object.assign({trendRevision:request.revision}, request.change))
+    }
     function record(packet) {
         health = packet.health || null
         uptime = packet.uptime
+        const resource = packet.trends
+        if (!resource?.available || resource.revision !== trends?.revision) trendData = null
+        trends = resource || null
+        const snapshot = resource?.history
+        if (snapshot && snapshot.key === detailKey && snapshot.span === trendSpan) {
+            trendData = snapshot
+            trendReadAt = Date.now()
+        }
         if (showGpuApps && packet.gpuReport?.key === detailKey) gpuReport = packet.gpuReport
         // Compact replies include live totals. Keep the last full calendar for
         // the same local date, even if the user pauses before opening Network.
@@ -211,6 +248,10 @@ Item {
             fresh = false
         }
         const payload = Object.assign({seq:++serial, op, insights:inspecting, detail:detailKey}, extra)
+        // Keep full history out of the live JSON stream between chart updates.
+        if (trendSpan && !listing && !inspecting && (trendChange || !trendData || op === "restart"
+                || Math.floor(Date.now() / 60000) !== Math.floor(trendReadAt / 60000)))
+            payload.trendSpan = trendSpan
         if (refreshingDrive && op !== "view") {
             payload.refreshStorage = true
             refreshTicket = serial
@@ -269,6 +310,8 @@ Item {
             }
             if (historyChange?.ticket === serial) historyChange = null
             else if (historyChange) applyHistoryChange()
+            if (trendChange?.ticket === serial) trendChange = null
+            else if (trendChange && !waiting) applyTrendChange()
             if (pausePending) {
                 pausePending = false
                 paused = true
@@ -290,6 +333,8 @@ Item {
     }
     function fault() {
         failed = true
+        trendChange = trends = trendData = null
+        trendSpan = 0
         refreshingDrive = null
         historyChange = null
         pausePending = false

@@ -1,6 +1,7 @@
 """Linux system metrics. Missing counters and intervals without a baseline are null."""
 
 import re
+import time
 from pathlib import Path
 
 from .network import Network
@@ -352,6 +353,21 @@ class Instruments:
             facts.append(["PCI address", address, ""])
         return _item("gpu", metrics.get("load"), facts, name, key="gpu:" + address,
                      sleeping=sleeping, displays=self._displays.get(address), canListApps=can_list_apps)
+
+    def history_sample(self):
+        """A short sample for a closed panel. Skip storage, networks and idle GPUs."""
+        self._ticks = _cpu_times(self.proc)
+        self._discover()
+        result = [_memory(self.proc)]
+        for address, device in self._devices.items():
+            if _text(device / "power/runtime_status") not in ("active", "unsupported"):
+                continue
+            # Avoid querying display outputs while the dashboard is closed.
+            self._displays[address] = None
+            result.append(self._gpu(address, device, fan=False))
+        time.sleep(.1)
+        result.append(self._cpu())
+        return result
 
     def read(self, now: float, *, detail=None, refresh_storage=False):
         """Read fans only for the selected GPU. None retains all standalone readings."""

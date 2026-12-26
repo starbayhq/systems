@@ -84,7 +84,7 @@ FocusScope {
     }
     function back() {
         if (tuning) { toggleOptions(); return }
-        if (detail.item?.cancelDrive()) return
+        if (detail.item?.cancelOverlay()) return
         if (page === "tasks" && jobs.item?.dismissInput()) return
         if (summary && !standalone) dismiss()
         else go(page === "tasks" ? returnTo : "overview")

@@ -120,6 +120,45 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(next_meter["history"]["total"], [10, 20])
         self.assertEqual(next_meter["session"], meter["session"])
 
+    def test_trends_require_deliberate_current_history_action(self):
+        root = self.private_network()
+        self.devices.read.side_effect = lambda *args, **kw: [
+            dict(kind="cpu", key="cpu", value=25, facts=[]),
+            dict(kind="memory", key="memory", value=50, facts=[])]
+        panel = self.persistent_panel()
+        request = dict(seq=1, op="tick", detail="cpu", trendSpan=3600, recordTrends=True, trendRevision="")
+        for change in (dict(op="restart"), dict(detail="gpu:absent"), dict(query={}),
+                       dict(trendSpan=86401), dict(clearTrends=True), dict(trendRevision=None),
+                       dict(recordTrends=1), dict(trendSpan=[])):
+            self.assertFalse(panel.reply(request | change)["trends"]["recording"])
+        self.assertFalse((root / "systems/trends").exists())
+        self.assertNotIn("trends", self.panel.reply(request))
+        enabled = panel.reply(request)["trends"]
+        self.assertTrue(enabled["recording"])
+        self.assertEqual(enabled["history"]["rows"][-1]["average"], 25)
+        self.assertIsNone(panel.reply(dict(seq=2))["trends"]["history"])
+        other = self.persistent_panel()
+        clear = dict(seq=3, op="tick", detail="memory", trendSpan=86400, clearTrends=True, trendRevision="")
+        stale = other.reply(clear)
+        self.assertEqual(stale["effect"], "trends.changed")
+        self.assertEqual(stale["trends"]["history"]["rows"][-1]["average"], 50)
+        cleared = other.reply(clear | dict(trendRevision=enabled["revision"]))["trends"]
+        self.assertTrue(cleared["cleared"])
+        self.assertFalse(cleared["recording"])
+        self.assertFalse(any(row["count"] for row in cleared["history"]["rows"]))
+        self.assertFalse(panel.reply(dict(seq=4))["trends"]["recording"])
+
+    def test_closed_bar_skips_hardware_without_resource_consent(self):
+        with patch.object(monitor, "Trends") as trends:
+            trends.return_value.enabled.return_value = False
+            monitor.resource_checkpoint()
+            self.devices.history_sample.assert_not_called()
+            trends.return_value.enabled.return_value = True
+            monitor.resource_checkpoint()
+            self.devices.history_sample.assert_called_once()
+            trends.return_value.sample.assert_called_once()
+            self.devices.close.assert_called_once()
+
     def test_checkpoint_leaves_tasks_and_live_rates_untouched(self):
         self.work.poll.return_value = {"detail": dict(key="11:22", visible=True, canEnd=True)}
         self.panel.reply(dict(seq=1, query={"selected": "11:22"}))

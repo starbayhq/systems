@@ -680,6 +680,50 @@ ShellRoot {
                 if (session.waiting) return
                 if (!session.paused || session.sentOp !== "checkpoint" || session.points[0].at !== test.firstPoint)
                     return test.finish(false)
+                session.togglePause()
+                desk.inspect("memory")
+                break
+            case 50: {
+                if (session.waiting) return
+                const ranges = test.findVisible(desk, item => item.objectName === "trend-ranges")
+                if (!ranges?.enabled || session.trends?.recording !== false) return test.finish(false)
+                ranges.changed("3600")
+                break
+            }
+            case 51:
+                if (session.waiting) return
+                if (session.trendData?.rows.length !== 60 || !test.label(desk, "trends.off"))
+                    return test.finish(false)
+                session.dispatch("tick")
+                if (!test.press(desk, "trends.save") || session.canPause) return test.finish(false)
+                break
+            case 52:
+                if (session.waiting) return
+                if (!session.trends?.recording || session.trendData?.rows[59].average !== 75
+                        || !test.findVisible(desk, item => item.objectName === "trend-plot"))
+                    return test.finish(false)
+                session.trendSpan = 604800
+                break
+            case 53:
+                if (session.waiting) return
+                if (session.trendData?.rows.length !== 168 || !test.press(desk, "trends.clear"))
+                    return test.finish(false)
+                break
+            case 54:
+                if (!test.label(desk, "trends.confirm")) return test.finish(false)
+                desk.back()
+                if (!session.trends.recording || !session.trendSpan || !test.press(desk, "trends.clear"))
+                    return test.finish(false)
+                break
+            case 55:
+                if (!test.press(desk, "trends.erase")) return test.finish(false)
+                break
+            case 56:
+                if (session.waiting) return
+                if (session.trends.recording || session.trendData?.rows.some(r => r.count > 0))
+                    return test.finish(false)
+                desk.back()
+                if (session.trendSpan || desk.channel !== "memory") return test.finish(false)
                 panel.close()
                 return test.finish(true)
             }

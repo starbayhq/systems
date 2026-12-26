@@ -4,7 +4,7 @@ The desktop app and bar widget work independently. You can install either one or
 
 ## Choose your package
 
-The **Omarchy bundle** includes a ready-to-use widget and a desktop installer. Open a terminal inside the extracted `systems-0.1.2-omarchy` directory. Start with the validation command below.
+The **Omarchy bundle** includes a ready-to-use widget and a desktop installer. Open a terminal inside the extracted `systems-0.1.3-omarchy` directory. Start with the validation command below.
 
 If you have the **source archive** or a checkout instead, open a terminal in its root and build the same widget first. Choose a fresh output directory each time.
 
@@ -59,10 +59,12 @@ fi
 
 ## Stop using Systems
 
-Run `omarchy plugin disable starbay.systems` to stop the bar widget and its periodic network checks. Close the standalone window as well to stop all sampling. To remove a manually installed widget, move its `starbay.systems` directory out of the plugins folder. For the desktop app, remove the following Systems files under `$XDG_DATA_HOME` (normally `~/.local/share`) after closing it.
+Run `omarchy plugin disable starbay.systems` to stop the bar widget and its periodic checks. Close the standalone window as well to stop all sampling. To remove a manually installed widget, move its `starbay.systems` directory out of the plugins folder. For the desktop app, remove the following Systems files under `$XDG_DATA_HOME` (normally `~/.local/share`) after closing it.
 
 - `applications/starbay.systems.desktop`
 - `icons/hicolor/scalable/apps/starbay.systems.svg`
 - `starbay/systems/` including older desktop builds
 
-History stays in `$XDG_STATE_HOME/systems/network-history.json` (normally under `~/.local/state`). Move that file aside if you want to discard the saved totals. Leave other files in the directory alone. They may include your settings and previous installations.
+To erase optional processor, memory and graphics history, open a resource, choose **1h** and select **Clear… → Clear and stop** before uninstalling. The recording preference remains off in `$XDG_STATE_HOME/systems/trends/history.sqlite3`.
+
+Network history stays in `$XDG_STATE_HOME/systems/network-history.json` (normally under `~/.local/state`). Move that file aside if you want to discard the saved totals. Leave other files in the directory alone. They may include your settings and previous installations.

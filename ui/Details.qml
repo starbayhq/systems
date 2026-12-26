@@ -18,6 +18,12 @@ Flickable {
     readonly property var words: session.strings
     readonly property color accent: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
     readonly property var item: session.meters.find(m => m.key === channel)
+    readonly property bool supportsHistory: !!session.trends && ["cpu","memory","gpu"].includes(kind)
+    readonly property bool historical: supportsHistory && session.trendSpan > 0
+    onHistoricalChanged: {
+        contentY = 0
+        if (historical) graph.pinned = null
+    }
     readonly property string kind: item?.kind ?? ""
     readonly property string column: ({cpu:"cpu",memory:"memory",disk:"io"})[kind] ?? ""
     readonly property var facts: item?.facts || []
@@ -71,7 +77,11 @@ Flickable {
         direction = ""
         contentY = 0
     }
-    function cancelDrive() { return capacity.cancel() }
+    function cancelOverlay() {
+        if (!historical) return capacity.cancel()
+        if (!history.item?.cancel()) session.trendSpan = 0
+        return true
+    }
     function formatValue(value, unit) {
         if (unit === "B" && (kind === "memory" || kind === "gpu")) return Units.memory(value)
         return Units.friendly(value, unit)
@@ -91,10 +101,11 @@ Flickable {
     Keys.onDownPressed: scrollBy(C.Style.space(46))
     Keys.onUpPressed: scrollBy(-C.Style.space(46))
     Keys.onPressed: event => {
-        if (event.key === Qt.Key_Escape && cancelDrive()) event.accepted = true
+        if (event.key === Qt.Key_Escape && cancelOverlay()) event.accepted = true
         else if (event.key === Qt.Key_PageUp) scrollBy(-height * .85)
         else if (event.key === Qt.Key_PageDown) scrollBy(height * .85)
-        else if ((activeFocus || graph.activeFocus) && graph.ready && !event.modifiers) {
+        else if (historical && activeFocus && history.item?.navigate(event)) event.accepted = true
+        else if (!historical && (activeFocus || graph.activeFocus) && graph.ready && !event.modifiers) {
             const key = C.Util.readingKey(event)
             if (key === Qt.Key_Left || key === Qt.Key_Right) graph.step(key === Qt.Key_Left ? -1 : 1)
             else if (key === Qt.Key_Home || key === Qt.Key_End) graph.select(key === Qt.Key_Home ? 0 : graph.series.length - 1)
@@ -133,7 +144,7 @@ Flickable {
                 }
             }
             Ink {
-                visible: !!view.item
+                visible: !!view.item && !view.historical
                 Layout.maximumWidth: stack.width * .72
                 text: Overview.value(view.item, view.words, view.session.points.length < 2)
                 font.bold: true
@@ -147,6 +158,50 @@ Flickable {
             session: view.session
             channel: view.channel
             expanded: view.technical
+            enabled: !view.historical
+        }
+        RowLayout {
+            id: ranges
+            visible: view.supportsHistory
+            Layout.fillWidth: true
+            spacing: C.Style.space(6)
+            Ink {
+                text: view.words.t("trends.title")
+                font.bold: true
+                visible: ranges.width > intervals.implicitWidth + C.Style.space(102)
+                Layout.rightMargin: view.gap
+            }
+            Ui.ButtonGroup {
+                id: intervals
+                objectName: "trend-ranges"
+                enabled: !view.session.paused && !view.session.pausePending && !view.session.trendChange
+                opacity: enabled ? 1 : .55
+                fontFamily: C.Style.font.menuFamily
+                fontSize: C.Style.font.bodySmall
+                foreground: C.Color.menu.text
+                accent: view.accent
+                value: String(view.session.trendSpan)
+                options: [0,3600,86400,604800,2592000].map(n =>
+                    ({value:String(n), label:view.words.t(n ? "trends." + n : "live")}))
+                onChanged: choice => {
+                    view.engaged()
+                    view.session.trendSpan = Number(choice)
+                }
+                onActiveFocusChanged: if (activeFocus) view.reveal(intervals)
+            }
+        }
+        Loader {
+            id: history
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            active: view.historical
+            visible: active
+            sourceComponent: ResourceHistory {
+                session: view.session
+                meter: view.item
+                viewportHeight: view.height
+                onReveal: target => view.reveal(target)
+            }
         }
         // The figure that brought the user here is cumulative or about space.
         // Keep it separate from the live rate measured by the graph.
@@ -208,7 +263,7 @@ Flickable {
         }
         Ink {
             id: explanation
-            visible: !!view.item
+            visible: !!view.item && !view.historical
             Layout.fillWidth: true
             text: {
                 if (!view.kind) return ""
@@ -224,7 +279,7 @@ Flickable {
         }
         Item {
             id: chart
-            visible: !!view.item && !view.item.sleeping
+            visible: !!view.item && !view.item.sleeping && !view.historical
             Layout.fillWidth: true
             implicitHeight: {
                 const base = view.kind === "network" ? C.Style.space(view.slim ? 72 : 94)
@@ -233,7 +288,7 @@ Flickable {
                     // Leave room for the two attribution lines even before a
                     // sample is pointed at. The graph must not move under the cursor.
                     const fixed = headline.implicitHeight + explanation.implicitHeight + stats.implicitHeight
-                        + actions.implicitHeight + factsGrid.implicitHeight + 8 * stack.spacing
+                        + actions.implicitHeight + factsGrid.implicitHeight + 9 * stack.spacing + ranges.implicitHeight
                         + C.Style.font.body + C.Style.font.bodySmall
                     return Math.max(base, Math.floor(view.height - fixed))
                 }
@@ -349,7 +404,7 @@ Flickable {
         }
         RowLayout {
             id: stats
-            visible: graph.ready
+            visible: graph.ready && !view.historical
             Layout.fillWidth: true
             spacing: view.gap
             ColumnLayout {
@@ -436,7 +491,7 @@ Flickable {
         Flow {
             id: actions
             Layout.fillWidth: true
-            visible: !!view.column || view.hasDetails
+            visible: !view.historical && (!!view.column || view.hasDetails)
             spacing: C.Style.space(8)
             Press {
                 id: inspect
@@ -482,7 +537,7 @@ Flickable {
             readonly property var app: point?.apps?.[view.column]
             readonly property var process: point?.leaders?.[view.column]
             readonly property string unit: ({cpu:"%", memory:"B", io:"B/s"})[view.column] ?? ""
-            visible: !!view.column && (view.session.trackApps || !!graph.probe)
+            visible: !view.historical && !!view.column && (view.session.trackApps || !!graph.probe)
             Layout.fillWidth: true
             spacing: C.Style.space(4)
             Ink {
@@ -525,7 +580,7 @@ Flickable {
         GridLayout {
             id: factsGrid
             Layout.fillWidth: true
-            visible: view.displayed.length > 0 || !!view.graphicsMemory
+            visible: !view.historical && (view.displayed.length > 0 || !!view.graphicsMemory)
             columns: view.graphicsMemory ? (view.slim || !view.displayed.length ? 1 : 2)
                 : Math.min(view.slim ? 2 : 3, Math.max(1, view.displayed.length))
             rowSpacing: view.gap
@@ -601,7 +656,7 @@ Flickable {
             }
         }
         GpuApps {
-            visible: view.kind === "gpu" && !!view.item?.canListApps && !view.item?.sleeping
+            visible: !view.historical && view.kind === "gpu" && !!view.item?.canListApps && !view.item?.sleeping
             session: view.session
             channel: view.channel
             words: view.words
@@ -639,7 +694,7 @@ Flickable {
         }
         Transfers { meter: view.item; words: view.words; technical: view.technical }
         Ink {
-            visible: view.technical && view.facts.some(f => f[0] === "Pressure (10s)")
+            visible: !view.historical && view.technical && view.facts.some(f => f[0] === "Pressure (10s)")
             Layout.fillWidth: true
             text: view.words.t("pressureHint")
             opacity: .78
@@ -649,7 +704,7 @@ Flickable {
         }
         ColumnLayout {
             Layout.fillWidth: true
-            visible: view.technical && view.kind === "cpu" && !!view.item?.cores?.length
+            visible: !view.historical && view.technical && view.kind === "cpu" && !!view.item?.cores?.length
             spacing: C.Style.space(7)
             Ink { text: view.words.t("cores"); font.bold: true }
             GridLayout {

@@ -20,7 +20,7 @@ ColumnLayout {
     readonly property color warning: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.warning)
     signal inspect(string key)
     signal reveal(Item item)
-    visible: issues.length > 0 || (all && (!health?.issues?.length || (expanded && !!health?.missing?.length)))
+    visible: enabled && (issues.length > 0 || (all && (!health?.issues?.length || (expanded && !!health?.missing?.length))))
     Layout.fillWidth: true
     Layout.minimumWidth: 0
     spacing: C.Style.space(8)

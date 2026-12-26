@@ -32,13 +32,21 @@ The sampling process has no mount command. It invalidates the capacity cache aft
 
 For space, Systems checks measured writable volumes, preferring Home and then the system drive. It warns below both 5% and 10 GB free. It skips startup and tiny utility partitions. It uses reported charge while discharging for low battery alerts. A missing core reading is shown as incomplete. These checks cover current conditions and cannot rule out faults that have no visible counters.
 
+## Resource history
+
+[Trends](../engine/trends.py) is off until you choose **Save resource history**. The window and bar use a private SQLite file at `$XDG_STATE_HOME/systems/trends/history.sqlite3` (normally under `~/.local/state`). The file is unencrypted and readable only by your account. It stores the recording preference, timestamps, resource keys including GPU identifiers, counts, sums and peaks. No process names or window titles are saved. **Clear and stop** removes readings for all these resources and keeps recording off. Network accounting has independent storage and controls.
+
+Each minute can include up to one reading per second per metric across all open helpers. The first reading, minute changes and clean exits publish the data. A crash or a setting change in another window may lose the last unpublished minute. Charts show measured averages and peaks, grouped into one minute, 15 minutes, one hour or six hours. Each range includes the current partial interval. Buckets are aligned to UTC and labelled in local time. Samples from active views are more frequent and carry more weight. The oldest readings roll off when recording and only the last 30 days are shown. Turning off recording preserves existing rows until recording resumes or you clear the data.
+
+The bar takes a short sample on startup, about every five minutes when closed and near midnight. It checks CPU activity over a brief interval, memory and active graphics cards, without scanning processes or drives. A paused view skips these samples, though other views can still record. A closed desktop app alone cannot record. Brief spikes between samples can go unobserved.
+
 ## Network history
 
 [History](../engine/history.py) stores a private checkpoint in `$XDG_STATE_HOME/systems/network-history.json`, normally `~/.local/state/systems/network-history.json`. The file contains the latest per-interface counters, a boot identifier, timestamps, total bytes received and sent, and aggregate counts for up to 90 recorded days and 24 recorded months. Only the current user can read it. A single writer owns the checkpoint, and each save replaces the file atomically.
 
 The first reading establishes a baseline. An existing saved session can seed history once if it began on the same local day. Linux interface counters can include earlier bytes with unknown dates. Systems shows these separately. It prefers physical adapters, falling back to non-loopback adapters when physical counters are unavailable. Network traffic includes local transfers.
 
-The open panel or desktop window samples counters with the other readings and checkpoints them every two minutes, on a date change and on orderly shutdown. If an adapter appears or disappears, or its counters reset, Systems saves immediately. It retries a failed history write at the next reading. When its panel is closed, the bar starts a short counter-only check about every five minutes and near midnight. When paused, the open helper checks only network byte counters on entry and follows the same schedule. Its reply leaves the graphs, rates and task selection untouched. Resuming requests a fresh calendar. With both views closed there is no resident sampler. Device resets, interface changes, reboots or a gap before shutdown can leave bytes unobserved. After a reboot, the first sample establishes a new baseline without losing prior totals.
+The open panel or desktop window samples counters with the other readings and checkpoints them every two minutes, on a date change and on orderly shutdown. If an adapter appears or disappears, or its counters reset, Systems saves immediately. It retries a failed history write at the next reading. When its panel is closed, the bar starts a short counter check about every five minutes and near midnight. When paused, the open helper checks only network byte counters on entry and follows the same schedule. Its reply leaves the graphs, rates and task selection untouched. Resuming requests a fresh calendar. With both views closed there is no resident sampler. Device resets, interface changes, reboots or a gap before shutdown can leave bytes unobserved. After a reboot, the first sample establishes a new baseline without losing prior totals.
 
 When both views are open, one helper holds the history lock. The other calculates current totals from the latest saved counters and can’t change the recording preference. It retries the lock on each sample and reloads the checkpoint when it takes over. The login counter uses a separate lock and the same handoff principle. This keeps overlapping views from adding the same bytes twice.
 
@@ -105,8 +113,8 @@ Use [the installation guide](../INSTALL.md) to test the bar and desktop from the
 
 ```sh
 mkdir -p dist
-/usr/bin/python3 -IBS tools/release.py dist/0.1.2
-(cd dist/0.1.2 && sha256sum --check SHA256SUMS)
+/usr/bin/python3 -IBS tools/release.py dist/0.1.3
+(cd dist/0.1.3 && sha256sum --check SHA256SUMS)
 ```
 
 The tool takes one committed tree and creates the source archive, an Omarchy bundle with the packaged widget and desktop installer, and SHA256SUMS. It omits Git metadata and normalizes archive timestamps and ownership. Extract each archive in a private folder. Rebuild from source and compare the result with the packaged widget. Validate the manifest and install the bundle into a disposable XDG data directory before updating a live installation. Checksums detect changed files. Publishing and signing are separate steps.

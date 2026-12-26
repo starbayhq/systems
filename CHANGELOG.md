@@ -1,5 +1,9 @@
 # Systems for Deck
 
+## 0.1.3 · 26 December 2026
+
+Processor, Memory and Graphics now offer local activity history over an hour, a day, a week or 30 days. Supported temperature readings have their own chart. Recording starts when you turn it on and can be stopped or cleared separately from network totals.
+
 ## 0.1.2 · 26 December 2026
 
 Overview now highlights sustained waits, low free space, and other measured concerns. Open a finding for a practical next step. System health in Insights separates recent group limits from current machine-wide conditions.

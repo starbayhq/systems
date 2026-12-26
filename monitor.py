@@ -12,6 +12,7 @@ from engine.network import Network
 from engine.workloads import Workloads, gpu_groups
 from engine.traffic import Traffic
 from engine.history import History
+from engine.trends import RANGES, Trends
 from engine.health import Health
 from engine.profile import profile
 
@@ -26,11 +27,28 @@ def checkpoint(traffic, history):
         history.sample(totals, now, time.time(), session, checkpoint=True)
 
 
+def resource_checkpoint():
+    """One brief reading from the bar, after releasing the network writer."""
+    trends = Trends()
+    try:
+        if trends.enabled():
+            devices = Instruments()
+            try:
+                wall = time.time()
+                meters = devices.history_sample()
+                trends.sample(meters, time.monotonic(), wall)
+            finally:
+                devices.close()
+    finally:
+        trends.close()
+
+
 class Panel:
     def __init__(self, persist=False):
         self.devices = Instruments()
         self.traffic = Traffic(persist=persist, follow=True)
         self.history = History(follow=True) if persist else None
+        self.trends = Trends() if persist else None
         self.profile = None
         self.next_profile = 0
         self.work = Workloads()
@@ -45,6 +63,27 @@ class Panel:
         detail = jobs.get("detail")
         self.selected = detail["key"] if detail and detail["canEnd"] and detail["visible"] else None
         return jobs
+
+    def resources(self, message, result, visible, wall):
+        key, span = message.get("detail"), message.get("trendSpan")
+        if not (visible and isinstance(key, str) and type(span) is int and span in RANGES
+                and any(m.get("key") == key and m["kind"] in ("cpu", "memory", "gpu")
+                        for m in result["meters"])):
+            key, span = "", 0
+        recording, clear, revision = None, False, None
+        expected = message.get("trendRevision")
+        if span and message.get("op") == "tick" and isinstance(expected, str):
+            if "clearTrends" not in message and type(message.get("recordTrends")) is bool:
+                recording, revision = message["recordTrends"], expected
+            elif message.get("clearTrends") is True and "recordTrends" not in message:
+                clear, revision = True, expected
+        data = self.trends.sample(result["meters"], result["at"], wall, key=key, span=span,
+                                  recording=recording, clear=clear, expected_revision=revision)
+        result["trends"] = data
+        if data.get("conflict"):
+            result["effect"] = "trends.changed"
+        elif (clear and not data["cleared"]) or (recording is not None and data["recording"] is not recording):
+            result["effect"] = "trends.failed"
 
     def reply(self, message):
         seq = message["seq"]
@@ -84,6 +123,8 @@ class Panel:
 
         self.selected = None
         now = time.monotonic()
+        # An in-flight sample must not cross a change of recording consent.
+        wall = time.time()
         result["at"] = now
         detail = message.get("detail")
         recording = message.get("recordHistory")
@@ -109,12 +150,14 @@ class Panel:
                 meter["session"] = self.traffic.sample(totals, now)
                 if self.history:
                     meter["history"] = self.history.sample(
-                        totals, now, time.time(), meter["session"], recording=recording,
+                        totals, now, wall, meter["session"], recording=recording,
                         known_day=message.get("historyDay") if recording is None else None)
                     meter["recording"] = self.history.recording
                     meter["historyReadOnly"] = self.history.read_only
                     if recording is not None and self.history.recording is not recording:
                         result["effect"] = "traffic.settingFailed"
+        if self.trends:
+            self.resources(message, result, not inspect and query is None, wall)
         result["uptime"] = int(time.clock_gettime(time.CLOCK_BOOTTIME))
         if inspect:
             result["insights"] = self.work.inspect(now)
@@ -135,6 +178,8 @@ class Panel:
         return result
 
     def close(self):
+        if self.trends:
+            self.trends.close()
         if self.history:
             self.history.close()
         self.traffic.close()
@@ -174,6 +219,7 @@ if __name__ == "__main__":
             finally:
                 history.close()
                 counts.close()
+            resource_checkpoint()
         else:
             serve(sys.stdin.buffer, sys.stdout, persist=sys.argv[1:] == ["--bar"])
     except BrokenPipeError:

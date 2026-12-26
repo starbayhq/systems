@@ -16,7 +16,7 @@
 
 ## Try it
 
-[Install Systems 0.1.2](INSTALL.md) on Omarchy. Open Hatchway or the Omarchy launcher and type **Systems**. You can also search for **system monitor**, **activity monitor** or **task manager**. Click the wave in the bar for Overview or right-click it for Tasks.
+[Install Systems 0.1.3](INSTALL.md) on Omarchy. Open Hatchway or the Omarchy launcher and type **Systems**. You can also search for **system monitor**, **activity monitor** or **task manager**. Click the wave in the bar for Overview or right-click it for Tasks.
 
 Choose **Open window** in the panel or press **Ctrl+O** to open or focus the desktop app. The two views have their own graphs and selections and share one network history. Open **···** to see the running version. Both views follow your shell theme.
 
@@ -57,6 +57,12 @@ Open **Processor**, **Memory** or **Storage** and turn on **Track apps**. After 
 
 Tracking starts when you turn it on and stops when you leave these graphs. Previous readings stay in memory for up to five minutes, until you resume after pausing or close the panel. You can’t act on a past reading. Use the Tasks button for the current list.
 
+## Resource history
+
+Open **Processor**, **Memory** or **Graphics** and choose **1h**, **24h**, **7d** or **30d**. Turn on **Save resource history** to start collecting usage and available temperatures for all three. Everything stays on this computer. The bar takes a brief reading about every five minutes when the panel is closed. An open window takes more frequent readings.
+
+Point at a bar to compare average use with the highest reading. Gaps mean no readings were taken. Choose **Live** to return. You can stop saving or choose **Clear… → Clear and stop** to erase these readings without touching your network totals. [How resource history works](docs/engineering.md#resource-history)
+
 ## Network history
 
 The **Network** row shows the current combined speed and how much you’ve downloaded this session. Open it to see uploads and downloads for this session, today, this month and everything measured since tracking began. **Days** and **Months** show recorded periods only. The separate network counters can include earlier transfers, but the adapters don’t record the dates of those transfers.
@@ -88,7 +94,7 @@ Memory and graphics memory use binary units such as GiB. Storage and transfers u
 | Esc | Unpin a reading, cancel a confirmation, clear a search, go back or close the panel |
 | Ctrl+Q | Quit the standalone window |
 
-Use the menu to sample every 1, 2 or 5 seconds and show 30 seconds, 1 minute or 5 minutes of history. Settings and graphs last for the open session. Resuming starts a fresh graph. Switching into or out of Tasks or Insights also resumes sampling.
+Use the menu to sample every 1, 2 or 5 seconds and show 30 seconds, 1 minute or 5 minutes of history. Live graphs and refresh settings last for the open session. Resuming starts a fresh graph. Switching into or out of Tasks or Insights also resumes sampling.
 
 ## Development
 

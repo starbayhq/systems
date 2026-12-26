@@ -92,6 +92,23 @@ class InstrumentsTest(unittest.TestCase):
         self.assertEqual(set(items), {"cpu", "memory", "disk", "network"})
         self.assertTrue(all(item["value"] is None for item in items.values()))
 
+    @patch("engine.instruments.time.sleep")
+    def test_closed_bar_samples_only_active_resources(self, wait):
+        self.write("proc/stat", "cpu 10 0 0 30")
+        wait.side_effect = lambda _: self.write("proc/stat", "cpu 15 0 0 45")
+        self.write("proc/meminfo", "MemTotal: 1024 kB\nMemAvailable: 512 kB\n")
+        active = self.gpu("0000:03:00.0", "0x1002")
+        self.write(active / "gpu_busy_percent", 18)
+        for n, state in enumerate(("suspended", "suspending", "resuming", "")):
+            dev = self.gpu(f"0000:0{n+4}:00.0", "0x10de", "nvidia")
+            self.write(dev / "power/runtime_status", state)
+        with patch.object(self.monitor._nvidia, "read") as nvml, patch.object(self.monitor.storage, "sample") as disks:
+            readings = self.monitor.history_sample()
+            nvml.assert_not_called()
+            disks.assert_not_called()
+        self.assertEqual({r["key"]: r["value"] for r in readings}, {
+            "cpu":25, "memory":50, "gpu:0000:03:00.0":18})
+
     def test_cpu_memory_pressure(self):
         self.write("proc/stat", "cpu 10 1 2 3 4 0 0 0 4\ncpu0 10 1 2 3 4 0 0 0 4")
         self.write("proc/cpuinfo", "model name : Example CPU\ncore id : 0\n\ncore id : 0")
