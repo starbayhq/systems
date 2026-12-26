@@ -115,7 +115,9 @@ Memory and graphics memory use binary units such as GiB. Storage and transfers u
 | Esc | Unpin a reading, cancel a confirmation, clear a search, go back or close the panel |
 | Ctrl+Q | Quit the standalone window |
 
-In **Tasks**, the list follows your selection as live readings change the order. Scroll away to look around without getting pulled back. If the selected task is out of sight, ↓ starts at the first fully visible row and ↑ starts at the last. Enter selects a visible row before it can switch windows.
+In **Tasks**, click a column heading to see the top results. Your previous selection stays in the details area. Pick a row to follow it as readings change. Scrolling away or sorting again stops the list from following it.
+
+Press **Ctrl+F** to search. **Enter** or **↓** selects the first match immediately. **Esc** clears the search. If you’ve scrolled past the selected task, **↓** starts at the first fully visible row and **↑** starts at the last. Enter selects a visible row before it can switch windows.
 
 Use the menu to sample every 1, 2 or 5 seconds and show 30 seconds, 1 minute or 5 minutes of history. Live graphs and refresh settings last for the open session. Resuming starts a fresh graph. Switching into or out of Tasks or Insights also resumes sampling.
 

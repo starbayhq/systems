@@ -21,6 +21,7 @@ ShellRoot {
         property bool paused: false
         property bool pausePending: false
         property bool waiting: false
+        property bool followSelection: true
         property int revision: 0
         property int sentRevision: 0
         property var tasks: null
@@ -29,6 +30,7 @@ ShellRoot {
         property int visited: 0
         function endTask(key, force) { test.fail("unexpected signal") }
         function visit(pid) { visited = pid }
+        function flushQuery() {}
         function change(patch) {
             query = Object.assign({}, query, patch)
             ++revision
@@ -52,6 +54,7 @@ ShellRoot {
     property var inspector
     property var sources
     property int listHeight: 0
+    property real listTop: 0
     function find(item, match) {
         if (match(item)) return item
         for (const child of item.children) {
@@ -76,13 +79,46 @@ ShellRoot {
         const row = list.itemAtIndex(index)
         return row && row.y >= list.contentY && row.y + row.height <= list.contentY + list.height
     }
+    function checkBurst() {
+        const rows = model.tasks.rows
+        const stride = Math.max(1, Math.floor(table.height / work.rowHeight) - 1)
+        // Hold the first lookup in flight. Home revisits the old detail's key.
+        for (const [key, index] of [[Qt.Key_Down, 1], [Qt.Key_Down, 2], [Qt.Key_Up, 1],
+                                    [Qt.Key_Home, 0], [Qt.Key_PageDown, stride]]) {
+            const previous = work.selection
+            press(key)
+            if (work.selection !== index || model.query.selected !== rows[index].key
+                || !inView(table, index) || !table.itemAtIndex(index).chosen
+                || table.itemAtIndex(previous)?.chosen) return false
+            if (!model.waiting) {
+                model.sentRevision = model.revision
+                model.waiting = true
+            }
+            press(Qt.Key_Enter)
+            press(Qt.Key_Delete)
+            if (inspector.resultsReady || inspector.detail || inspector.actionable
+                || model.visited || inspector.confirming) return false
+        }
+        // The last request can finish before the new rows are published.
+        model.sentRevision = model.revision
+        model.waiting = false
+        if (inspector.resultsReady) return false
+        const detail = Object.assign({}, rows[stride], {visible:true, facts:[["Threads", 7]]})
+        model.publish(Object.assign({}, model.tasks, {detail}))
+        if (inspector.detail?.key !== detail.key || inspector.facts[0]?.[1] !== 7 || !inspector.actionable) return false
+        press(Qt.Key_Enter)
+        press(Qt.Key_Delete)
+        if (model.visited !== detail.pid || inspector.pending?.key !== detail.key || !inspector.valid) return false
+        inspector.cancel()
+        return true
+    }
     function checkDetached() {
         // Leave half a row showing at each edge. Scrolling must not let
         // Enter or Delete act on the earlier selection above the viewport.
         const last = 20 + Math.floor(table.height / work.rowHeight) - 1
         for (const [key, expected] of [[Qt.Key_Down, 21], [Qt.Key_Up, last], [Qt.Key_PageDown, last],
                                         [Qt.Key_PageUp, 21], [Qt.Key_Return, 21], [Qt.Key_Space, 21]]) {
-            work.followSelection = false
+            model.followSelection = false
             model.change({selected:"100:8"})
             sample(1)
             table.contentY = table.originY + 20.5 * work.rowHeight
@@ -112,7 +148,7 @@ ShellRoot {
                 break
             case 2:
                 if (test.table.moving) return
-                if (work.followSelection || test.inView(test.table, 1)) return test.fail("wheel")
+                if (model.followSelection || test.inView(test.table, 1)) return test.fail("wheel")
                 test.sample(1)
                 break
             case 3:
@@ -144,11 +180,13 @@ ShellRoot {
                 if (test.inspector.reservedHeight) return
                 if (!test.inView(test.table, 49)) return test.fail("last row")
                 test.listHeight = test.table.height
+                test.listTop = test.table.contentY
                 test.press(Qt.Key_Down)
                 if (model.query.offset !== 100 || model.query.selected) return test.fail("page turn")
                 break
             case 8:
-                if (test.table.height !== test.listHeight) return test.fail("pending page")
+                if (test.table.height !== test.listHeight || test.table.contentY !== test.listTop)
+                    return test.fail("pending page")
                 // The last page disappeared while the request was in flight.
                 model.query = Object.assign({}, model.query, {offset:50})
                 model.publish({rows:model.tasks.rows, offset:50, count:100})
@@ -209,6 +247,56 @@ ShellRoot {
                 model.publish({startup:model.tasks.startup})
                 test.press(Qt.Key_Down)
                 if (test.sources.activeFocus || test.sources.rows.length) return test.fail("empty search")
+                work.width = 920
+                model.visited = 0
+                work.refine({mode:"processes", search:"", selected:"100:8"})
+                test.sample(0)
+                work.focusRows()
+                break
+            case 16:
+                if (!test.checkBurst()) return test.fail("rapid selection")
+                test.press(Qt.Key_Home)
+                if (work.selection !== 0) return test.fail("selection after reply")
+                model.change({sort:"memory"})
+                test.press(Qt.Key_Down)
+                test.press(Qt.Key_End)
+                if (work.selection !== 0) return test.fail("stale sort")
+                test.sample(0)
+                break
+            case 17:
+                test.press(Qt.Key_End)
+                for (let i = 0; i < 6; ++i) test.press(Qt.Key_Down)
+                if (model.query.offset !== 50 || model.query.selected) return test.fail("pending arrows")
+                model.publish({rows:Array.from({length:12}, (_, i) => test.task(200 + i)), offset:50, count:62})
+                break
+            case 18:
+                if (model.query.selected !== "205:8" || work.selection !== 5) return test.fail("queued arrows")
+                test.press(Qt.Key_Home)
+                test.press(Qt.Key_Up)
+                test.press(Qt.Key_Up)
+                test.sample(0)
+                break
+            case 19:
+                if (model.query.offset !== 0 || work.selection !== 48) return test.fail("reverse page")
+                test.press(Qt.Key_End)
+                test.press(Qt.Key_Down)
+                work.focusSearch()
+                test.sample(0)
+                break
+            case 20:
+                if (model.query.selected || test.table.activeFocus) return test.fail("focus changed")
+                work.refine({search:"Task"})
+                test.press(Qt.Key_Return)
+                model.publish({rows:[test.task(100), test.task(101)], count:2, offset:0})
+                break
+            case 21:
+                if (model.query.selected !== "100:8") return test.fail("first search match")
+                // The next refresh can reorder matches before the details arrive.
+                test.sample(42)
+                break
+            case 22:
+                if (work.selection !== 42 || test.inspector.detail?.key !== "100:8" || !test.inView(test.table, 42))
+                    return test.fail("search result moved")
                 console.log("NAV_PASS")
                 Qt.quit()
                 break

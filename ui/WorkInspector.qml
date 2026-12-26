@@ -10,6 +10,7 @@ Flickable {
     id: inspector
     required property var session
     required property bool resultsReady
+    property bool choosingRow: false
     required property real availableHeight
     signal returnToList()
     signal toggle()
@@ -38,7 +39,10 @@ Flickable {
         running: inspector.visible && inspector.resultsReady && inspector.reservedHeight > 0
         onTriggered: if (currentFrame >= 2) inspector.reservedHeight = 0
     }
-    readonly property var detail: selectedKey && session.tasks?.detail?.key === selectedKey ? session.tasks.detail : null
+    // A burst of keys can return to the original row before any new
+    // snapshot arrives. Keep the previous actions retired until it does.
+    readonly property var detail: !choosingRow && selectedKey && session.tasks?.detail?.key === selectedKey
+        ? session.tasks.detail : null
     readonly property bool listed: !!detail && detail.visible !== false
     readonly property bool backgroundGroup: !!detail?.group && !!detail?.background
     readonly property bool hasWindow: listed && !!detail?.windowPid && !detail.background

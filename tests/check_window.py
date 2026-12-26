@@ -119,17 +119,20 @@ def check(folder, log):
 
     # Give Qt a keyboard seat on this private display. The test injects
     # events into its own window while rearranging synthetic process rows.
-    shutil.copyfile(SOURCE / "tests/TaskNavigation.qml", folder / "shell.qml")
     private_runtime()
     keyboard = subprocess.Popen(["wtype", "-s", "10000"], cwd=folder, env=env, stderr=log)
     try:
-        run("/usr/bin/qs", "--no-color", "-p", folder)
+        for scene in ("TaskNavigation.qml", "TaskQueries.qml"):
+            shutil.copyfile(SOURCE / "tests" / scene, folder / "shell.qml")
+            run("/usr/bin/qs", "--no-color", "-p", folder)
     finally:
         keyboard.terminate()
         keyboard.wait(timeout=2)
     output = Path(log.name).read_bytes()
     if b"NAV_PASS" not in output or b"NAV_FAIL" in output:
         raise SystemExit("Task navigation failed.")
+    if b"QUERY_PASS" not in output or b"QUERY_FAIL" in output:
+        raise SystemExit("Task sorting or search failed.")
     if re.search(rb"TypeError|ReferenceError|Binding loop|Unable to assign", output):
         raise SystemExit("Unexpected QML diagnostics.")
 

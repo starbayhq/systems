@@ -17,23 +17,35 @@ FocusScope {
     readonly property var rows: result.rows || []
     // A periodic refresh of the same query should not take focus from its controls.
     property int displayedRevision: -1
-    // Follow an Insights jump or an explicit pick until the user scrolls away.
-    property bool followSelection: true
+    // Moving the highlight changes only the detail request. The displayed
+    // rows are still safe to navigate until a sort, filter or page change.
+    property int selectionRevision: -1
+    readonly property bool choosingRow: !resultsReady && selectionRevision === session.revision
+        && !!session.tasks && session.ready && !session.failed
+    readonly property bool canNavigate: resultsReady || choosingRow
     property var pageMove: null
+    property int topRevision: -1
+    readonly property bool turningPage: pageMove?.revision === session.revision
+    readonly property int lastRow: (turningPage ? Math.min(query.limit, count - pageMove.offset) : rows.length) - 1
     onResultChanged: {
         const changed = displayedRevision !== session.sentRevision
         displayedRevision = session.tasks ? session.sentRevision : -1
-        if (pageMove) Qt.callLater(pickPageEdge)
+        // Scrolling before the reply would flash the old page's first rows.
+        if (topRevision >= 0 && topRevision === displayedRevision) {
+            topRevision = -1
+            table.positionViewAtBeginning()
+        }
+        if (turningPage) Qt.callLater(pickPageRow, displayedRevision)
         // A task can move between collapsed groups or pages without ever
         // occupying a row in this page. Its local index stays -1 throughout.
-        else if (followSelection && query.selected
+        else if (session.followSelection && query.selected
                  && (changed || result.selectedOffset !== undefined || result.selectedParent))
             Qt.callLater(revealSelection)
     }
+    // Clearing waiting precedes publication of the new rows.
     readonly property bool resultsReady: !!session.tasks && session.sentRevision === session.revision
-        && (!session.waiting || displayedRevision === session.revision)
+        && displayedRevision === session.revision
     property int firstRequested: -1
-    // Session clears waiting just before publishing the rows for this revision.
     onResultsReadyChanged: if (resultsReady && firstRequested >= 0) Qt.callLater(pickFirst)
     readonly property int count: result.count || 0
     readonly property int offset: result.offset || 0
@@ -43,7 +55,7 @@ FocusScope {
     readonly property bool startup: query.mode === "startup"
     readonly property bool sources: startup || query.mode === "services"
     readonly property bool childrenShown: !!selected?.group && !!rows[selection + 1]?.child
-    onSelectionChanged: if (followSelection && query.selected) Qt.callLater(revealSelection)
+    onSelectionChanged: if (session.followSelection && query.selected) Qt.callLater(revealSelection)
     readonly property bool compact: width < Style.space(540)
     readonly property int gap: Style.space(4)
     readonly property int margin: Style.space(compact ? 4 : 8)
@@ -70,6 +82,7 @@ FocusScope {
 
     function requestFirst() {
         firstRequested = session.revision
+        session.flushQuery()
         pickFirst()
     }
 
@@ -87,10 +100,14 @@ FocusScope {
         if (sources) sourceView.item?.forceActiveFocus()
         else table.forceActiveFocus()
     }
+    function detachSelection() {
+        session.followSelection = false
+        pageMove = null
+    }
     function showProcess(key) {
         if (!resultsReady || inspector.confirming || session.paused || session.pausePending
                 || !/^[1-9]\d{0,9}:\d{1,20}$/.test(key)) return
-        followSelection = true
+        session.followSelection = true
         refine({mode:"processes", search:"", selected:key})
         table.forceActiveFocus()
     }
@@ -109,7 +126,6 @@ FocusScope {
         if (inspector.confirming) {
             inspector.cancel()
         } else if (filter.text.length || query.search) {
-            filter.clear()
             refine({ search: "" })
             focusRows()
         } else {
@@ -120,29 +136,34 @@ FocusScope {
 
     function refine(changes) {
         firstRequested = -1
+        pageMove = null
         inspector.cancel()
         session.change(Object.assign({ offset: 0, selected: "", expanded: "" }, changes))
-        table.positionViewAtBeginning()
+        topRevision = session.revision
     }
 
     function page(direction, selectEdge = false) {
-        const next = Math.max(0, offset + direction * query.limit)
-        if (!resultsReady || next >= count || next === offset) return
+        if (!canNavigate && !(selectEdge && turningPage)) return
+        const from = turningPage ? pageMove.offset : offset
+        const next = Math.max(0, from + direction * query.limit)
+        if (next >= count || next === from) return
         inspector.cancel()
         // Turning a page by keyboard clears the key until the edge row arrives.
         if (selectEdge) inspector.reserveSpace()
         session.change({ offset: next, selected: "" })
-        pageMove = selectEdge ? { revision: session.revision, direction, offset: next } : null
-        if (!selectEdge || direction > 0) table.positionViewAtBeginning()
+        pageMove = selectEdge ? { revision: session.revision, offset: next,
+                                  index: direction > 0 ? 0 : from - next - 1 } : null
+        if (!selectEdge || direction > 0) topRevision = session.revision
         table.forceActiveFocus()
     }
 
-    function pickPageEdge() {
+    function pickPageRow(revision) {
         const move = pageMove
+        if (!move || revision !== move.revision) return
         pageMove = null
-        if (!move || !table.activeFocus || !resultsReady || move.revision !== displayedRevision
+        if (!table.activeFocus || !resultsReady || revision !== displayedRevision
             || offset !== move.offset || query.selected) return
-        pick(move.direction > 0 ? 0 : rows.length - 1, false)
+        pick(move.index, false)
     }
 
     function returnToGroup() {
@@ -151,27 +172,30 @@ FocusScope {
         if (index >= 0) pick(index, false)
         else if (result.parent?.key === query.expanded) {
             inspector.cancel()
-            followSelection = true
+            session.followSelection = true
             session.change({ offset: result.parentOffset, selected: query.expanded })
         }
     }
 
     function pick(index, toggle) {
         const row = rows[index]
-        if (!resultsReady || !row) return
+        if (!row || !canNavigate || (toggle && !resultsReady)) return
         if (table.flicking) table.cancelFlick()
         inspector.cancel()
         table.forceActiveFocus()
-        followSelection = true
+        session.followSelection = true
         const changes = { selected: row.key }
         if (toggle && row.group)
             changes.expanded = query.expanded === row.key ? "" : row.key
-        if (toggle || row.key !== query.selected) session.change(changes)
+        if (toggle || row.key !== query.selected) {
+            session.change(changes)
+            if (!toggle) selectionRevision = session.revision
+        }
         table.positionViewAtIndex(index, ListView.Contain)
     }
 
     function revealSelection() {
-        if (!resultsReady || !followSelection || table.moving || !query.selected) return
+        if (!resultsReady || !session.followSelection || table.moving || !query.selected) return
         // A confirmation moves focus to Cancel. Keep its row in sight on
         // resize, without taking focus back or paging to a different result.
         if (!table.focus && !(inspector.confirming && selection >= 0)) return
@@ -189,20 +213,28 @@ FocusScope {
         table.positionViewAtIndex(selection, ListView.Contain)
     }
 
+    function highlight(index) {
+        // Accumulate navigation while the requested page is loading. Resolve
+        // the row's identity only after that exact page has been published.
+        if (turningPage) pageMove.index = index
+        else pick(index, false)
+    }
+
     function move(step, byScreen = false) {
-        if (!resultsReady || !rows.length || !table.height) return
+        if ((!canNavigate && !turningPage) || lastRow < 0 || !table.height) return
         // After a manual scroll the inspector still describes the last pick.
         // Start at the visible edge instead of jumping back to that task.
-        if (!table.selectionVisible) {
-            const fromEnd = byScreen ? step > 0 : step < 0 && !followSelection
+        if (!turningPage && !table.selectionVisible) {
+            const fromEnd = byScreen ? step > 0 : step < 0 && !session.followSelection
             const edge = fromEnd ? table.lastFull : table.firstFull
-            return pick(Math.max(0, Math.min(rows.length - 1, edge)), false)
+            return pick(Math.max(0, Math.min(lastRow, edge)), false)
         }
         // Page keys move through the visible list even when there are fewer
         // than 50 matches. Cross the data page only after reaching its edge.
-        if (selection + step < 0 || selection + step >= rows.length) return page(step, true)
+        const from = turningPage ? pageMove.index : selection
+        if (from + step < 0 || from + step > lastRow) return page(step, true)
         const stride = byScreen ? Math.max(1, Math.floor(table.height / rowHeight) - 1) : 1
-        pick(Math.max(0, Math.min(rows.length - 1, selection + step * stride)), false)
+        highlight(Math.max(0, Math.min(lastRow, from + step * stride)))
     }
 
     Keys.onPressed: function(event) {
@@ -334,9 +366,13 @@ FocusScope {
             return root.strings.t("work." + field)
         }
         function sort() {
-            if (!sortable) return
+            if (!sortable || !visible || !enabled) return
+            // Keep the inspector's task, but stay at the top of the new order
+            // when the rows refresh or focus returns to the list.
+            root.detachSelection()
+            if (table.flicking) table.cancelFlick()
             root.refine({ sort: field, selected: root.query.selected, expanded: root.query.expanded,
-                                        asc: current ? !root.query.asc : field === "name" || field === "pid" })
+                          asc: current ? !root.query.asc : field === "name" || field === "pid" })
         }
 
         height: root.rowHeight
@@ -443,10 +479,12 @@ FocusScope {
         readonly property int lastFull: Math.floor((contentY - originY + height) / root.rowHeight) - 1
         readonly property bool selectionVisible: root.selection >= 0
             && root.selection >= firstFull && root.selection <= lastFull
-        onMovementStarted: root.followSelection = false
-        onActiveFocusChanged: if (activeFocus && root.followSelection && root.query.selected)
-            Qt.callLater(root.revealSelection)
-        onHeightChanged: if (visible && root.followSelection && root.query.selected)
+        onMovementStarted: root.detachSelection()
+        onActiveFocusChanged: {
+            if (!activeFocus) root.pageMove = null
+            else if (root.session.followSelection && root.query.selected) Qt.callLater(root.revealSelection)
+        }
+        onHeightChanged: if (visible && root.session.followSelection && root.query.selected)
             Qt.callLater(root.revealSelection)
         // Numeric model preserves scroll position and delegates across samples.
         model: root.rows.length
@@ -458,8 +496,8 @@ FocusScope {
             const key = Util.readingKey(event)
             const row = table.selectionVisible ? root.selected : null
             if (key === Qt.Key_Down || key === Qt.Key_Up) root.move(key === Qt.Key_Down ? 1 : -1)
-            else if (key === Qt.Key_Home) root.pick(0, false)
-            else if (key === Qt.Key_End) root.pick(root.rows.length - 1, false)
+            else if (key === Qt.Key_Home) root.highlight(0)
+            else if (key === Qt.Key_End) root.highlight(root.lastRow)
             else if (key === Qt.Key_PageDown || key === Qt.Key_PageUp) root.move(key === Qt.Key_PageDown ? 1 : -1, true)
             else if (key === Qt.Key_Left && (row?.child || (!root.query.selected && root.result.parent))) root.returnToGroup()
             else if (row?.group && (key === Qt.Key_Left || key === Qt.Key_Right)) {
@@ -467,7 +505,7 @@ FocusScope {
                 if ((key === Qt.Key_Right) !== expanded) root.pick(root.selection, true)
                 else if (expanded) root.move(1)
             } else if (key === Qt.Key_Return || key === Qt.Key_Enter || key === Qt.Key_Space) {
-                if (!root.resultsReady || event.isAutoRepeat) {
+                if (!root.resultsReady || root.turningPage || event.isAutoRepeat) {
                     event.accepted = true
                     return
                 }
@@ -484,7 +522,7 @@ FocusScope {
         Controls.ScrollBar.vertical: Controls.ScrollBar {
             policy: table.contentHeight > table.height ? Controls.ScrollBar.AlwaysOn : Controls.ScrollBar.AlwaysOff
             width: root.gap
-            onPressedChanged: if (pressed) root.followSelection = false
+            onPressedChanged: if (pressed) root.detachSelection()
             padding: 0
             background: Item {}
             contentItem: Rectangle { color: Util.alpha(root.ink, 0.38) }
@@ -613,7 +651,7 @@ FocusScope {
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onPressed: mouse => {
-                    root.followSelection = false
+                    root.detachSelection()
                     pressedKey = lineItem.itemRow.key
                     pressedWindow = lineItem.itemRow.windowPid
                     pressedArrow = overArrow(mouse.x)
@@ -654,11 +692,12 @@ FocusScope {
         availableHeight: pager.y - header.y - header.height - root.rowHeight * (confirming ? 1 : 2)
         session: root.session
         resultsReady: root.resultsReady
+        choosingRow: root.choosingRow
         onReturnToList: table.forceActiveFocus()
         onToggle: root.pick(root.selection, true)
         onShowRelated: key => root.showProcess(key)
         onShowOwner: key => {
-            root.followSelection = true
+            root.session.followSelection = true
             root.session.change({expanded:root.query.selected, selected:key})
             table.forceActiveFocus()
         }

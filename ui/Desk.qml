@@ -88,6 +88,7 @@ FocusScope {
         else focusPage()
     }
     function showBy(field, scope="", name="", selectedKey="") {
+        engine.followSelection = true
         engine.change({search:"", mode:scope || selectedKey ? "processes" : "apps", selected:selectedKey, expanded:"", offset:0, sort:field,
                        asc:false, mine:!!scope, scope, scopeName:name})
         go("tasks", !!scope)

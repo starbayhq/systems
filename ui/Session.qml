@@ -82,6 +82,9 @@ Item {
     property var historyChange: null
     readonly property bool canPause: !failed && meters.length > 0 && !pausePending && !historyChange && !trendChange && !driveAction
     property string notice: ""
+    // Sorting or scrolling detaches the selection. Retain that choice when
+    // the user leaves Tasks and the list is recreated in this session.
+    property bool followSelection: true
     property var query: ({search:"", mode:"apps", mine:false, sort:"cpu",
                           asc:false, selected:"", expanded:"", offset:0, limit:50, scope:"", scopeName:""})
 
@@ -168,11 +171,17 @@ Item {
                 dispatch("tick")
                 return
             }
-            // Only actual filter typing needs a debounce. A navigation
-            // request can clear the filter and select an exact task at once.
-            edit.interval = "search" in patch && !patch.mode && !patch.selected ? 95 : 0
+            const filtering = "search" in patch && !patch.mode && !patch.selected
+            if (filtering && !patch.search) return flushQuery()
+            edit.interval = filtering ? 95 : 0
             edit.restart()
         }
+    }
+    function flushQuery() {
+        // A tick may already include this edit. If an older request is in
+        // flight, receive() sends the latest revision once the timer is stopped.
+        edit.stop()
+        if (!waiting && revision !== sentRevision) dispatch("view")
     }
     function endTask(key, force) {
         if (waiting || paused || !listing || !key || revision !== sentRevision || query.selected !== key
@@ -464,7 +473,7 @@ Item {
         onDue: model.checkpoint()
     }
     Timer { id: tick; onTriggered: model.dispatch("tick") }
-    Timer { id: edit; onTriggered: model.dispatch("view") }
+    Timer { id: edit; onTriggered: model.flushQuery() }
     Timer { id: deadline; interval: 6000; onTriggered: model.fault() }
     Timer { id: clearNotice; interval: 7500; onTriggered: model.notice = "" }
     Process {
