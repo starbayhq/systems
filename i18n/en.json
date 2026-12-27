@@ -4,6 +4,7 @@
   "atTime": "Top measured process · %1 · %2",
   "noLeader": "No process usage was measured at this point.",
   "barTip": "Systems %1 · Right-click to see running apps",
+  "version.build": "%1 · Build %2",
   "overview": "Overview",
   "tasks": "Tasks",
   "openTasks": "Manage tasks",

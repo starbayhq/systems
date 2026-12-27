@@ -296,8 +296,12 @@ FocusScope {
                 Layout.columnSpan: settingsRow.stacked ? 2 : 1
                 spacing: desk.gap
                 Ink {
+                    objectName: "runningVersion"
                     Layout.fillWidth: true
-                    text: desk.strings.t("title") + " " + Product.release
+                    Layout.minimumWidth: 0
+                    text: desk.strings.t("title") + " " + Product.version(desk.strings)
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 2
                     horizontalAlignment: settingsRow.stacked ? Text.AlignLeft : Text.AlignRight
                     font.pixelSize: C.Style.font.bodySmall
                     opacity: .78

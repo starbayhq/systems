@@ -21,6 +21,17 @@ ShellRoot {
     property bool dismissed: false
     property int windowRequests: 0
 
+    function versionLabels(words) {
+        const base = "file:///test/build-" + Product.release + "-"
+        const tag = "abcdef0123456789"
+        const label = words.t("version.build").arg(Product.release).arg("abcdef01")
+        return Product.version(words, base + tag + "/monitor.py") === label
+            && Product.version(words, base + tag + "-123456789abc/monitor.py") === label
+            && Product.version(words, base + tag + "-123456789abcdef0/monitor.py") === label
+            && Product.version(words, base + "<b>other</b>/monitor.py") === Product.release
+            && Product.version(words, base + tag + "/other/monitor.py") === Product.release
+    }
+
     QtObject {
         id: host
         property bool sessionLocked: false
@@ -742,7 +753,8 @@ ShellRoot {
                 if (!desk.tuning) { desk.toggleOptions(); return }
                 // DesktopEntries loads asynchronously on first use.
                 if (!desk.windowAvailable) return
-                if (panel.moduleName !== "starbay.systems" || !test.findVisible(desk, item => item.objectName === "openWindow")
+                if (panel.moduleName !== "starbay.systems" || !test.versionLabels(desk.strings)
+                    || !test.findVisible(desk, item => item.objectName === "openWindow")
                     || !test.findVisible(desk, item => item.text === "Systems " + Product.release)) return test.finish(false)
                 desk.back()
                 if (desk.tuning || desk.page !== "detail") return test.finish(false)

@@ -68,7 +68,7 @@ Ui.BarWidget {
         id: knob
         anchors.fill: parent
         bar: host.bar
-        tooltipText: words.t("barTip").arg(Product.release)
+        tooltipText: words.t("barTip").arg(Product.version(words))
         iconComponent: Local.SignalIcon {
             ink: knob.foreground
             displaySize: knob.visualIconSize

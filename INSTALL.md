@@ -44,7 +44,19 @@ Use the same command for a first install or an update.
 /usr/bin/python3 -IBS tools/desktop.py "$PWD/starbay.systems"
 ```
 
-Type **Systems** in Hatchway or the Omarchy launcher. If a previous window is open, press **Ctrl+Q** in that window and reopen it after updating. Launching again focuses an existing window.
+Type **Systems** in Hatchway or the Omarchy launcher. If a previous window is open, press **Ctrl+Q** in that window and reopen it after updating. Launching again focuses an existing window. Use **Ctrl+,** to see its version and eight-character build ID. Compare that ID with the bar tooltip to check that both views use the same package.
+
+### Recover a previous desktop build
+
+An update keeps the current and previous builds. It also keeps older copies still in use, referenced by another local launcher, modified or unverifiable. Add `--keep-all` before the package path to skip cleanup on an update.
+
+To switch the launcher and icon back, run the following command. Reopen the app to see the change. A second rollback switches back again when both builds are intact. This leaves the bar widget, settings and usage history alone.
+
+```sh
+/usr/bin/python3 -IBS tools/desktop.py --rollback
+```
+
+Use `/usr/bin/python3 -IBS tools/desktop.py --dry-run` to preview which desktop builds would be removed. Replace `--dry-run` with `--cleanup` to remove them. Cleanup needs two verified builds and access to running process information. It skips cleanup if it can’t confirm what to keep.
 
 ## Stop using Systems
 

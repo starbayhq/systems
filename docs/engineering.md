@@ -124,7 +124,9 @@ For a local update, run `/usr/bin/python3 -IBS tools/package.py /absolute/new/pa
 
 To install or update the desktop application, run `/usr/bin/python3 -IBS tools/desktop.py /absolute/new/path/starbay.systems` against the validated package. This writes the launcher in `$XDG_DATA_HOME/applications`, its SVG in `icons/hicolor/scalable/apps` and a versioned copy in `starbay/systems` under the same data directory (normally `~/.local/share`). The app uses the installed Omarchy Ui and Commons modules. It can run independently of the bar plugin and the checkout. Close any previous window and reopen Systems to use the new build.
 
-The package checks the desktop ID and version in [Product.js](../ui/Product.js) against the manifest. Both interfaces display the running version in their options. The bar offers **Open window** when Quickshell can find the visible desktop entry. It runs the same desktop launcher as Hatchway.
+The package checks the desktop ID and version in [Product.js](../ui/Product.js) against the manifest. Options shows the running version and the first eight characters of the package fingerprint, taken from the loaded helper path. A checkout without a packaged path shows just the version. The bar offers **Open window** when Quickshell can find the visible desktop entry. It runs the same desktop launcher as Hatchway.
+
+The [desktop installer](../tools/desktop.py) records the previous build in the same launcher as the current one. Reinstalling the same build preserves that choice. Cleanup verifies the package and shell fingerprints, checks local launchers and running commands for references and rechecks before removing a build. It never needs network or resource history. See [desktop recovery](../INSTALL.md#recover-a-previous-desktop-build) for preview, cleanup and rollback commands.
 
 Run these commands at the repository root with Omarchy installed and the Deck checkout alongside this directory.
 

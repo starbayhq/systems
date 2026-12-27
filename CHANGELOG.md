@@ -1,5 +1,11 @@
 # Systems for Deck
 
+## Unreleased
+
+- Hidden desktop windows suspend live scans. Returning keeps recent readings and shows a gap in the graph for the time away. A manual pause survives workspace changes.
+- Network history explains bytes counted across midnight. Focus a marked day or month to see the exact amounts.
+- Options shows the running build. Desktop updates keep a [rollback option](INSTALL.md#recover-a-previous-desktop-build) and clean up verified older builds.
+
 ## 0.2.0 · 26 December 2026
 
 Systems brings the new health, history, app bandwidth, drive and task views together in both the bar and standalone app. Open **Overview** for a quick check, **Tasks** to investigate an app or service, and **Insights** for recent delays and details about your computer.

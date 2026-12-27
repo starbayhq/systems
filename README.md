@@ -19,7 +19,7 @@
 
 [Install Systems 0.2.0](INSTALL.md) on Omarchy. Open Hatchway or the Omarchy launcher and type **Systems**. You can also search for **system monitor**, **activity monitor** or **task manager**. Click the wave in the bar for Overview or right-click it for Tasks.
 
-Choose **Open window** in the panel or press **Ctrl+O** to open or focus the desktop app. The two views have their own live graphs and selections. They share saved network totals and optional resource history. Open **···** to see the running version. Both views follow your shell theme.
+Choose **Open window** in the panel or press **Ctrl+O** to open or focus the desktop app. The two views have their own live graphs and selections. They share saved network totals and optional resource history. Open **···** or press **Ctrl+,** to see the version and build running in each view. Both views follow your shell theme.
 
 [![Systems showing processor activity, a measured delay and a suggestion for investigating it](docs/screenshots/overview.png)](docs/tour.md)
 
