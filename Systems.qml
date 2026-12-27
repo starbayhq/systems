@@ -66,6 +66,8 @@ Ui.BarWidget {
         Component.onCompleted: request()
     }
     Local.CheckpointTimer {
+        enabled: checkpoint.eligible
+        locked: host.locked
         onDue: checkpoint.request()
     }
     Ui.BarIconButton {

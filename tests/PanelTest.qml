@@ -69,7 +69,38 @@ ShellRoot {
             }
         }
     }
-    Local.CheckpointTimer { id: schedule; enabled: false }
+    Local.CheckpointTimer {
+        id: schedule
+        enabled: false
+        property int saves: 0
+        onDue: ++saves
+    }
+    function checkSleepSchedule(near) {
+        schedule.enabled = true
+        const before = near - 229000
+        schedule.plan(before)
+        schedule.elapsed(before + 30000)
+        if (schedule.saves || schedule.dueAt !== near) return false
+        // Wake shortly before a month boundary. The timer would otherwise
+        // wait until the next day and miss the last pre-midnight reading.
+        schedule.elapsed(near - 29000)
+        if (schedule.saves !== 1 || schedule.dueAt !== near) return false
+        schedule.elapsed(near)
+        if (schedule.saves !== 2 || schedule.dueAt !== near + 1250) return false
+        schedule.elapsed(near + 1250)
+        if (schedule.saves !== 3 || schedule.dueAt !== near + 301250) return false
+        // A clock correction backwards must not strand the next deadline.
+        schedule.elapsed(before)
+        if (schedule.saves !== 4 || schedule.dueAt !== near) return false
+        schedule.locked = true
+        if (schedule.saves !== 5 || schedule.interval > 5000) return false
+        schedule.reconnect.restart()
+        schedule.locked = false
+        if (schedule.saves !== 6 || schedule.reconnect.running) return false
+        schedule.enabled = false
+        schedule.elapsed(near + 1250)
+        return !schedule.running && schedule.saves === 6
+    }
     property var firstSessionWords
     property int overviewHeight: 0
 
@@ -253,8 +284,9 @@ ShellRoot {
         if (!next[next.length - 1].afterGap || next[next.length - 2].at !== 300.5
             || next[next.length - 1].values.memory !== 75) return false
         packet.at = 613
-        session.record(packet, true)
-        return session.points.length === 1 && session.points[0].at === 613
+        packet.afterGap = true
+        session.record(packet)
+        return session.points.length === 1 && session.points[0].at === 613 && session.points[0].afterGap
     }
 
     function checkPollIntervals(session) {
@@ -912,7 +944,8 @@ ShellRoot {
                 const near = new Date(2026, 11, 31, 23, 59, 59).getTime()
                 if (schedule.running || schedule.delay(near - 600000) !== 300000
                         || schedule.delay(near - 3000) !== 3000 || schedule.delay(near) !== 1250
-                        || schedule.delay(near + 1001) !== 300000) return test.finish(false)
+                        || schedule.delay(near + 1001) !== 300000
+                        || !test.checkSleepSchedule(near)) return test.finish(false)
                 test.firstPoint = session.points[0].at
                 break
             case 49:

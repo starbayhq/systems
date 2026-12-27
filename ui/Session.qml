@@ -253,6 +253,7 @@ Item {
         if (!waiting && trendChange?.ticket === 0) applyTrendChange()
     }
     function record(packet, afterGap = false) {
+        afterGap = afterGap || packet.afterGap === true
         health = packet.health || null
         uptime = packet.uptime
         const resource = packet.trends
@@ -435,7 +436,7 @@ Item {
                 return
             }
             const poll = sentOp !== "view"
-            const restarted = sentOp === "restart"
+            const restarted = sentOp === "restart" || packet.afterGap === true
             if (poll && !paused && !fresh) record(packet, restarted && resumePending)
             if (refreshingDrive && refreshTicket === packet.seq) refreshingDrive = null
             if (packet.jobs && listing && !fresh) {
