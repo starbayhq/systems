@@ -79,6 +79,15 @@ Ui.BarWidget {
         }
         onPressed: button => button === Qt.RightButton ? host.show("tasks") : host.togglePanel()
     }
+    // A page switch changes width and height together. Growing just the
+    // height would clip the new footer, including the next navigation target.
+    // Restore KeyboardPanel's normal growth for late readings and notices.
+    Binding {
+        target: popup
+        property: "heightLive"
+        when: host.desk?.changingPage ?? false
+        value: false
+    }
     Ui.KeyboardPanel {
         id: popup
         padding: 0

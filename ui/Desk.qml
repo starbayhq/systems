@@ -21,6 +21,7 @@ FocusScope {
     property string returnTo: "overview"
     property bool returnToReport: false
     property bool tuning: false
+    property bool changingPage: false
     // A short tile cannot fit settings, task filters and the inspector together.
     // Keep the current page loaded underneath so selection and scroll position survive.
     readonly property bool optionsPage: tuning && standalone && !engine.failed
@@ -39,11 +40,13 @@ FocusScope {
     readonly property string uptime: engine.uptime == null ? "" : strings.t("uptime").arg(Units.pretty(engine.uptime, "s"))
     signal dismiss()
     signal openWindow()
-    readonly property bool reservingRows: initialRows > 0 && !engine.failed && !engine.meters.length
+    // Meters arrive before the list has a count. Keep the reservation until
+    // the list can supply its actual height, even on a warm reopen.
+    readonly property bool reservingRows: initialRows > 0 && !engine.failed && !rail.count
     implicitHeight: summary ? header.implicitHeight + actions.implicitHeight + 1
                      + (reservingRows ? initialRows * rail.preferredRowSize : rail.implicitHeight)
                      + (reservingRows || status.visible ? status.implicitHeight + gap : 0)
-                     + settingsRow.implicitHeight * (tuning ? 1 : 0) + gap * (tuning ? 5 : 4)
+                     + (tuning ? settingsRow.implicitHeight : 0) + gap * (tuning ? 5 : 4)
                    : C.Style.space(634)
     focus: true
 
@@ -62,10 +65,12 @@ FocusScope {
             if (engine.query.scope && !scoped)
                 engine.change({scope:"", scopeName:"", selected:"", offset:0, mine:false})
         }
+        changingPage = where !== page
         tuning = false
         page = where
         if (where === "overview" || where === "insights") returnToReport = false
         if (where === "overview") selected = ""
+        changingPage = false
         focusPage()
     }
     function focusPage() {
@@ -271,7 +276,9 @@ FocusScope {
                 id: refreshOptions
                 Layout.alignment: Qt.AlignRight
                 fontFamily: C.Style.font.menuFamily
-                options: [1000, 2000, 5000].map(ms => ({value:ms, label:Units.pretty(ms / 1000, "s")}))
+                // Avoid building both groups of buttons on every panel open.
+                options: !desk.tuning ? [] : [1000, 2000, 5000].map(ms =>
+                    ({value:ms, label:Units.pretty(ms / 1000, "s")}))
                 value: String(engine.intervalMs)
                 foreground: C.Color.menu.text
                 accent: desk.accent
@@ -285,7 +292,7 @@ FocusScope {
             Ui.ButtonGroup {
                 Layout.alignment: Qt.AlignRight
                 fontFamily: C.Style.font.menuFamily
-                options: [30, 60, 300].map(s => ({value:s, label:Units.pretty(s, "s")}))
+                options: !desk.tuning ? [] : [30, 60, 300].map(s => ({value:s, label:Units.pretty(s, "s")}))
                 value: String(engine.span)
                 foreground: C.Color.menu.text
                 accent: desk.accent
