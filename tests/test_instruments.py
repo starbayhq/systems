@@ -410,6 +410,26 @@ class InstrumentsTest(unittest.TestCase):
             self.assertEqual(name.call_count, 1)
 
     @patch("engine.video.CDLL")
+    def test_pausing_releases_handles_without_advancing_live_counters(self, loader):
+        driver = loader.return_value = Driver()
+        card = "0000:05:00.0"
+        self.gpu(card, "0x10de", "nvidia")
+        self.write("proc/net/dev", "eth0: 100 0 0 0 0 0 0 0 200")
+        self.sample(1, detail="gpu:" + card)
+        network, volumes = self.monitor.network, self.monitor.volumes
+        self.assertEqual(driver.closed, 0)
+        for _ in range(2):
+            self.monitor.release_handles()
+        self.assertEqual(driver.closed, 1)
+        self.assertIsNone(volumes._watch)
+        self.assertIsNone(self.monitor.gpu_apps("gpu:" + card, 1))
+        self.assertIs(self.monitor.network, network)
+        self.assertEqual(network.totals, {"eth0": (100, 200)})
+        self.assertFalse(self.monitor.drive_health._stop.is_set())
+        self.assertIn("gpu:" + card, self.sample(2))
+        self.assertTrue(self.monitor._nvidia.active)
+
+    @patch("engine.video.CDLL")
     def test_resume_releases_driver_and_resets_rates_but_keeps_drive_worker(self, loader):
         driver = loader.return_value = Driver()
         self.gpu("0000:05:00.0", "0x10de", "nvidia")

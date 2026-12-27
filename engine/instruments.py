@@ -319,24 +319,25 @@ class Instruments:
 
     def reset(self):
         """Reset live rate baselines on resume, retaining passive drive reports."""
-        self._nvidia.close()
+        self.release_handles()
         self._last = None
         self._ticks, self._disk, self._net = {}, {}, {}
         self._refresh = None
         self._names = {}
-        self._selected_gpu = None
         self.storage = None
+        self.network = Network(self.proc, self.sys)
+
+    def release_handles(self):
+        """A frozen page needs neither a driver session nor a mount watcher."""
+        self._selected_gpu = None
+        self._nvidia.close()
         # A slow filesystem may still hold the single scan slot. Discard
         # results from the old workspace without starting a second scan.
         if self.volumes is not None:
             self.volumes.reset()
-        self.network = Network(self.proc, self.sys)
 
     def close(self):
-        self._selected_gpu = None
-        self._nvidia.close()
-        if self.volumes is not None:
-            self.volumes.reset()
+        self.release_handles()
         if self.drive_health is not None:
             self.drive_health.close()
 

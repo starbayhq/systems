@@ -129,8 +129,10 @@ class Panel:
                 self.reset_live()
                 return {"seq": seq, "suspended": True}
             self.app_network = None
-            if operation == "checkpoint" and self.work is not None:
-                self.work.release_readers()
+            if operation == "checkpoint":
+                self.devices.release_handles()
+                if self.work is not None:
+                    self.work.release_readers()
             # A manual pause keeps the snapshot for browsing. A hidden
             # window will request fresh rows before accepting task actions.
             if operation == "background":

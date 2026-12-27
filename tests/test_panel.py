@@ -374,6 +374,8 @@ print(" ".join(sorted(sys.modules)))
         self.work.poll.assert_called_once()
         self.work.clear.assert_not_called()
         self.work.release_readers.assert_called_once()
+        self.devices.release_handles.assert_called_once()
+        self.devices.reset.assert_not_called()
         self.assertEqual(self.panel.selected, "11:22")
         self.assertIn("jobs", self.panel.reply(dict(seq=3, op="view", query={})))
 
