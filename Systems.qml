@@ -20,6 +20,7 @@ Ui.BarWidget {
     readonly property bool opened: requested && !locked
     readonly property var desk: opened ? mount.item : null
     property string reopen: ""
+    property string pendingNotice: ""
 
     function show(view) {
         if (locked) return
@@ -32,6 +33,10 @@ Ui.BarWidget {
             mount.active = false
             entry = view
             mount.active = true
+            if (pendingNotice) {
+                mount.item.session.announce(pendingNotice)
+                pendingNotice = ""
+            }
             requested = true
         }
     }
@@ -119,6 +124,7 @@ Ui.BarWidget {
                 strings: words
                 driveWorker: driveJob
                 windowAvailable: host.hasWindowLauncher()
+                session.onDeferredNotice: key => host.pendingNotice = key
                 session.onDrainingChanged: if (!session.draining) {
                     if (host.reopen) host.show(host.reopen)
                     else host.unload()

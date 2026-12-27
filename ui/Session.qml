@@ -97,6 +97,7 @@ Item {
                           asc:false, selected:"", expanded:"", offset:0, limit:50, scope:"", scopeName:""})
 
     signal dismiss()
+    signal deferredNotice(string key)
     // Fired only after the returned snapshot has replaced the previous one.
     // A confirmation can now recheck its exact target before sending a request.
     signal replyProcessed(string effect)
@@ -164,6 +165,12 @@ Item {
         announce("missing")
     }
     function announce(key) {
+        // Keep the outgoing panel frozen. Only a recording error belongs
+        // to the next session, never a task result or a reading.
+        if (draining) {
+            if (["traffic.settingFailed", "trends.failed", "trends.changed"].includes(key)) deferredNotice(key)
+            return
+        }
         notice = key
         clearNotice.restart()
     }
@@ -206,18 +213,19 @@ Item {
     function saveHistory(enabled) {
         if (!ready || historyChange || paused || pausePending || detailKey !== "network") return
         const network = meters.find(m => m.kind === "network")
-        historyChange = {key:"network", enabled, recordingRevision:network?.recordingRevision, ticket:0}
+        if (typeof network?.recording !== "boolean" || network.historyReadOnly) return
+        historyChange = {key:"network", enabled, recordingRevision:network.recordingRevision, ticket:0}
         if (!waiting) applyHistoryChange()
     }
     function currentSetting(request) {
-        return !listing && !inspecting && !paused && (!fresh || resumePending)
+        return !request.expired && !listing && !inspecting && !paused && (!fresh || resumePending)
             && detailKey === request.key && (!request.span || trendSpan === request.span)
     }
     function applyHistoryChange() {
         const request = historyChange
         if (request.enabled !== false && !currentSetting(request)) {
             historyChange = null
-            if (!draining) announce("traffic.settingFailed")
+            announce("traffic.settingFailed")
             return
         }
         sendSetting(request, {recordHistory:request.enabled, recordingRevision:request.recordingRevision})
@@ -231,7 +239,7 @@ Item {
         const request = trendChange
         if (request.change.recordTrends !== false && !currentSetting(request)) {
             trendChange = null
-            if (!draining) announce("trends.failed")
+            announce("trends.failed")
             return
         }
         sendSetting(request, Object.assign({trendRevision:request.revision}, request.change))
@@ -406,6 +414,14 @@ Item {
         try {
             const packet = JSON.parse(line)
             if (packet.error || packet.seq !== serial) return fault()
+            if (packet.afterGap === true) {
+                // Invalidate confirmations before publishing even an identical
+                // target. Only queued opt-outs may still use the old consent.
+                resumePending = true
+                if (historyChange?.ticket === 0) historyChange.expired = true
+                if (trendChange?.ticket === 0) trendChange.expired = true
+            }
+            if (packet.effect) announce(packet.effect)
             if (draining) {
                 advanceSettings(packet.seq)
                 if (!waiting) retire()
@@ -413,21 +429,17 @@ Item {
             }
             if (sentOp === "suspend" || sentOp === "checkpoint" || sentOp === "background") {
                 if (sentOp === "suspend" ? packet.suspended !== true : packet.checkpoint !== true) return fault()
-                // A manual resume can queue a change behind its checkpoint.
-                // If hidden again, there is no live poll to drain that queue.
-                if (background) advanceSettings(packet.seq)
-                if (waiting) return
                 if (!paused && !background) dispatch("tick")
                 else if (checkpointPending) checkpoint()
                 else if (paused && listing && revision !== sentRevision && !edit.running) dispatch("view")
                 return
             }
-            if (packet.effect) announce(packet.effect)
             const setting = historyChange?.ticket === packet.seq ? historyChange
                 : trendChange?.ticket === packet.seq ? trendChange : null
             if (setting && (!setting.live || !currentSetting(setting))) {
                 // A settings-only reply cannot replace the current page's
-                // readings or complete a pending restart.
+                // readings. Carry any gap forward to its next live sample.
+                if (packet.afterGap === true) fresh = true
                 advanceSettings(packet.seq)
                 if (!waiting) {
                     if (background) suspend()
@@ -473,6 +485,7 @@ Item {
         } catch (_) { fault() }
     }
     function fault() {
+        if (draining) deferredNotice("failure")
         parked = false
         failed = true
         networkAppsEnabled = false
@@ -567,6 +580,9 @@ Item {
         // A workspace switch keeps recent observations. Explicit Resume
         // starts over, as the user may have been inspecting a frozen view.
         if (!resumePending) {
+            // The pause checkpoint yielded the history writer. Wait for the
+            // restart reply to tell us which view can change recording.
+            resumePending = true
             points = []
             incidents = []
             insights = null

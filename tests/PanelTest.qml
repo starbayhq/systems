@@ -289,6 +289,23 @@ ShellRoot {
         return session.points.length === 1 && session.points[0].at === 613 && session.points[0].afterGap
     }
 
+    // Return the same targets and recording revision after sleep. The gap
+    // itself must invalidate prompts before the new readings are bound.
+    function checkGap(session) {
+        let metersGuarded = false, tasksGuarded = !session.listing
+        function observeMeters() { metersGuarded = session.pausePending }
+        function observeTasks() { tasksGuarded = session.pausePending }
+        session.metersChanged.connect(observeMeters)
+        session.tasksChanged.connect(observeTasks)
+        session.sentOp = "tick"
+        session.receive(JSON.stringify({seq:session.serial, afterGap:true, meters:session.meters, jobs:session.tasks,
+            at:session.points[session.points.length - 1].at + 1, uptime:session.uptime,
+            trends:session.trends, health:session.health}))
+        session.metersChanged.disconnect(observeMeters)
+        session.tasksChanged.disconnect(observeTasks)
+        return metersGuarded && tasksGuarded && !session.pausePending && !session.failed
+    }
+
     function checkPollIntervals(session) {
         session.intervalMs = 5000
         const jobs = {jobs:{rows:[{pid:731, cpu:null}]}}
@@ -911,6 +928,9 @@ ShellRoot {
                 if (test.storageItem(desk, "prompt") || session.driveAction || desk.channel !== "disk")
                     return test.finish(false)
                 mount.clicked()
+                if (!test.checkGap(session) || test.storageItem(desk, "confirm") || session.driveAction)
+                    return test.finish(false)
+                test.storageItem(desk, "mount-sdb2").clicked()
                 const old = session.meters
                 session.meters = old.map(m => m.kind === "disk"
                     ? Object.assign({}, m, {devices:m.devices.filter(d => d.name !== "sdb")}) : m)
@@ -986,6 +1006,13 @@ ShellRoot {
                 desk.back()
                 if (!session.trends.recording || !session.trendSpan || !test.press(desk, "trends.clear"))
                     return test.finish(false)
+                if (!test.checkGap(session) || test.label(desk, "trends.confirm")) return test.finish(false)
+                // Even an erase already queued behind the interrupted poll
+                // needs a new confirmation. The next explicit one can run.
+                session.waiting = true
+                session.setTrends({clearTrends:true})
+                if (session.trendChange?.ticket !== 0 || !test.checkGap(session) || session.trendChange
+                    || session.notice !== "trends.failed" || !test.press(desk, "trends.clear")) return test.finish(false)
                 break
             case 55:
                 if (!test.confirmAfterScroll(desk, test.label(desk, "trends.erase"))) return test.finish(false)
@@ -1226,7 +1253,7 @@ ShellRoot {
                 break
             case 83: {
                 if (!session?.tasks || session.waiting) return
-                if (!test.checkPollIntervals(session)) return test.finish(false)
+                if (!test.checkGap(session) || !test.checkPollIntervals(session)) return test.finish(false)
                 const popup = desk.QsWindow.window
                 if (!fade.checkClose(desk, () => popup.close())) return test.finish(false)
                 fade.popup = null
@@ -1287,9 +1314,13 @@ ShellRoot {
             case 91:
                 if (!session?.meters.length || session.waiting) return
                 if (session.trends?.recording !== false || network?.recording !== false) return test.finish(false)
+                desk.inspect("network")
+                session.waiting = true
+                session.saveHistory(true)
+                if (session.historyChange?.ticket !== 0 || !test.checkGap(session) || session.historyChange
+                    || session.notice !== "traffic.settingFailed") return test.finish(false)
                 // Neither a different page nor a different range can
                 // authorize a queued opt-in during teardown.
-                desk.inspect("network")
                 session.dispatch("tick")
                 session.saveHistory(true)
                 desk.inspect("memory")
@@ -1349,20 +1380,27 @@ ShellRoot {
                 if (!network.recording) return test.finish(false)
                 session.togglePause()
                 session.togglePause()
-                if (!session.waiting || session.sentOp !== "checkpoint" || !session.fresh) return test.finish(false)
+                if (!session.waiting || session.sentOp !== "checkpoint" || !session.fresh || !session.pausePending
+                    || test.label(desk, "traffic.save")?.enabled !== false) return test.finish(false)
                 session.saveHistory(false)
-                if (session.historyChange?.ticket !== 0) return test.finish(false)
+                if (session.historyChange) return test.finish(false)
+                break
+            case 98:
+                if (session.waiting) return
+                if (session.sentOp !== "restart" || session.pausePending || !network.recording) return test.finish(false)
+                // A genuinely stale stop can still fail while the panel
+                // drains. Reopen immediately and check the visible result.
+                session.meters = session.meters.map(m => m === network
+                    ? Object.assign({}, m, {recordingRevision:test.recordingRevision}) : m)
+                session.dispatch("tick")
+                if (!test.press(desk, "traffic.save") || session.historyChange?.ticket !== 0) return test.finish(false)
                 panel.close()
                 panel.open()
                 break
-            case 98:
-                if (!session?.meters.length || session.waiting) return
-                if (network.recording !== false) return test.finish(false)
-                desk.inspect("network")
-                session.saveHistory(true)
-                break
             case 99:
-                if (session.waiting) return
+                if (!session?.meters.length || session.waiting) return
+                if (!network.recording || session.notice !== "traffic.settingFailed"
+                    || !test.label(desk, "traffic.settingFailed") || panel.pendingNotice) return test.finish(false)
                 desk.inspect("memory")
                 session.trendSpan = 3600
                 session.setTrends({recordTrends:true})
@@ -1385,7 +1423,7 @@ ShellRoot {
                 break
             case 101:
                 if (!session?.meters.length || session.waiting) return
-                if (session.trends?.recording !== false || network?.recording !== false) return test.finish(false)
+                if (session.notice || session.trends?.recording !== false || network?.recording !== false) return test.finish(false)
                 desk.inspect("memory")
                 session.trendSpan = 3600
                 session.setTrends({recordTrends:true})
@@ -1397,21 +1435,70 @@ ShellRoot {
                 session.togglePause()
                 session.togglePause()
                 session.setTrends({recordTrends:false})
-                if (session.sentOp !== "checkpoint" || session.trendChange?.ticket !== 0) return test.finish(false)
+                if (session.sentOp !== "checkpoint" || session.trendChange
+                    || test.label(desk, "trends.save")?.enabled !== false) return test.finish(false)
                 desk.inspect("network")
                 session.background = true
                 break
             case 103:
                 if (session.waiting) return
-                if (session.trendChange || session.sentOp !== "suspend" || !session.trends.recording)
+                // The checkpoint already yielded the writer. No settings
+                // request or live reading should follow it while hidden.
+                if (session.trendChange || session.sentOp !== "checkpoint" || !session.trends.recording)
                     return test.finish(false)
                 session.background = false
                 break
             case 104:
                 if (session.waiting) return
-                if (session.sentOp !== "restart" || session.trends.recording !== false || session.trendData)
+                if (session.sentOp !== "restart" || session.pausePending || !session.trends.recording || session.trendData)
+                    return test.finish(false)
+                session.saveHistory(true)
+                break
+            case 105:
+                if (session.waiting) return
+                if (!network.recording || network.historyReadOnly) return test.finish(false)
+                session.togglePause()
+                break
+            case 106:
+                if (session.waiting) return
+                // Let a second, standalone view acquire the writer released
+                // by the completed checkpoint. The frozen meter is writable.
+                if (!session.paused || network.historyReadOnly) return test.finish(false)
+                tile.active = true
+                break
+            case 107: {
+                const writer = tile.item.session
+                if (writer.waiting || !writer.meters.length) return
+                if (writer.meters.find(m => m.kind === "network")?.historyReadOnly !== false) return test.finish(false)
+                session.togglePause()
+                session.saveHistory(false)
+                if (session.sentOp !== "restart" || !session.waiting || session.historyChange
+                    || test.label(desk, "traffic.save")?.enabled !== false) return test.finish(false)
+                break
+            }
+            case 108:
+                if (session.waiting) return
+                session.saveHistory(false)
+                if (session.pausePending || session.historyChange || !network.historyReadOnly || !network.recording
+                    || !test.label(desk, "traffic.readOnly") || test.label(desk, "traffic.save")?.enabled !== false)
                     return test.finish(false)
                 panel.close()
+                tile.item.inspect("network")
+                break
+            case 109: {
+                const writer = tile.item.session
+                if (writer.waiting) return
+                // An explicit stop, unlike an opt-in or erase, survives a gap.
+                writer.waiting = true
+                if (!test.press(tile.item, "traffic.save") || writer.historyChange?.ticket !== 0
+                    || !test.checkGap(writer) || writer.historyChange?.ticket !== writer.serial) return test.finish(false)
+                break
+            }
+            case 110:
+                if (tile.item.session.waiting) return
+                if (tile.item.session.meters.find(m => m.kind === "network")?.recording !== false)
+                    return test.finish(false)
+                tile.active = false
                 return test.finish(true)
             }
             test.stage++

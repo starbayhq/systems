@@ -72,15 +72,23 @@ Item {
         model.waiting = false
         model.replyProcessed("")
         if (model.ended.length) return false
-        model.dispatch("tick")
-        inspector.ask(false)
-        inspector.confirm()
-        if (!inspector.queued) return false
-        model.pausePending = true
-        model.waiting = false
-        model.replyProcessed("")
-        model.pausePending = false
-        if (inspector.pending || inspector.queued || model.ended.length) return false
+        for (const waking of [false, true]) {
+            model.dispatch("tick")
+            inspector.ask(false)
+            inspector.confirm()
+            if (!inspector.queued) return false
+            model.pausePending = true
+            // The wake guard can clear before replyProcessed, unlike Pause.
+            // Identical rows must not revive a queued confirmation.
+            if (waking) {
+                model.tasks = {detail}
+                model.pausePending = false
+            }
+            model.waiting = false
+            model.replyProcessed("")
+            model.pausePending = false
+            if (inspector.pending || inspector.queued || model.ended.length) return false
+        }
         model.waiting = true
         inspector.ask(true)
         if (inspector.pending) return false
@@ -189,6 +197,15 @@ Item {
         if (!prompt.ask()) return false
         prompt.confirm()
         prompt.cancel()
+        model.reply()
+        if (prompt.pending || prompt.checking || closed.length) return false
+
+        // A gap can finish before replyProcessed. Receiving an identical
+        // set of windows on wake must not finish a pre-sleep close.
+        if (!prompt.ask()) return false
+        prompt.confirm()
+        model.pausePending = true
+        model.pausePending = false
         model.reply()
         if (prompt.pending || prompt.checking || closed.length) return false
 
