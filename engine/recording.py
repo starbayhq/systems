@@ -23,8 +23,11 @@ def read_setting(directory):
         value = os.read(fd, _LIMIT)
     finally:
         os.close(fd)
-    if value == b"off\n":
-        return False, None, None
+    stopped = re.fullmatch(rb"off(?: ([0-9a-f]{24}))?\n", value)
+    if stopped:
+        # Pre-revision installations stored just "off". Every subsequent
+        # change gets a new revision, even when returning to off.
+        return False, stopped[1].decode("ascii") if stopped[1] else "off", None
     match = re.fullmatch(rb"on ([0-9a-f]{24})(?: ([A-Za-z0-9_-]{1,64}) ([0-9eE+.-]{1,28}))?\n", value)
     if not match:
         raise ValueError("Unknown recording preference")
@@ -61,11 +64,11 @@ def replace_private(directory, name, data, *, durable=False):
 def write_setting(directory, enabled, boot, now):
     # Before the first baseline is durable, a delayed measurement made
     # while recording was off must not become the new starting point.
-    generation = os.urandom(12).hex() if enabled else None
+    generation = os.urandom(12).hex()
     if enabled and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", boot):
         raise ValueError("Invalid boot ID")
-    value = f"on {generation} {boot} {now}\n".encode("ascii") if enabled else b"off\n"
-    replace_private(directory, _MARKER, value, durable=True)
+    value = f"on {generation} {boot} {now}\n" if enabled else f"off {generation}\n"
+    replace_private(directory, _MARKER, value.encode("ascii"), durable=True)
     return enabled, generation, (boot, now) if enabled else None
 
 

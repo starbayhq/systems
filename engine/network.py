@@ -58,14 +58,15 @@ class Network:
     def __init__(self, proc=Path("/proc"), sys=Path("/sys")):
         self.proc, self.sys = proc, sys
         self.totals = {}
-        self.sampled_at = self.wall = None
+        self.read_start = self.sampled_at = self.wall = None
         self._previous = {}
         self._last = self._tcp = None
 
     def _read(self):
+        self.read_start = time.monotonic()
         lines = _lines(self.proc / "net/dev")
-        # Polls in different windows can overlap. Date and order the counters
-        # at the read, before sysfs lookups or other devices can delay them.
+        # The kernel fills the file somewhere within this interval. A writer
+        # change inside it makes the order ambiguous, even before parsing.
         self.sampled_at, self.wall = time.monotonic(), time.time()
         links = _links(lines, self.sys)
         self.totals = {name: counters[:2] for name, counters in links.items()}

@@ -191,6 +191,18 @@ class RecordingTests(unittest.TestCase):
             second = panel.sample({"a": (704, 801)}, 2, NOON + 61)
             self.assertEqual(second["total"], [9, 3])
 
+    def test_legacy_off_marker_remains_disabled_until_explicit_resume(self):
+        self.marker.write_bytes(b"off\n")
+        self.marker.chmod(0o600)
+        with self.history() as panel:
+            self.assertIsNone(panel.sample({"a": (20, 30)}, 2, NOON))
+            self.assertFalse(panel.recording)
+            self.assertFalse(self.path.exists())
+            first = panel.sample({"a": (200, 250)}, 3, NOON + 1, self.session,
+                                 recording=True, expected_revision=panel.revision)
+            self.assertEqual(first["total"], [0, 0])
+            self.assertTrue(panel.recording)
+
     def test_nonboolean_requests_are_ignored_and_a_second_writer_cannot_toggle(self):
         with self.history() as owner, self.history() as second:
             owner.sample({"a": (5, 5)}, 1, NOON, recording=0)

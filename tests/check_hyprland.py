@@ -159,10 +159,6 @@ def exercise(stack, env, hypr, display, ipc):
     launcher.parent.mkdir(parents=True, exist_ok=True)
     template = (SOURCE / "desktop" / launcher.name).read_text()
     launcher.write_text(template.replace("@ENTRY@", str(entry.absolute())))
-    # The shared fixture's fixed /proc/stat would leave CPU rates warming
-    # forever. Advance time so a second sample yields the ordinary 2 s cadence.
-    with (plugin / "engine/__init__.py").open("a") as fixture:
-        fixture.write("\nworkloads._host_ticks = lambda: monotonic_ns() // 10000000\n")
     scans = plugin / "engine/sample/task-scans"
     scans.touch()
     released = scans.with_name("readers-released")
@@ -183,13 +179,18 @@ def exercise(stack, env, hypr, display, ipc):
         match = wait_for(lambda: re.search(r"READ restart baseline (\d+)", events()[before:]),
                          "No fresh Tasks reply.", timeout=1.5)
         elapsed = int(match[1]) - start
+        # Advance the synthetic CPU clock once between the two readings.
+        idle = time.monotonic_ns() // 10_000_000
+        scans.with_name("stat").write_text(f"cpu 10 20 30 {idle}\ncpu0 10 20 30 {idle}\n")
         wait_for(lambda: "READ tick rate" in events()[before + match.end():],
                  "No rates after the baseline.", timeout=1.5)
         return elapsed
 
     wait_for(lambda: client(1, False), "Systems did not tile on the first output.")
     key("2")
-    wait_for(lambda: "READ tick rate" in events(), "Tasks did not warm up.")
+    # Leave CPU counters static on entry. One fast retry is enough even
+    # when the rate is still unavailable on the second reading.
+    wait_for(lambda: events().count("READ tick baseline") >= 2, "Tasks did not warm up.", timeout=1.5)
     frames = Path("frames")
     first_frame = len(frames.read_bytes().splitlines()) - 1
     initial = len(events())
@@ -197,7 +198,7 @@ def exercise(stack, env, hypr, display, ipc):
     def unfocused(workspace, floating):
         before = scans.read_bytes()
         time.sleep(2.3)
-        if (not scans.read_bytes().startswith(before + b"T") or not client(workspace, floating)
+        if (scans.read_bytes() != before + b"T" or not client(workspace, floating)
                 or workspace not in outputs() or json.loads(ctl("-j", "activewindow")).get("pid") == app.pid):
             raise SystemExit("Expected a visible, refreshing window without focus.")
 

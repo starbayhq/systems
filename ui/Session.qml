@@ -108,6 +108,7 @@ Item {
     property bool ready: false
     property bool hasSnapshot: false
     property string sentOp: ""
+    property string rateSource: ""
     property var lastWindows: []
 
     // Keep stale controls disabled until the post-operation snapshot arrives,
@@ -203,19 +204,22 @@ Item {
     }
     function saveHistory(enabled) {
         if (!ready || historyChange || paused || pausePending || detailKey !== "network") return
-        historyChange = {enabled, ticket: 0}
+        const network = meters.find(m => m.kind === "network")
+        historyChange = {key:"network", enabled, recordingRevision:network?.recordingRevision, ticket:0}
         if (!waiting) applyHistoryChange()
     }
-    function canApplySetting() {
+    function currentSetting(request) {
         return !listing && !inspecting && !paused && (!fresh || resumePending)
+            && detailKey === request.key && (!request.span || trendSpan === request.span)
     }
     function applyHistoryChange() {
-        if (detailKey !== "network" || !canApplySetting()) {
+        const request = historyChange
+        if (request.enabled !== false && !currentSetting(request)) {
             historyChange = null
             if (!draining) announce("traffic.settingFailed")
             return
         }
-        sendSetting(historyChange, {recordHistory:historyChange.enabled})
+        sendSetting(request, {recordHistory:request.enabled, recordingRevision:request.recordingRevision})
     }
     function setTrends(change) {
         if (!ready || paused || pausePending || trendChange || !trends?.available || !trendSpan) return
@@ -224,7 +228,7 @@ Item {
     }
     function applyTrendChange() {
         const request = trendChange
-        if (detailKey !== request.key || trendSpan !== request.span || !canApplySetting()) {
+        if (request.change.recordTrends !== false && !currentSetting(request)) {
             trendChange = null
             if (!draining) announce("trends.failed")
             return
@@ -233,9 +237,13 @@ Item {
     }
     function sendSetting(request, fields) {
         request.ticket = serial + 1
-        if (!draining) return dispatch("tick", fields)
-        // The closing page no longer needs any app, window or task data.
-        sendRequest(Object.assign({seq:++serial, op:"tick", detail:detailKey, trendSpan}, fields))
+        request.live = !draining && !background && !fresh && currentSetting(request)
+        if (request.live) return dispatch("tick", fields)
+        // An accepted opt-out still belongs to its original page. Never add
+        // windows, process scans or other options from the page now showing.
+        const payload = {seq:++serial, op:"tick", detail:request.key}
+        if (request.span) payload.trendSpan = request.span
+        sendRequest(Object.assign(payload, fields))
     }
     function advanceSettings(seq) {
         if (historyChange?.ticket === seq) historyChange = null
@@ -301,10 +309,7 @@ Item {
     }
     function dispatch(op, extra = {}) {
         if (failed || !ready || (paused && op !== "view")) return
-        // Honor a recording change submitted just before the window went
-        // away. Only an ordinary live reading can consume the restart.
-        const setting = "recordHistory" in extra || "trendRevision" in extra
-        if (background && !paused && !setting) return
+        if (background && !paused) return
         if (waiting) {
             if (op !== "view") needsPoll = true
             return
@@ -314,7 +319,7 @@ Item {
             tick.stop()
             needsPoll = false
         }
-        if (fresh && op === "tick" && !setting) {
+        if (fresh && op === "tick") {
             op = "restart"
             fresh = false
         }
@@ -370,6 +375,20 @@ Item {
         deadline.restart()
         source.write(JSON.stringify(payload) + "\n")
     }
+    function pollInterval(packet, restarted) {
+        // Only a new counter source needs a second reading. Static clocks,
+        // missing counters and a changing set of PIDs can leave rates empty.
+        const jobs = packet.jobs
+        const next = jobs && !jobs.startup ? "tasks" : packet.apps ? "apps"
+            : packet.networkApps ? "network:" + networkCycle : "meters"
+        const initial = restarted || !rateSource
+        const changed = next !== rateSource
+        rateSource = next
+        if (initial) return page === "overview" ? 350 : 550
+        if (changed && (packet.apps || packet.networkApps?.warming
+                || (jobs?.rows?.length && !jobs.rows.some(row => row.cpu != null)))) return 550
+        return intervalMs
+    }
     function receive(line) {
         if (failed) return
         deadline.stop()
@@ -384,16 +403,30 @@ Item {
             }
             if (sentOp === "suspend" || sentOp === "checkpoint" || sentOp === "background") {
                 if (sentOp === "suspend" ? packet.suspended !== true : packet.checkpoint !== true) return fault()
+                // A manual resume can queue a change behind its checkpoint.
+                // If hidden again, there is no live poll to drain that queue.
+                if (background) advanceSettings(packet.seq)
+                if (waiting) return
                 if (!paused && !background) dispatch("tick")
                 else if (checkpointPending) checkpoint()
                 else if (paused && listing && revision !== sentRevision && !edit.running) dispatch("view")
                 return
             }
             if (packet.effect) announce(packet.effect)
+            const setting = historyChange?.ticket === packet.seq ? historyChange
+                : trendChange?.ticket === packet.seq ? trendChange : null
+            if (setting && (!setting.live || !currentSetting(setting))) {
+                // A settings-only reply cannot replace the current page's
+                // readings or complete a pending restart.
+                advanceSettings(packet.seq)
+                if (!waiting) {
+                    if (background) suspend()
+                    else dispatch("tick")
+                }
+                return
+            }
             const poll = sentOp !== "view"
             const restarted = sentOp === "restart"
-            const warmingUp = (trackApps && canTrack && !points[points.length - 1]?.apps)
-                || (networkAppsEnabled && !!packet.networkApps?.warming)
             if (poll && !paused && !fresh) record(packet, restarted && resumePending)
             if (refreshingDrive && refreshTicket === packet.seq) refreshingDrive = null
             if (packet.jobs && listing && !fresh) {
@@ -422,12 +455,7 @@ Item {
             else if ((needsPoll || fresh) && !paused) dispatch("tick")
             else {
                 if (poll && !paused) {
-                    // Rates need two readings. Keep the first Overview interval
-                    // above the 250 ms graph cutoff without changing live refresh.
-                    const waitingForCpu = packet.jobs && tasks?.rows?.length && !tasks.rows.some(r => r.cpu != null)
-                    if (warmingUp || waitingForCpu) tick.interval = 550
-                    else if (restarted || points.length < 2) tick.interval = page === "overview" ? 350 : 550
-                    else tick.interval = intervalMs
+                    tick.interval = pollInterval(packet, restarted)
                     tick.restart()
                 }
                 if (listing && revision !== sentRevision && !edit.running) dispatch("view")
@@ -468,6 +496,7 @@ Item {
     function retry() {
         if (!failed || source.running) return
         failed = paused = hasSnapshot = fresh = false
+        rateSource = ""
         points = []
         meters = []
         health = null

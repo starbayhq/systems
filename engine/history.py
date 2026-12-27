@@ -281,7 +281,7 @@ class History:
         self.boot = boot
         self.follow = follow
         self.read_only = False
-        self.recording = None
+        self.recording = self.revision = None
         self._data = self._saved = self._directory = None
         self._observations = Observations()
         self._projection = None
@@ -294,11 +294,14 @@ class History:
             raise ValueError("Missing boot ID")
         return self.boot
 
-    def sample(self, totals, now, wall, session=None, *, known_day=None, recording=None, checkpoint=False):
+    def sample(self, totals, now, wall, session=None, *, known_day=None, recording=None,
+               expected_revision=None, checkpoint=False, read_start=None):
         """Only an explicit boolean changes the preference. Never sample while off."""
-        self.recording = None
+        self.recording = self.revision = None
         self.read_only = False
-        if not self.path.is_absolute() or not _time(now):
+        if read_start is None:
+            read_start = now
+        if not self.path.is_absolute() or not _time(now) or not _time(read_start) or read_start > now:
             return None
         try:
             if self._directory is None:
@@ -306,12 +309,15 @@ class History:
                 directory, self.read_only = _lock(self.path, self.follow)
                 if self.read_only:
                     try:
-                        return self._preview(directory, totals, now, wall, known_day, checkpoint)
+                        return self._preview(directory, totals, now, wall, known_day, checkpoint, read_start)
                     finally:
                         os.close(directory)
                 self._directory = directory
             enabled, generation, resume = read_setting(self._directory)
-            if type(recording) is bool and recording != enabled:
+            # The control must still describe the preference seen when
+            # it was clicked. A stale "start" cannot undo a newer "stop".
+            current = generation or "initial"
+            if type(recording) is bool and recording != enabled and expected_revision in (None, current):
                 if not recording:
                     # Preserve only the last reading made before the request.
                     # A failed checkpoint must not prevent turning recording off.
@@ -323,6 +329,7 @@ class History:
                 enabled, generation, resume = write_setting(self._directory, recording, boot, now)
                 known_day = None
             self.recording = enabled
+            self.revision = generation or "initial"
             if not enabled:
                 # Re-read the committed checkpoint in case the final flush
                 # failed. Ignore live counters and release the lock promptly.
@@ -335,7 +342,7 @@ class History:
                     self.close()
             day = _day(wall)
             boot = self._boot_id()
-            if resume and resume[0] == boot and now < resume[1]:
+            if resume and resume[0] == boot and read_start < resume[1] and current == self.revision:
                 self.close()
                 return None
             links = {name: list(pair) for name, pair in totals.items() if _valid(pair)}
@@ -352,7 +359,12 @@ class History:
                 self.close()
                 return None
             old_day = self._data and self._data["day"]
-            self._data, gap = _advance(self._data, links, self.boot, now, wall, day, session, generation)
+            # If another view committed between opening and reading the
+            # file, keep its baseline and wait for an unambiguous sample.
+            if self._data and self._data["boot"] == boot and read_start < self._data["last"]:
+                gap = False
+            else:
+                self._data, gap = _advance(self._data, links, self.boot, now, wall, day, session, generation)
             if resume and generation == self._data.get("generation"):
                 self._flush(durable=True)
                 finish_resume(self._directory, generation)
@@ -394,15 +406,16 @@ class History:
         # baseline needs the bounded list of later observations.
         if self._projection and self._projection[0] == baseline:
             return self._projection[1]
-        for stamp, links, day in self._observations.after(*baseline):
+        for stamp, links, day, _ in self._observations.after(*baseline):
             _advance(saved, links, self.boot, stamp, None, day, None, generation)
         self._projection = baseline, saved
         return saved
 
-    def _preview(self, directory, totals, now, wall, known_day, checkpoint):
+    def _preview(self, directory, totals, now, wall, known_day, checkpoint, read_start):
         saved = _load(self.path, directory, retry_replaced=True)
         enabled, generation, _ = read_setting(directory)
         self.recording = enabled
+        self.revision = generation or "initial"
         if not saved:
             self._clear_preview()
             return None
@@ -414,9 +427,9 @@ class History:
             if saved["boot"] == self._boot_id() and len(totals) <= 512:
                 links = {name: list(pair) for name, pair in totals.items() if _valid(pair)}
                 saved = self._replay(saved, generation)
-                if now > saved["last"]:
+                if now > saved["last"] and read_start >= saved["last"]:
                     _, gap = _advance(saved, links, self.boot, now, wall, day, None, generation)
-                    self._observations.remember(now, links, gap, day)
+                    self._observations.remember(now, links, gap, read_start, day)
         else:
             self._clear_preview()
         # Even a paused reader may have the only observation of a counter
@@ -432,6 +445,15 @@ class History:
             self._saved = None
             _save(self.path, self._directory, self._data, durable=durable)
             self._saved = self._data["last"]
+
+    def yield_writer(self):
+        """Keep reader observations, but release ownership while idle."""
+        if self._directory is not None:
+            try:
+                self._flush()
+            except _ERRORS:
+                return  # Preserve the in-memory readings for a retry.
+            self.close()
 
     def close(self):
         try:

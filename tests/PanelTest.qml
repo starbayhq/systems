@@ -16,6 +16,8 @@ ShellRoot {
     property int ticks: 0
     property var firstSession
     property var firstPoint
+    property int networkPoll
+    property var recordingRevision
     property var savedTotal
     property var linkPositions
     property bool dismissed: false
@@ -253,6 +255,23 @@ ShellRoot {
         packet.at = 613
         session.record(packet, true)
         return session.points.length === 1 && session.points[0].at === 613
+    }
+
+    function checkPollIntervals(session) {
+        session.intervalMs = 5000
+        const jobs = {jobs:{rows:[{pid:731, cpu:null}]}}
+        const startup = {jobs:{startup:{entries:[]}, rows:[]}}
+        const tracking = {apps:{}}
+        const warming = {networkApps:{warming:true}}
+        // The real helper has already sent the first Tasks baseline. Neither
+        // a static clock nor all-new processes should keep the fast timer.
+        return session.pollInterval(jobs) === 5000
+            && session.pollInterval({jobs:{rows:[{pid:732}]}}) === 5000
+            && session.pollInterval(startup) === 5000
+            && session.pollInterval(jobs) === 550 && session.pollInterval(jobs) === 5000
+            && session.pollInterval(jobs, true) === 550 && session.pollInterval(jobs) === 5000
+            && session.pollInterval(tracking) === 550 && session.pollInterval(tracking) === 5000
+            && session.pollInterval(warming) === 550 && session.pollInterval(warming) === 5000
     }
 
     function pinHint(desk) {
@@ -1163,6 +1182,7 @@ ShellRoot {
                 break
             case 83: {
                 if (!session?.tasks || session.waiting) return
+                if (!test.checkPollIntervals(session)) return test.finish(false)
                 const popup = desk.QsWindow.window
                 if (!fade.checkClose(desk, () => popup.close())) return test.finish(false)
                 fade.popup = null
@@ -1194,8 +1214,10 @@ ShellRoot {
                 if (session.waiting || network?.historyReadOnly) return
                 // Close in the same event as the click, before the current
                 // sample can reply. Only a fresh session can prove it stuck.
+                test.recordingRevision = network.recordingRevision
                 session.dispatch("tick")
                 if (!network?.recording || !test.press(desk, "traffic.save") || session.historyChange?.ticket !== 0
+                        || session.historyChange.recordingRevision !== test.recordingRevision
                         || !fade.checkClose(desk, () => panel.close())) return test.finish(false)
                 break
             case 88:
@@ -1237,6 +1259,114 @@ ShellRoot {
             case 92:
                 if (!session?.meters.length || session.waiting) return
                 if (session.trends?.recording !== false || network?.recording !== false) return test.finish(false)
+                desk.inspect("network")
+                // The incoming tick has the new revision. A click based on
+                // an older displayed meter must retain that older revision.
+                session.meters = session.meters.map(m => m === network
+                    ? Object.assign({}, m, {recordingRevision:test.recordingRevision}) : m)
+                session.dispatch("tick")
+                session.saveHistory(true)
+                if (session.historyChange?.recordingRevision !== test.recordingRevision) return test.finish(false)
+                break
+            case 93:
+                if (session.waiting) return
+                if (network.recording !== false || session.notice !== "traffic.settingFailed") return test.finish(false)
+                session.saveHistory(true)
+                break
+            case 94:
+                if (session.waiting) return
+                if (!network.recording) return test.finish(false)
+                session.networkAppsEnabled = true
+                test.networkPoll = session.networkTicket
+                test.firstPoint = session.points
+                session.saveHistory(false)
+                if (!test.networkPoll || session.historyChange?.ticket !== 0) return test.finish(false)
+                session.background = true
+                break
+            case 95:
+                if (session.waiting) return
+                // Only a settings write and suspension may follow the busy
+                // app scan. The hidden reply must leave the snapshot frozen.
+                if (session.sentOp !== "suspend" || session.serial !== test.networkPoll + 2
+                        || session.networkTicket !== test.networkPoll || session.historyChange
+                        || session.points !== test.firstPoint || !network.recording) return test.finish(false)
+                session.background = false
+                if (session.sentOp !== "restart") return test.finish(false)
+                break
+            case 96:
+                if (session.waiting) return
+                if (network.recording !== false || session.resumePending
+                        || !session.points[session.points.length - 1].afterGap) return test.finish(false)
+                session.networkAppsEnabled = false
+                session.saveHistory(true)
+                break
+            case 97:
+                if (session.waiting) return
+                if (!network.recording) return test.finish(false)
+                session.togglePause()
+                session.togglePause()
+                if (!session.waiting || session.sentOp !== "checkpoint" || !session.fresh) return test.finish(false)
+                session.saveHistory(false)
+                if (session.historyChange?.ticket !== 0) return test.finish(false)
+                panel.close()
+                panel.open()
+                break
+            case 98:
+                if (!session?.meters.length || session.waiting) return
+                if (network.recording !== false) return test.finish(false)
+                desk.inspect("network")
+                session.saveHistory(true)
+                break
+            case 99:
+                if (session.waiting) return
+                desk.inspect("memory")
+                session.trendSpan = 3600
+                session.setTrends({recordTrends:true})
+                break
+            case 100:
+                if (session.waiting) return
+                if (!network.recording || !session.trends?.recording) return test.finish(false)
+                // Queue both stops behind one reading, then leave both
+                // original pages and ranges before the reply arrives.
+                desk.inspect("network")
+                session.dispatch("tick")
+                session.saveHistory(false)
+                desk.inspect("memory")
+                session.trendSpan = 3600
+                session.setTrends({recordTrends:false})
+                if (session.historyChange?.ticket !== 0 || session.trendChange?.ticket !== 0) return test.finish(false)
+                desk.go("tasks")
+                panel.close()
+                panel.open()
+                break
+            case 101:
+                if (!session?.meters.length || session.waiting) return
+                if (session.trends?.recording !== false || network?.recording !== false) return test.finish(false)
+                desk.inspect("memory")
+                session.trendSpan = 3600
+                session.setTrends({recordTrends:true})
+                break
+            case 102:
+                if (session.waiting) return
+                if (!session.trends.recording) return test.finish(false)
+                // A workspace switch can also interrupt a manual resume.
+                session.togglePause()
+                session.togglePause()
+                session.setTrends({recordTrends:false})
+                if (session.sentOp !== "checkpoint" || session.trendChange?.ticket !== 0) return test.finish(false)
+                desk.inspect("network")
+                session.background = true
+                break
+            case 103:
+                if (session.waiting) return
+                if (session.trendChange || session.sentOp !== "suspend" || !session.trends.recording)
+                    return test.finish(false)
+                session.background = false
+                break
+            case 104:
+                if (session.waiting) return
+                if (session.sentOp !== "restart" || session.trends.recording !== false || session.trendData)
+                    return test.finish(false)
                 panel.close()
                 return test.finish(true)
             }

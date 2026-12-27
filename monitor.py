@@ -14,13 +14,15 @@ from engine.trends import RANGES, Trends
 
 
 def checkpoint(traffic, history):
-    # A paused writer still holds both locks. Use its accounting objects
-    # without touching any live graph, device or workload baseline.
+    # Use the window's accounting objects without touching any live graph,
+    # device or workload baseline.
     network = Network()
     totals = network.counters()
-    session = traffic.sample(totals, network.sampled_at, wall=network.wall, checkpoint=True)
+    session = traffic.sample(totals, network.sampled_at, wall=network.wall, checkpoint=True,
+                             read_start=network.read_start)
     if history is not None:
-        history.sample(totals, network.sampled_at, network.wall, session, checkpoint=True)
+        history.sample(totals, network.sampled_at, network.wall, session, checkpoint=True,
+                       read_start=network.read_start)
 
 
 def resource_checkpoint(trends=None):
@@ -113,6 +115,13 @@ class Panel:
         if operation in ("checkpoint", "background", "suspend"):
             if len(message) != 2:
                 raise ValueError("unexpected idle options")
+            if operation != "suspend":
+                checkpoint(self.traffic, self.history)
+            # The visible view can see resets and date changes between our
+            # five-minute checks. Leave both counters in its hands.
+            self.traffic.yield_writer()
+            if self.history:
+                self.history.yield_writer()
             if operation == "suspend":
                 # Release process handles as soon as the window stops drawing.
                 # Switching workspaces must not advance the recording schedule.
@@ -121,7 +130,6 @@ class Panel:
             self.app_network = None
             if operation == "checkpoint" and self.work is not None:
                 self.work.release_readers()
-            checkpoint(self.traffic, self.history)
             # A manual pause keeps the snapshot for browsing. A hidden
             # window will request fresh rows before accepting task actions.
             if operation == "background":
@@ -152,6 +160,7 @@ class Panel:
         result["at"] = now
         detail = message.get("detail")
         recording = message.get("recordHistory")
+        revision = message.get("recordingRevision")
         if not (operation == "tick" and detail == "network" and type(recording) is bool
                 and not inspect and query is None):
             recording = None
@@ -174,12 +183,16 @@ class Panel:
         for meter in result["meters"]:
             if meter["kind"] == "network":
                 network = self.devices.network
-                meter["session"] = self.traffic.sample(network.totals, network.sampled_at, wall=network.wall)
+                meter["session"] = self.traffic.sample(network.totals, network.sampled_at, wall=network.wall,
+                                                       read_start=network.read_start)
                 if self.history:
                     meter["history"] = self.history.sample(
                         network.totals, network.sampled_at, network.wall, meter["session"], recording=recording,
+                        expected_revision=revision if isinstance(revision, str) else "",
+                        read_start=network.read_start,
                         known_day=message.get("historyDay") if recording is None else None)
                     meter["recording"] = self.history.recording
+                    meter["recordingRevision"] = self.history.revision
                     meter["historyReadOnly"] = self.history.read_only
                     if recording is not None and self.history.recording is not recording:
                         result["effect"] = "traffic.settingFailed"

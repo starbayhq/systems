@@ -211,6 +211,44 @@ class PanelTests(unittest.TestCase):
         history = json.loads(reader.history.path.read_bytes())
         self.assertEqual((login["bytes"], history["total"]), ([30, 0], [30, 0]))
 
+    def test_overlapping_adapter_read_cannot_rewind_a_handoff_or_resume(self):
+        from engine.network import _lines
+
+        for opt_out in (False, True):
+            with self.subTest(opt_out=opt_out):
+                root = self.private_network()
+                owner = self.persistent_panel()
+                reader = self.persistent_panel()
+                self.counters(100)
+                meter = owner.reply(dict(seq=1))["meters"][0]
+                if opt_out:
+                    meter = owner.reply(dict(seq=2, detail="network", recordHistory=False,
+                                             recordingRevision=meter["recordingRevision"]))["meters"][0]
+                self.counters(200 if opt_out else 110)
+
+                def overlap(path):
+                    # Switch to the writer after the reader got the bytes
+                    # but before it could timestamp or even split the lines.
+                    lines = _lines(path)
+                    if path == self.adapter:
+                        self.counters(900 if opt_out else 120)
+                        with patch("engine.network._lines", _lines):
+                            owner.reply(dict(seq=3, detail="network", recordHistory=True,
+                                             recordingRevision=meter["recordingRevision"]))
+                        owner.close()
+                    return lines
+
+                with patch("engine.network._lines", overlap):
+                    reader.reply(dict(seq=1))
+                self.counters(920 if opt_out else 130)
+                fresh = reader.reply(dict(seq=2))["meters"][0]
+                self.assertEqual(fresh["history"]["total"], [20 if opt_out else 30, 0])
+                self.assertEqual(fresh["session"]["download"], 820 if opt_out else 30)
+                reader.close()
+                login = json.loads((root / "starbay-systems-traffic-fixture.json").read_bytes())
+                self.assertEqual(login["bytes"][0], fresh["session"]["download"])
+                self.assertEqual(json.loads(reader.history.path.read_bytes())["total"], fresh["history"]["total"])
+
     def test_network_uses_both_clocks_at_the_read_across_midnight_and_sleep(self):
         from engine.network import _lines, _links
 
@@ -417,7 +455,8 @@ print(" ".join(sorted(sys.modules)))
         self.counters(115, 246)
         clock.return_value = midnight + 3
         meter = reader.reply(dict(seq=1))["meters"][0]
-        self.assertTrue(meter["historyReadOnly"])
+        # The paused view now gives the visible view ownership.
+        self.assertFalse(meter["historyReadOnly"])
         self.assertEqual(meter["history"]["total"], [15, 46])
         self.assertEqual(meter["history"]["month"], [3, 6])
         self.assertEqual(meter["history"]["today"], [3, 6])
@@ -430,12 +469,80 @@ print(" ".join(sorted(sys.modules)))
         self.assertEqual(adopted["history"], meter["history"])
         self.assertEqual(adopted["session"], meter["session"])
 
+    def test_paused_writer_cannot_erase_a_disconnect_seen_by_an_active_window(self):
+        for op in ("suspend", "checkpoint", "background"):
+            with self.subTest(op=op):
+                root = self.private_network()
+                owner = self.persistent_panel()
+                self.counters(100)
+                owner.reply(dict(seq=1))
+                reader = self.persistent_panel()
+                self.counters(110)
+                self.assertTrue(reader.reply(dict(seq=1))["meters"][0]["historyReadOnly"])
+                owner.reply(dict(seq=2, op=op))
+                self.counters(130)
+                current = reader.reply(dict(seq=2))["meters"][0]
+                self.assertFalse(current["historyReadOnly"])
+                self.adapter.write_text("")
+                reader.reply(dict(seq=3))
+                self.counters(5000)
+                reader.reply(dict(seq=4))
+                self.counters(5010)
+                reader.reply(dict(seq=5))
+                owner.reply(dict(seq=3, op="checkpoint"))
+                self.counters(5020)
+                for panel in (reader, owner):
+                    result = panel.reply(dict(seq=6, op="restart"))["meters"][0]
+                    self.assertEqual(result["session"]["download"], 50)
+                    self.assertEqual(result["history"]["total"], [50, 0])
+                    self.assertTrue(result["history"]["gapTotal"])
+                reader.close()
+                owner.close()
+                login = json.loads((root / "starbay-systems-traffic-fixture.json").read_bytes())
+                self.assertEqual(login["bytes"], [50, 0])
+                self.assertEqual(json.loads(reader.history.path.read_bytes())["total"], [50, 0])
+
+    def test_delayed_enable_cannot_override_a_newer_stop_from_the_other_view(self):
+        root = self.private_network()
+        self.counters(100)
+        owner = self.persistent_panel()
+        reader = self.persistent_panel()
+
+        def toggle(panel, value, revision):
+            return panel.reply(dict(seq=1, detail="network", recordHistory=value, recordingRevision=revision))
+
+        initial = owner.reply(dict(seq=1))["meters"][0]["recordingRevision"]
+        self.assertEqual(initial, "initial")
+        first = toggle(owner, False, initial)["meters"][0]["recordingRevision"]
+        self.assertFalse(owner.history.recording)
+        observed = reader.reply(dict(seq=1))["meters"][0]["recordingRevision"]
+        self.assertEqual(observed, first)
+        enabled = toggle(owner, True, first)["meters"][0]["recordingRevision"]
+        self.counters(150)
+        owner.reply(dict(seq=2))
+        latest = toggle(owner, False, enabled)["meters"][0]["recordingRevision"]
+        self.assertEqual(len({initial, first, enabled, latest}), 4)
+        saved = owner.history.path.read_bytes()
+        marker = root / "systems/network-recording"
+        stopped = marker.read_bytes()
+        self.counters(5000)
+        for stale in (observed, initial, None, "", [latest]):
+            reply = toggle(reader, True, stale)
+            self.assertEqual(reply["effect"], "traffic.settingFailed")
+            meter = reply["meters"][0]
+            self.assertFalse(meter["recording"])
+            self.assertEqual(meter["recordingRevision"], latest)
+        self.assertEqual(marker.read_bytes(), stopped)
+        self.assertEqual(owner.history.path.read_bytes(), saved)
+        self.assertTrue(toggle(reader, True, latest)["meters"][0]["recording"])
+        self.assertEqual(json.loads(owner.history.path.read_bytes())["total"], [50, 0])
+
     def test_checkpoint_while_recording_off_preserves_only_login_counters(self):
         self.private_network()
         owner = self.persistent_panel()
         self.counters(100, 200)
         owner.reply(dict(seq=1))
-        owner.reply(dict(seq=2, detail="network", recordHistory=False))
+        owner.reply(dict(seq=2, detail="network", recordHistory=False, recordingRevision="initial"))
         saved = owner.history.path.read_bytes()
         self.counters(120, 240)
         owner.reply(dict(seq=3, op="checkpoint"))

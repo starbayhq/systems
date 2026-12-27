@@ -92,26 +92,26 @@ class Observations:
         if self._source != source or self._baseline is None or stamp < self._baseline:
             self.reset()
         self._source, self._baseline = source, stamp
-        self._points = [point for point in self._points if point[0] > stamp]
+        self._points = [point for point in self._points if point[0] > stamp and point[3] >= stamp]
         if len(self._points) == 1:
             self._first = True
         return self._points
 
-    def remember(self, stamp, links, gap, day=None):
+    def remember(self, stamp, links, gap, read_start, day=None):
         # Within a continuous run the endpoints give the exact same delta.
         # Keep both sides of date changes and counter resets.
         points = self._points
         first = not points or gap or points[-1][2] != day
         if not first and not self._first:
             points.pop()
-        points.append((stamp, links, day))
+        points.append((stamp, links, day, read_start))
         self._first = first
         if len(points) > 16:
             # Bound memory under extreme adapter churn. An empty baseline
             # marks the missing interval instead of counting across it.
             points.pop(0)
-            when, _, period = points[0]
-            points[0] = (when, {}, period)
+            when, _, period, start = points[0]
+            points[0] = (when, {}, period, start)
 
 
 class Traffic:
@@ -148,7 +148,7 @@ class Traffic:
                     return
                 self._started, self._last, self._saved = started, last, last
                 self._bytes, self._previous = counts, previous
-                for stamp, links, _ in self._observed.after(started, last):
+                for stamp, links, _, _ in self._observed.after(started, last):
                     self._advance(links, stamp)
         except OSError:
             # Do not overwrite an unread checkpoint with a projection.
@@ -186,9 +186,13 @@ class Traffic:
             # and retry from this baseline on the next sample.
             self._saved = None
 
-    def sample(self, totals, now, *, checkpoint=False, wall=None):
+    def sample(self, totals, now, *, checkpoint=False, wall=None, read_start=None):
+        if read_start is None:
+            read_start = now
         # Reject duplicates before reloading a reader's older checkpoint.
-        if _time(now) and (self._last is None or now > self._last):
+        valid = _time(now) and _time(read_start) and read_start <= now
+        accepted = False
+        if valid and (self._last is None or now > self._last):
             if wall is None:
                 wall = time.time()
             # A second visible window can display the login total while its
@@ -207,13 +211,14 @@ class Traffic:
                     self._retry_reader = True
             if self._file is not None and (self._last is None or following):
                 self._restore(now, following)
-            if self._last is None or now > self._last:
+            if self._last is None or (now > self._last and read_start >= self._last):
+                accepted = True
                 current = {name: tuple(pair) for name, pair in totals.items() if _valid(pair)}
                 if current and self._started is None:
                     self._started = wall
                 gap = self._advance(current, now)
                 if self._file is not None and not self._file.writable():
-                    self._observed.remember(now, current, gap)
+                    self._observed.remember(now, current, gap, read_start)
                 elif following and self._file is not None:
                     self._observed.reset()
                 # A restart cannot reconstruct a reset from the older baseline.
@@ -223,9 +228,19 @@ class Traffic:
                     self._flush()
         result = dict(download=self._bytes[0], upload=self._bytes[1], started=self._started,
                       persisted=self._file is not None and self._saved is not None)
-        if result["persisted"] and _time(now) and self._saved > now:
+        if result["persisted"] and valid and not accepted and self._saved > read_start:
             result["newerCheckpoint"] = True
         return result
+
+    def yield_writer(self):
+        """Let an active window keep observing counters during this one's pause."""
+        if self._follow and self._file is not None and self._file.writable():
+            self._flush()
+            if self._started is not None and self._saved is None:
+                return  # Keep the only copy until the next save attempt.
+            self._file.close()
+            self._file = None
+            self._retry_reader = True
 
     def close(self):
         self._flush()
