@@ -110,10 +110,17 @@ class Panel:
             raise ValueError("incorrect request")
         if inspect and query is not None:
             raise ValueError("unexpected query")
-        if operation in ("checkpoint", "background"):
+        if operation in ("checkpoint", "background", "suspend"):
             if len(message) != 2:
-                raise ValueError("unexpected checkpoint options")
+                raise ValueError("unexpected idle options")
+            if operation == "suspend":
+                # Release process handles as soon as the window stops drawing.
+                # Switching workspaces must not advance the recording schedule.
+                self.reset_live()
+                return {"seq": seq, "suspended": True}
             self.app_network = None
+            if operation == "checkpoint" and self.work is not None:
+                self.work.release_readers()
             checkpoint(self.traffic, self.history)
             # A manual pause keeps the snapshot for browsing. A hidden
             # window will request fresh rows before accepting task actions.
@@ -214,6 +221,8 @@ class Panel:
 
     def close(self):
         self.app_network = None
+        if self.work is not None:
+            self.work.release_readers()
         if self.trends:
             self.trends.close()
         if self.history:

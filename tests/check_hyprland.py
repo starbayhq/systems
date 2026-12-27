@@ -165,6 +165,7 @@ def exercise(stack, env, hypr, display, ipc):
         fixture.write("\nworkloads._host_ticks = lambda: monotonic_ns() // 10000000\n")
     scans = plugin / "engine/sample/task-scans"
     scans.touch()
+    released = scans.with_name("readers-released")
     verify(display, hypr)
     stack.enter_context(child(["wtype", "-s", "39000"], env, Path("keyboard.log")))
     log = Path("app.log")
@@ -216,8 +217,8 @@ def exercise(stack, env, hypr, display, ipc):
         wait_for(lambda: "HIDDEN true" in events()[before:], "Hidden window kept sampling.")
         frozen = scans.read_bytes()
         time.sleep(2.3)
-        if scans.read_bytes() != frozen or not client(workspace, floating):
-            raise SystemExit("Hidden window scanned again or unmapped.")
+        if scans.read_bytes() != frozen or not released.exists() or not client(workspace, floating):
+            raise SystemExit("Hidden window scanned again, retained process readers or unmapped.")
         if relaunch:
             focus(1)
         before = len(events())
@@ -238,7 +239,7 @@ def exercise(stack, env, hypr, display, ipc):
             if pids != [app.pid] or not client(workspace, floating):
                 raise SystemExit("Relaunch duplicated or moved the original window.")
             print("The desktop launcher refocused the original window.")
-        if not scans.read_bytes().startswith(frozen + b"RT"):
+        if not scans.read_bytes().startswith(frozen + b"RT") or released.exists():
             raise SystemExit("Tasks reused pre-switch rate counters.")
         mode = "floating" if floating else "tiled"
         print(f"Workspace {workspace} ({mode}) had 0 hidden scans in 2.3 s "

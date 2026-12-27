@@ -89,14 +89,17 @@ def check(folder, log):
             run("swaymsg", "workspace", "number", str(number))
 
         wait_for(lambda: b"T" in scans.read_bytes(), "Tasks did not warm up.")
+        released = scans.with_name("readers-released")
+        if released.exists():
+            raise SystemExit("Live Tasks lost its process readers.")
         switch(original + 1)
         # Let the compositor finish its last frame, then wait longer than
         # the normal two-second refresh. Inactive windows remain mapped.
         time.sleep(.8)
         before = scans.read_bytes()
         time.sleep(2.3)
-        if scans.read_bytes() != before:
-            raise SystemExit("Tasks kept scanning an off-screen workspace.")
+        if scans.read_bytes() != before or not released.exists():
+            raise SystemExit("Off-screen Tasks kept scanning or retained process readers.")
         switch(original)
         wait_for(lambda: scans.read_bytes().startswith(before + b"R"),
                  "Returning did not promptly reset the live task readings.", timeout=1.5)
@@ -107,8 +110,8 @@ def check(folder, log):
         time.sleep(.8)
         switch(original)
         time.sleep(2.3)
-        if scans.read_bytes() != before:
-            raise SystemExit("The workspace switch cancelled a manual pause.")
+        if scans.read_bytes() != before or not released.exists():
+            raise SystemExit("Paused Tasks ran or retained process readers across a workspace switch.")
         keypress("p")
         wait_for(lambda: scans.read_bytes().startswith(before + b"R"),
                  "Resuming a paused window did not restart Tasks.", timeout=1.5)

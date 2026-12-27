@@ -244,18 +244,34 @@ print(" ".join(sorted(sys.modules)))
         self.devices.read.assert_called_once()
         self.work.poll.assert_called_once()
         self.work.clear.assert_not_called()
+        self.work.release_readers.assert_called_once()
         self.assertEqual(self.panel.selected, "11:22")
         self.assertIn("jobs", self.panel.reply(dict(seq=3, op="view", query={})))
 
-    def test_checkpoint_accepts_no_options(self):
+    def test_idle_operations_accept_no_options(self):
         with patch.object(monitor, "Network") as network:
-            for op in ("checkpoint", "background"):
+            for op in ("checkpoint", "background", "suspend"):
                 for extra in ({"query": {}}, {"insights": True}, {"recordHistory": True}, {"detail": "disk"}):
                     with self.assertRaises(ValueError):
                         self.panel.reply(dict(seq=1, op=op, **extra))
             network.assert_not_called()
         self.devices.read.assert_not_called()
         self.work.poll.assert_not_called()
+
+    def test_suspending_releases_task_state_without_running_a_checkpoint(self):
+        self.work.poll.return_value = {"detail": dict(key="11:22", visible=True, canEnd=True)}
+        self.panel.reply(dict(seq=1, query={"selected": "11:22"}))
+        with patch.object(monitor, "checkpoint") as save, patch.object(monitor, "resource_checkpoint") as sample:
+            self.assertEqual(self.panel.reply(dict(seq=2, op="suspend")), {"seq": 2, "suspended": True})
+            save.assert_not_called()
+            sample.assert_not_called()
+        self.assertIsNone(self.panel.selected)
+        self.work.clear.assert_called_once()
+        self.work.poll.assert_called_once()
+        self.devices.read.assert_called_once()
+        self.assertIn("jobs", self.panel.reply(dict(seq=3, op="restart", query={})))
+        self.panel.close()
+        self.work.release_readers.assert_called_once()
 
     def test_background_discards_action_targets_and_skips_live_collectors(self):
         self.work.poll.return_value = {"detail": dict(key="11:22", visible=True, canEnd=True)}

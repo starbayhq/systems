@@ -13,6 +13,7 @@ OMARCHY = Path("/usr/share/omarchy")
 # Only the staged package sees these filesystem redirects. Keep the panel,
 # request protocol, polling, sorting, filtering and process parser intact.
 FIXTURE = """
+import os
 from pathlib import Path
 from functools import partial
 from time import monotonic_ns
@@ -81,6 +82,9 @@ def simulated_action(op, token):
     raise AssertionError("Unexpected drive action")
 drive.run = simulated_action
 workloads._PROC = workloads._CGROUP = data
+# The helper sees one local PID namespace. The fixture forbids all signals.
+(data / "self").mkdir(exist_ok=True)
+(data / "self/status").write_text(f"NSpid:\\t{os.getpid()}\\n")
 # Simulate a named desktop window on a headless display during graph tracking.
 track = workloads.Workloads.app_leaders
 def app_leaders(self, now, windows):
@@ -96,12 +100,22 @@ def moving_links(proc, sys):
     links["eth0"] = (rx + monotonic_ns() // 100000, *tail)
     return links
 network._links = moving_links
+# The synthetic tree has no real pidfds. Mark the lifetime of a scan so
+# the workspace tests check resource release as well as inactivity.
+released = data / "readers-released"
+release = workloads.Workloads.release_readers
+def release_readers(self):
+    release(self)
+    if (data / "task-scans").exists():
+        released.touch()
+workloads.Workloads.release_readers = release_readers
 # In the one-row-page test, move the memory leader down a page after
 # selection by growing the other process. Neither PID changes.
 poll = workloads.Workloads.poll
 def moving_processes(self, now, query):
     # The private standalone test watches for scans and fresh rate baselines.
     if (data / "task-scans").exists():
+        released.unlink(missing_ok=True)
         with (data / "task-scans").open("ab") as output:
             output.write(b"R" if self._now is None else b"T")
     if query.get("mode") == "services":

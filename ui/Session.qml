@@ -343,6 +343,11 @@ Item {
         checkpointPending = waiting
         if (!waiting) sendRequest({seq:++serial, op:paused ? "checkpoint" : "background"})
     }
+    function suspend() {
+        // A live request already in flight releases its resources after
+        // the reply. There is no need to read or save another sample here.
+        if (ready && !failed && !waiting) sendRequest({seq:++serial, op:"suspend"})
+    }
     function sendRequest(payload) {
         sentOp = payload.op
         waiting = true
@@ -356,8 +361,8 @@ Item {
         try {
             const packet = JSON.parse(line)
             if (packet.error || packet.seq !== serial) return fault()
-            if (sentOp === "checkpoint" || sentOp === "background") {
-                if (packet.checkpoint !== true) return fault()
+            if (sentOp === "suspend" || sentOp === "checkpoint" || sentOp === "background") {
+                if (sentOp === "suspend" ? packet.suspended !== true : packet.checkpoint !== true) return fault()
                 if (!paused && !background) dispatch("tick")
                 else if (checkpointPending) checkpoint()
                 else if (paused && listing && revision !== sentRevision && !edit.running) dispatch("view")
@@ -395,7 +400,7 @@ Item {
             // An explicit action may already have started the next request.
             if (waiting) return
             if ((paused || background) && checkpointPending) checkpoint()
-            else if (background && !paused) return
+            else if (background && !paused) suspend()
             else if ((needsPoll || fresh) && !paused) dispatch("tick")
             else {
                 if (poll && !paused) {
@@ -481,6 +486,7 @@ Item {
             // Ignore replies already in flight, including an earlier restart
             // if the workspace switched away again before its reply arrived.
             resumePending = fresh = true
+            suspend()
         } else if (ready) {
             if (listing) Hyprland.refreshToplevels()
             resume()
