@@ -290,6 +290,46 @@ ShellRoot {
         return true
     }
 
+    function checkBoundaries(desk) {
+        const session = desk.session, words = desk.strings
+        const table = findVisible(desk, item => item instanceof Local.TrafficHistory)
+        if (!table) return false
+        const original = session.meters, pair = [4096, 2048]
+        const sample = {day:"2025-01-31", today:[100, 50], month:[4396, 2198], total:[4396, 2198],
+            partialToday:true, partialMonth:false, partialTotal:false, unassignedToday:pair,
+            days:["2025-01-31", "2025-01-30"].map((date, i) => ({
+                date, download:100 * (i + 1), upload:50 * (i + 1), partial:true, unassigned:pair
+            })), months:[]}
+        const show = history => {
+            session.meters = original.map(m => m.kind === "network" ? Object.assign({}, m, {history}) : m)
+        }
+        const partial = words.t("traffic.partial").arg(words.t("traffic.today"))
+        try {
+            show(sample)
+            const cell = label(desk, "traffic.today")
+            if (!cell || !cell.activeFocusOnTab || !cell.Accessible.description.includes(Units.number(pair[0], 0))
+                || table.boundaryNote !== words.t("traffic.midnight").arg(table.transferNote(pair))) return false
+            table.period = "days"
+            if (table.rows.length !== 2 || table.rows.some(r => r.gap || r.unknown)
+                || table.boundaryNote !== words.t("traffic.betweenDays")
+                || !findVisible(table, item => item.text === words.t("traffic.marked").arg(table.rows[1].label)))
+                return false
+            table.period = "totals"
+            show(Object.assign({}, sample, {partialMonth:true, unassignedMonth:pair}))
+            if (table.boundaryNote !== words.t("traffic.monthChange").arg(table.transferNote(pair))) return false
+            show(Object.assign({}, sample, {gapToday:true}))
+            if (!findVisible(table, item => item.text === partial) || !table.boundaryNote) return false
+            show(Object.assign({}, sample, {unassignedToday:null}))
+            if (!findVisible(table, item => item.text === partial) || !table.rows[1].unknown
+                || table.boundaryNote) return false
+            show(null)
+            return !table.boundaryNote && table.rows.length === 1
+        } finally {
+            table.period = "totals"
+            session.meters = original
+        }
+    }
+
     function press(desk, key) {
         const text = desk.strings.t(key)
         const button = findVisible(desk, item => item.text === text && typeof item.clicked === "function")
@@ -528,7 +568,7 @@ ShellRoot {
                     return
                 }
                 session.paused = true
-                if (!test.checkTransfers(desk)) return test.finish(false)
+                if (!test.checkTransfers(desk) || !test.checkBoundaries(desk)) return test.finish(false)
                 if (!network.session?.started || !network.history?.started
                     || !test.label(desk, "traffic.totals")?.selected || !test.label(desk, "traffic.months")
                     || !test.label(desk, "traffic.today") || !test.label(desk, "traffic.month")
@@ -537,7 +577,7 @@ ShellRoot {
                 break
             case 19:
                 const days = test.findVisible(desk, item => item.period === "days" && item.records)
-                if (!session.paused || days?.rows[0][1] !== network.history.today[0]) return test.finish(false)
+                if (!session.paused || days?.rows[0].download !== network.history.today[0]) return test.finish(false)
                 if (days.viewportHeight >= 440 && days.pageSize < 7) return test.finish(false)
                 if (!test.label(desk, "traffic.days")?.selected || !test.findVisible(desk, item => typeof item.text === "string" && item.text.startsWith(desk.strings.t("traffic.observed")))
                     || !test.findVisible(desk, item => item.text === Qt.formatDate(
@@ -546,7 +586,7 @@ ShellRoot {
                 break
             case 20:
                 const months = test.findVisible(desk, item => item.period === "months" && item.records)
-                if (!session.paused || months?.rows[0][1] !== network.history.month[0]) return test.finish(false)
+                if (!session.paused || months?.rows[0].download !== network.history.month[0]) return test.finish(false)
                 if (!test.label(desk, "traffic.months")?.selected || test.label(desk, "traffic.today")
                     || !test.findVisible(desk, item => item.text === Qt.formatDate(
                         new Date(network.history.started * 1000), "MMM yyyy"))
@@ -682,8 +722,8 @@ ShellRoot {
             case 37:
                 if (session.waiting) return
                 const stopped = test.findVisible(desk, item => item.period === "days" && item.records)
-                if (!stopped || stopped.rows[0][1] !== test.savedTotal || !test.press(desk, "traffic.months")
-                    || stopped.rows[0][1] !== test.savedTotal || !test.press(desk, "traffic.totals")
+                if (!stopped || stopped.rows[0].download !== test.savedTotal || !test.press(desk, "traffic.months")
+                    || stopped.rows[0].download !== test.savedTotal || !test.press(desk, "traffic.totals")
                     || !test.press(desk, "traffic.save")) return test.finish(false)
                 break
             case 38:

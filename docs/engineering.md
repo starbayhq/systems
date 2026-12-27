@@ -72,7 +72,9 @@ The open panel or desktop window samples counters with the other readings and ch
 
 When both views are open, one helper holds the history lock. The other calculates current totals from the latest saved counters and can’t change the recording preference. It retries the lock on each sample and reloads the checkpoint when it takes over. The login counter uses a separate lock and the same handoff principle. This keeps overlapping views from adding the same bytes twice.
 
-A transfer spanning a local date change counts toward the cumulative total. If both samples were in the same month it also counts toward that month. Systems leaves it out of any day or month it cannot identify and marks the affected periods **Partial**. Gaps that also affect the running total are marked separately. Older checkpoints with an undated gap keep the caveat on the running total. Missing periods never appear as days of zero usage.
+A transfer spanning a local date change counts once toward the cumulative total. If both samples were in the same month it also counts toward that month. Systems leaves those bytes out of periods it cannot identify. Both adjacent dates may describe the same transfer. Never add the excluded amounts together. **Partial** indicates missing readings or an unresolved older flag. Missing periods never appear as days of zero usage.
+
+The v1 checkpoint retains its original period flags for older readers. Optional details distinguish gaps from measured bytes spanning a boundary. A boot and sample timestamp identify stale details after an older writer updates the file. For older data, Systems can explain a single boundary only when every day is still present, the two dates are adjacent, the flags agree and all totals reconcile in both directions. It never changes stored totals to make them match.
 
 The first complete sample sends the recorded days and months to the panel. On the same local date, the helper sends fresh totals and skips building the calendar again. The panel updates the rows for today and this month by date. A date change or an unavailable reading triggers a fresh calendar on the next successful sample.
 

@@ -47,6 +47,70 @@ def _verify(data):
         raise ValueError("Invalid history gaps")
 
 
+def _legacy_details(data):
+    # An old partial flag alone says nothing about the cause. Recover just
+    # one identifiable boundary, with every day still present and all counts
+    # reconciling in both directions. Never split the bytes between dates.
+    days, gaps = data["days"], data["gaps"]
+    # A restart before the very first checkpoint can mark a day and month
+    # without affecting the running total, which only starts at that point.
+    if not data["partial"] or "total" in gaps or data.get("generation") is not None:
+        return {}
+    marked = [day for day in days if day in gaps]
+    if len(marked) != 2:
+        return {}
+    left, right = min(marked), max(marked)
+    first, last = min(days), max(days)
+    if (first != _day(data["started"]) or last != data["day"]
+            or (date.fromisoformat(last) - date.fromisoformat(first)).days + 1 != len(days)
+            or (date.fromisoformat(right) - date.fromisoformat(left)).days != 1):
+        return {}
+    same_month = left[:7] == right[:7]
+    expected = {left, right} if same_month else {left, right, left[:7], right[:7]}
+    if gaps.keys() != expected:
+        return {}
+    remainder = data["total"][:]
+    months = {}
+    for day, counts in days.items():
+        _add(months.setdefault(day[:7], [0, 0]), counts)
+        remainder[0] -= counts[0]
+        remainder[1] -= counts[1]
+    if not _valid(remainder) or not any(remainder):
+        return {}
+    if same_month:
+        _add(months[left[:7]], remainder)
+    if months != data["months"]:
+        return {}
+    return {key: {"unassigned": remainder[:]} for key in gaps}
+
+
+def _details(data):
+    # Older v1 writers retain unknown fields, even after a gap or eviction.
+    # Trust these explanations only for the checkpoint that published them.
+    if "details" not in data:
+        return _legacy_details(data)
+    stamp = data["detailsAt"]
+    if (not isinstance(stamp, list) or len(stamp) != 2 or not isinstance(stamp[0], str)
+            or not stamp[0] or not _time(stamp[1])):
+        raise ValueError("Invalid history detail timestamp")
+    if stamp != [data["boot"], data["last"]]:
+        return _legacy_details(data)
+    details = data["details"]
+    if not isinstance(details, dict):
+        raise ValueError("Invalid history details")
+    for key, note in details.items():
+        if (key not in data["gaps"] or not isinstance(note, dict) or not note
+                or note.keys() - {"gap", "unassigned"} or note.get("gap", True) is not True):
+            raise ValueError("Invalid history detail")
+        if "unassigned" in note:
+            pair = note["unassigned"]
+            counts = data["days"].get(key) or data["months"].get(key)
+            if (not counts or not _valid(pair) or not any(pair)
+                    or any(a + b > total for a, b, total in zip(pair, counts, data["total"]))):
+                raise ValueError("Invalid unassigned counts")
+    return details
+
+
 def _lock(path, follow):
     # A directory lock survives atomic file replacement. Never wait on another bar.
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -84,12 +148,14 @@ def _load(path, directory):
         gaps = data.setdefault("gaps", {})
         if data["partial"] and not gaps:
             gaps["total"] = True
+        data["details"] = _details(data)
         return data
     finally:
         os.close(fd)
 
 
 def _save(path, directory, data):
+    data["detailsAt"] = [data["boot"], data["last"]]
     payload = json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
     if len(payload) > _LIMIT:
         raise ValueError("Checkpoint too large")
@@ -99,6 +165,19 @@ def _save(path, directory, data):
 def _add(pair, delta):
     pair[0] += delta[0]
     pair[1] += delta[1]
+
+
+def _mark(data, period, gap, unassigned=None):
+    # Keep the v1 marks for older readers. A new boundary cannot explain
+    # away an earlier unknown caveat on the same period.
+    if period in data["gaps"] and period not in data["details"] and not gap:
+        return
+    data["gaps"][period] = True
+    note = data["details"].setdefault(period, {})
+    if gap:
+        note["gap"] = True
+    if unassigned:
+        _add(note.setdefault("unassigned", [0, 0]), unassigned)
 
 
 def _advance(data, links, boot, now, wall, day, session, generation):
@@ -113,7 +192,7 @@ def _advance(data, links, boot, now, wall, day, session, generation):
             if 0 < session["started"] <= wall and _valid(seed) and _day(session["started"]) == day:
                 start, delta = session["started"], seed
         data = dict(version=1, started=start, total=[0, 0], days={}, months={}, day=day,
-                    partial=False, gaps={})
+                    partial=False, gaps={}, details={})
     elif gap or boot != data["boot"]:
         gap = True
     elif now <= data["last"]:
@@ -127,7 +206,7 @@ def _advance(data, links, boot, now, wall, day, session, generation):
     gaps = data["gaps"]
     # With no earlier checkpoint the running total starts here.
     if gap and existing:
-        gaps["total"] = True
+        _mark(data, "total", gap)
 
     _add(data["total"], delta)
     # There is no evidence for which side of midnight a transfer belongs to.
@@ -140,14 +219,16 @@ def _advance(data, links, boot, now, wall, day, session, generation):
             counts = rows.setdefault(key, [0, 0])
             if previous == key:
                 _add(counts, delta)
-        if gap or (previous != key and any(delta)):
-            gaps[previous] = True
-            if key in rows:
-                gaps[key] = True
+        unassigned = delta if previous != key and any(delta) else None
+        if gap or unassigned:
+            _mark(data, previous, gap, unassigned)
+            if previous != key and key in rows:
+                _mark(data, key, gap, unassigned)
         if len(rows) > limit:
             oldest = min(k for k in rows if k != key)
             del rows[oldest]
             gaps.pop(oldest, None)
+            data["details"].pop(oldest, None)
     data["partial"] = bool(gaps)
     if links:
         data["day"] = day
@@ -155,12 +236,23 @@ def _advance(data, links, boot, now, wall, day, session, generation):
 
 
 def _summary(data, day, known_day):
+    def explain(target, period, suffix=""):
+        note = data["details"].get(period)
+        if note:
+            if "gap" in note:
+                target["gap" + suffix] = True
+            if "unassigned" in note:
+                target["unassigned" + suffix] = note["unassigned"][:]
+
     today = data["days"].get(day)
     month = data["months"].get(day[:7])
     gaps = data["gaps"]
     result = dict(day=day, started=data["started"], partial=data["partial"], total=data["total"][:],
                   partialToday=day in gaps, partialMonth=day[:7] in gaps, partialTotal="total" in gaps,
                   today=today and today[:], month=month and month[:])
+    explain(result, day, "Today")
+    explain(result, day[:7], "Month")
+    explain(result, "total", "Total")
     if known_day == day:
         return result
     for key in ("days", "months"):
@@ -169,6 +261,7 @@ def _summary(data, day, known_day):
             row = dict(date=period, download=pair[0], upload=pair[1])
             if period in gaps:
                 row["partial"] = True
+                explain(row, period)
             result[key].append(row)
     return result
 
@@ -277,10 +370,13 @@ class History:
             if not self.boot:
                 self.boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
             if saved["boot"] == self.boot and len(totals) <= 512:
-                if saved["day"] != day:
-                    provisional = saved["last"]
+                previous, last = saved["day"], saved["last"]
                 links = {name: list(pair) for name, pair in totals.items() if _valid(pair)}
                 _advance(saved, links, self.boot, now, wall, day, None, generation)
+                if previous != day:
+                    # Even with the same checkpoint the projected boundary
+                    # amount can change while the reader waits for the writer.
+                    provisional = (last, saved["details"].get(previous), saved["details"].get(previous[:7]))
         return self._report(saved, day, known_day, provisional)
 
     def _flush(self):

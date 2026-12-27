@@ -32,29 +32,60 @@ ColumnLayout {
     // A stable scale across pages lets people compare last week with this week.
     readonly property real largestDownload: records.reduce((largest, entry) => Math.max(largest,
         entry.date === currentDate && currentTotals ? currentTotals[0] : entry.download), 0)
+
+    // A measured transfer straddling midnight is already in the overall
+    // total. Only a gap or an unexplained older flag warrants "Partial".
+    function row(label, counts, partial, gap, unassigned) {
+        return {label, download:counts?.[0], upload:counts?.[1], unassigned,
+                gap:!!gap, unknown:!!partial && !gap && !unassigned}
+    }
+    function current(label, month) {
+        return month
+            ? row(label, history.month, history.partialMonth, history.gapMonth, history.unassignedMonth)
+            : row(label, history.today, history.partialToday, history.gapToday, history.unassignedToday)
+    }
     readonly property var rows: {
         if (!meter) return []
         if (!totals) {
             const start = page * pageSize
             // Past periods stay fixed. Only today's and this month's rows need
             // the fresh counters, and the current date needn't be the first row.
-            const partial = period === "days" ? history.partialToday : history.partialMonth
             return records.slice(start, start + pageSize).map(entry => entry.date === currentDate && currentTotals
-                ? [dateLabel(entry.date), currentTotals[0], currentTotals[1], partial]
-                : [dateLabel(entry.date), entry.download, entry.upload, entry.partial])
+                ? current(dateLabel(entry.date), period === "months")
+                : row(dateLabel(entry.date), [entry.download, entry.upload], entry.partial, entry.gap, entry.unassigned))
         }
         const since = usage?.started ? Qt.formatDateTime(new Date(usage.started * 1000), "d MMM hh:mm") : ""
         const session = since ? words.t(usage.persisted ? "sessionTraffic" : "panelTraffic").arg(since)
                               : words.t("traffic.session")
-        const result = [[session, since ? usage.download : null, since ? usage.upload : null]]
+        const result = [row(session, since ? [usage.download, usage.upload] : null)]
         if (history) {
             const first = history.started ? Qt.formatDate(new Date(history.started * 1000), "d MMM yyyy") : ""
-            result.push([words.t("traffic.today"), history.today?.[0], history.today?.[1], history.partialToday],
-                        [words.t("traffic.month"), history.month?.[0], history.month?.[1], history.partialMonth],
-                        [first ? words.t("traffic.since").arg(first) : words.t("traffic.total"),
-                         history.total?.[0], history.total?.[1], history.partialTotal ?? history.partial])
+            result.push(current(words.t("traffic.today"), false), current(words.t("traffic.month"), true),
+                        row(first ? words.t("traffic.since").arg(first) : words.t("traffic.total"),
+                            history.total, history.partialTotal ?? history.partial, history.gapTotal))
         }
         return result
+    }
+
+    function transferNote(pair, precise = false) {
+        const format = n => precise ? words.t("traffic.bytes").arg(Units.number(n, 0)) : Units.friendly(n, "B")
+        return words.t("traffic.amounts").arg(format(pair[0])).arg(format(pair[1]))
+    }
+    // Adjacent records can refer to the same transfer. Never sum their
+    // unassigned amounts or present one as an extra day of activity.
+    readonly property string boundaryNote: {
+        if (!history) return ""
+        if (!totals) {
+            if (!rows.some(r => r.unassigned)) return ""
+            return words.t(period === "days" ? "traffic.betweenDays" : "traffic.betweenMonths")
+        }
+        const day = history.unassignedToday, month = history.unassignedMonth
+        if (!day && !month) return ""
+        if (day && !history.partialMonth && history.month)
+            return words.t("traffic.midnight").arg(transferNote(day))
+        if (month && (!day || (month[0] === day[0] && month[1] === day[1])))
+            return words.t("traffic.monthChange").arg(transferNote(month))
+        return words.t("traffic.dateChange").arg(transferNote(day))
     }
 
     function dateLabel(iso) {
@@ -127,8 +158,10 @@ ColumnLayout {
                 id: cell
                 required property int index
                 readonly property int column: index % 3
-                readonly property var row: traffic.rows[Math.floor(index / 3)] || []
-                readonly property string label: row[3] ? traffic.words.t("traffic.partial").arg(row[0]) : row[0] || ""
+                readonly property var entry: traffic.rows[Math.floor(index / 3)] || ({})
+                readonly property string label: entry.gap || entry.unknown
+                    ? traffic.words.t("traffic.partial").arg(entry.label) : entry.label || ""
+                readonly property bool explain: column === 0 && !!entry.unassigned
                 readonly property bool primary: traffic.totals && index < 3
                 Layout.fillWidth: true
                 Layout.preferredWidth: C.Style.space(column === 0 ? 224 : 104)
@@ -138,19 +171,45 @@ ColumnLayout {
                 horizontalAlignment: column ? Text.AlignRight : Text.AlignLeft
                 wrapMode: column ? Text.NoWrap : Text.WordWrap
                 maximumLineCount: column ? 1 : 3
-                text: column ? Units.friendly(row[column], "B") : label
+                text: column ? Units.friendly(column === 1 ? entry.download : entry.upload, "B")
+                    : explain && !traffic.totals ? traffic.words.t("traffic.marked").arg(label) : label
                 Accessible.name: column ? label + " " + traffic.words.t(column === 1
-                    ? "traffic.downloaded" : "traffic.uploaded") + " " + text : text
+                    ? "traffic.downloaded" : "traffic.uploaded") + " " + text : label
+                Accessible.description: explain
+                    ? traffic.words.t("traffic.excluded").arg(traffic.transferNote(entry.unassigned, true)) : ""
+                activeFocusOnTab: explain
+                font.underline: explain && (activeFocus || hover.hovered)
+                onActiveFocusChanged: if (activeFocus && explain) traffic.revealButton(cell)
+                HoverHandler { id: hover; enabled: cell.explain }
+                Loader {
+                    active: cell.explain && (cell.activeFocus || hover.hovered)
+                    anchors.fill: parent
+                    sourceComponent: Ui.PanelToolTip {
+                        visible: true
+                        width: Math.min(implicitWidth, traffic.width)
+                        text: cell.Accessible.description
+                    }
+                }
                 Rectangle {
                     z: -1
                     anchors.right: parent.right
                     height: parent.height
                     width: cell.column === 1 && traffic.largestDownload > 0
-                        ? parent.width * (cell.row[1] || 0) / traffic.largestDownload : 0
+                        ? parent.width * (cell.entry.download || 0) / traffic.largestDownload : 0
                     color: Qt.alpha(traffic.accent, 0.13)
                 }
             }
         }
+    }
+
+    Ink {
+        objectName: "transfer-boundary"
+        visible: text.length > 0
+        Layout.fillWidth: true
+        font.pixelSize: C.Style.font.bodySmall
+        wrapMode: Text.WordWrap
+        maximumLineCount: 6
+        text: traffic.boundaryNote
     }
 
     GridLayout {
@@ -174,7 +233,8 @@ ColumnLayout {
                 if (!traffic.totals && !traffic.records.length) return traffic.words.t("traffic.empty")
                 const notes = []
                 if (!traffic.totals) notes.push(traffic.words.t("traffic.observed"))
-                if (traffic.rows.some(row => row[3])) notes.push(traffic.words.t("traffic.partialNote"))
+                if (traffic.rows.some(row => row.unknown)) notes.push(traffic.words.t("traffic.partialNote"))
+                else if (traffic.rows.some(row => row.gap)) notes.push(traffic.words.t("traffic.gapNote"))
                 if (traffic.history.started) {
                     const date = new Date(traffic.history.started * 1000)
                     notes.push(traffic.words.t("traffic.begin").arg(Qt.formatDateTime(date, "d MMM yyyy, hh:mm")))

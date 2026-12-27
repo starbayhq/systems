@@ -90,7 +90,9 @@ The **Network** row shows the current combined speed and how much you’ve downl
 
 Systems keeps the last 90 recorded days, 24 recorded months and a running total locally. Pausing freezes the display. Systems still checks transfer counts about every five minutes and around midnight while paused or when the bar panel is closed. Systems saves byte counts and timing information, never web addresses or file names. Read [how tracking works](docs/engineering.md#network-history) for the storage location and gaps in coverage.
 
-Turn off **Save history** to freeze saved totals. You can still browse previous days and months, check live speeds and see this login’s counter. Turn it back on to count from the next available reading. The choice survives a restart. **Partial** beside a total means some transfers could not be measured or assigned to that period.
+Turn off **Save history** to freeze saved totals. You can still browse previous days and months, check live speeds and see this login’s counter. Turn it back on to count from the next available reading. The choice survives a restart.
+
+If two readings span midnight, Systems counts the transfer once overall and in the month when both readings fall in that month. It leaves those bytes out of individual days. In **Days** or **Months**, point at a date marked with an asterisk or focus it with **Tab** to see the exact amounts. **Partial** means readings may be missing or an older record lacks enough detail to tell why.
 
 The window and bar panel share one history. When both are open, change **Save history** in the one you opened first. The other takes over when you close it. With just the desktop app installed, tracking requires an open window.
 
