@@ -79,6 +79,7 @@ Item {
     property var points: []
     property bool failed: false
     property bool waiting: false
+    property bool draining: false
     property bool pauseRequested: false
     // The same controls that must wait during a manual pause must also
     // discard confirmations until the first current snapshot on return.
@@ -205,14 +206,16 @@ Item {
         historyChange = {enabled, ticket: 0}
         if (!waiting) applyHistoryChange()
     }
+    function canApplySetting() {
+        return !listing && !inspecting && !paused && (!fresh || resumePending)
+    }
     function applyHistoryChange() {
-        if (detailKey !== "network" || paused || (fresh && !resumePending)) {
+        if (detailKey !== "network" || !canApplySetting()) {
             historyChange = null
-            announce("traffic.settingFailed")
+            if (!draining) announce("traffic.settingFailed")
             return
         }
-        historyChange.ticket = serial + 1
-        dispatch("tick", {recordHistory:historyChange.enabled})
+        sendSetting(historyChange, {recordHistory:historyChange.enabled})
     }
     function setTrends(change) {
         if (!ready || paused || pausePending || trendChange || !trends?.available || !trendSpan) return
@@ -221,13 +224,24 @@ Item {
     }
     function applyTrendChange() {
         const request = trendChange
-        if (detailKey !== request.key || trendSpan !== request.span || paused || (fresh && !resumePending)) {
+        if (detailKey !== request.key || trendSpan !== request.span || !canApplySetting()) {
             trendChange = null
-            announce("trends.failed")
+            if (!draining) announce("trends.failed")
             return
         }
+        sendSetting(request, Object.assign({trendRevision:request.revision}, request.change))
+    }
+    function sendSetting(request, fields) {
         request.ticket = serial + 1
-        dispatch("tick", Object.assign({trendRevision:request.revision}, request.change))
+        if (!draining) return dispatch("tick", fields)
+        // The closing page no longer needs any app, window or task data.
+        sendRequest(Object.assign({seq:++serial, op:"tick", detail:detailKey, trendSpan}, fields))
+    }
+    function advanceSettings(seq) {
+        if (historyChange?.ticket === seq) historyChange = null
+        if (trendChange?.ticket === seq) trendChange = null
+        if (!waiting && historyChange?.ticket === 0) applyHistoryChange()
+        if (!waiting && trendChange?.ticket === 0) applyTrendChange()
     }
     function record(packet, afterGap = false) {
         health = packet.health || null
@@ -363,6 +377,11 @@ Item {
         try {
             const packet = JSON.parse(line)
             if (packet.error || packet.seq !== serial) return fault()
+            if (draining) {
+                advanceSettings(packet.seq)
+                if (!waiting) retire()
+                return
+            }
             if (sentOp === "suspend" || sentOp === "checkpoint" || sentOp === "background") {
                 if (sentOp === "suspend" ? packet.suspended !== true : packet.checkpoint !== true) return fault()
                 if (!paused && !background) dispatch("tick")
@@ -390,10 +409,7 @@ Item {
             }
             if (resumePending && !fresh && (!listing || (packet.jobs && revision === sentRevision)))
                 resumePending = false
-            if (historyChange?.ticket === serial) historyChange = null
-            else if (historyChange) applyHistoryChange()
-            if (trendChange?.ticket === serial) trendChange = null
-            else if (trendChange && !waiting) applyTrendChange()
+            advanceSettings(packet.seq)
             if (pauseRequested) {
                 pauseRequested = false
                 paused = true
@@ -432,16 +448,22 @@ Item {
         tick.stop()
         deadline.stop()
         source.running = false
+        draining = false
     }
     function retire() {
-        // Keep the last readings for the closing animation. Closing stdin
-        // gives the helper a chance to flush history and exit normally.
+        // Freeze the closing page immediately. Keep just the request deadline
+        // and the existing writer until it replies to the user's last change.
         ready = false
         tick.stop()
         edit.stop()
-        deadline.stop()
         clearNotice.stop()
+        if (waiting && (historyChange || trendChange)) {
+            draining = true
+            return
+        }
+        deadline.stop()
         source.stdinEnabled = false
+        draining = false
     }
     function retry() {
         if (!failed || source.running) return
@@ -532,7 +554,7 @@ Item {
             model.dispatch("tick")
         }
         onRunningChanged: if (!running && stdinEnabled && !model.failed) model.fault()
-        stdout: SplitParser { onRead: line => { if (model.ready) model.receive(line) } }
+        stdout: SplitParser { onRead: line => { if (model.ready || model.draining) model.receive(line) } }
     }
     Component.onCompleted: {
         deadline.start()

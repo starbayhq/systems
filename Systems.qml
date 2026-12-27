@@ -20,9 +20,12 @@ Ui.BarWidget {
     readonly property bool locked: bar?.sessionLocked ?? false
     readonly property bool opened: requested && !locked
     readonly property var desk: opened ? mount.item : null
+    property string reopen: ""
 
     function show(view) {
         if (locked) return
+        // Start the next session only after the writer finishes saving.
+        if (mount.item?.session.draining) { reopen = view; return }
         if (desk && desk.page === view) close()
         else if (desk) desk.go(view)
         else {
@@ -37,11 +40,13 @@ Ui.BarWidget {
     function close() {
         const rows = mount.item?.session.meters.length
         if (rows) overviewRows = rows
+        reopen = ""
+        mount.item?.session.retire()
         requested = false
-        // Release input and the sampler immediately. Omarchy still draws
-        // the last page until the panel has finished fading out.
-        if (locked || !popup.visible) mount.active = false
-        else mount.item?.session.retire()
+        unload()
+    }
+    function unload() {
+        if (!requested && !mount.item?.session.draining && (locked || !popup.visible)) mount.active = false
     }
     function togglePanel() { opened ? close() : open() }
     onLockedChanged: if (locked) close()
@@ -62,7 +67,7 @@ Ui.BarWidget {
         running: true
     }
     Local.CheckpointTimer {
-        onDue: if (!host.opened || host.desk?.session.failed) checkpoint.running = true
+        onDue: if (!mount.item?.session.draining && (!host.opened || host.desk?.session.failed)) checkpoint.running = true
     }
     Ui.BarIconButton {
         id: knob
@@ -87,7 +92,7 @@ Ui.BarWidget {
         // KeyboardPanel checks its target as it opens. The loader is
         // already populated before the open binding changes.
         focusTarget: mount.item
-        onVisibleChanged: if (!visible && !host.opened) mount.active = false
+        onVisibleChanged: if (!visible) host.unload()
         contentWidth: fittedContentWidth(C.Style.space((mount.item?.page || host.entry) === "overview" ? 464 : 1072))
         contentHeight: fittedContentHeight(mount.item?.implicitHeight || C.Style.space(340))
 
@@ -95,6 +100,7 @@ Ui.BarWidget {
             id: mount
             anchors.fill: parent
             active: false
+            visible: !host.locked
             enabled: host.opened
             focus: true
             sourceComponent: Local.Desk {
@@ -103,6 +109,10 @@ Ui.BarWidget {
                 strings: words
                 driveWorker: driveJob
                 windowAvailable: host.hasWindowLauncher()
+                session.onDrainingChanged: if (!session.draining) {
+                    if (host.reopen) host.show(host.reopen)
+                    else host.unload()
+                }
                 onOpenWindow: {
                     if (!host.opened || !host.hasWindowLauncher()) return
                     C.Util.execArgv(["uwsm-app", "--", "gtk-launch", "--", Product.desktopId + ".desktop"])

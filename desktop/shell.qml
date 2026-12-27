@@ -16,15 +16,21 @@ ShellRoot {
         minimumSize: Qt.size(C.Style.space(440), C.Style.space(380))
         color: C.Color.menu.background
         visible: true
-        onClosed: Qt.quit()
-        Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
+        function quit() {
+            desk.session.retire()
+            if (desk.session.draining) visible = false
+            else Qt.quit()
+        }
+        onClosed: quit()
+        Shortcut { sequence: "Ctrl+Q"; onActivated: window.quit() }
         Local.WindowExposure { session: desk.session }
         Local.Desk {
             id: desk
             standalone: true
             anchors.fill: parent
             strings: words
-            onDismiss: Qt.quit()
+            onDismiss: window.quit()
+            session.onDrainingChanged: if (!session.draining) Qt.quit()
         }
     }
 }

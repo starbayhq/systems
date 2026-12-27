@@ -1183,6 +1183,61 @@ ShellRoot {
                 break
             case 85:
                 if (fade.view || panel.desk || panel.opened) return test.finish(false)
+                host.sessionLocked = false
+                panel.open()
+                break
+            case 86:
+                if (!session?.meters.length || session.waiting) return
+                desk.inspect("network")
+                break
+            case 87:
+                if (session.waiting || network?.historyReadOnly) return
+                // Close in the same event as the click, before the current
+                // sample can reply. Only a fresh session can prove it stuck.
+                session.dispatch("tick")
+                if (!network?.recording || !test.press(desk, "traffic.save") || session.historyChange?.ticket !== 0
+                        || !fade.checkClose(desk, () => panel.close())) return test.finish(false)
+                break
+            case 88:
+                if (fade.popup.visible || fade.view) return
+                fade.popup = null
+                panel.open()
+                break
+            case 89:
+                if (!session?.meters.length || session.waiting) return
+                if (network?.recording !== false || !session.trends?.recording) return test.finish(false)
+                desk.inspect("memory")
+                session.trendSpan = 3600
+                break
+            case 90:
+                if (session.waiting || !session.trendData) return
+                session.dispatch("tick")
+                if (!test.press(desk, "trends.save") || session.trendChange?.ticket !== 0
+                        || !fade.checkClose(desk, () => panel.close())) return test.finish(false)
+                // Reopening immediately must not destroy the pending writer.
+                fade.popup = null
+                panel.open()
+                break
+            case 91:
+                if (!session?.meters.length || session.waiting) return
+                if (session.trends?.recording !== false || network?.recording !== false) return test.finish(false)
+                // Neither a different page nor a different range can
+                // authorize a queued opt-in during teardown.
+                desk.inspect("network")
+                session.dispatch("tick")
+                session.saveHistory(true)
+                desk.inspect("memory")
+                session.trendSpan = 3600
+                session.setTrends({recordTrends:true})
+                if (session.historyChange?.ticket !== 0 || session.trendChange?.ticket !== 0) return test.finish(false)
+                session.trendSpan = 86400
+                panel.close()
+                panel.open()
+                break
+            case 92:
+                if (!session?.meters.length || session.waiting) return
+                if (session.trends?.recording !== false || network?.recording !== false) return test.finish(false)
+                panel.close()
                 return test.finish(true)
             }
             test.stage++
