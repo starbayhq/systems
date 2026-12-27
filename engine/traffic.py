@@ -145,11 +145,12 @@ class Traffic:
                 # only evidence of a disconnect. Keep it through handoff
                 # only when the last published baseline is unchanged.
                 if last == self._saved and started == self._started:
-                    return
+                    return True
                 self._started, self._last, self._saved = started, last, last
                 self._bytes, self._previous = counts, previous
                 for stamp, links, _, _ in self._observed.after(started, last):
                     self._advance(links, stamp)
+                return True
         except OSError:
             # Do not overwrite an unread checkpoint with a projection.
             self._file.close()
@@ -157,6 +158,7 @@ class Traffic:
             self._retry_reader = self._follow
         except (ValueError, KeyError, TypeError, RecursionError):
             pass
+        return False
 
     def _advance(self, current, now):
         delta, gap = _changes(self._previous, current)
@@ -243,7 +245,19 @@ class Traffic:
             self._retry_reader = True
 
     def close(self):
-        self._flush()
-        if self._file is not None:
-            self._file.close()
-            self._file = None
+        try:
+            if self._file is not None and not self._file.writable() and self._last != self._saved:
+                # A view going to sleep can be the last one left. Preserve
+                # its observations only if the writer has already exited.
+                self._file.close()
+                self._file = None
+                self._file = _state_file(self._path, False)
+                if self._file is None or not self._restore(self._last, True):
+                    return
+            self._flush()
+        except OSError:
+            pass
+        finally:
+            if self._file is not None:
+                self._file.close()
+                self._file = None

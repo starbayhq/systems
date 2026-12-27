@@ -458,6 +458,16 @@ class History:
     def close(self):
         try:
             if self.recording:
+                # The other window may have closed since our last reading.
+                # Adopt only the uncovered tail under the writer lock, and
+                # only if recording still belongs to the same generation.
+                if self._directory is None and self._projection:
+                    self._directory, _ = _lock(self.path, False)
+                    enabled, generation, _ = read_setting(self._directory)
+                    saved = _load(self.path, self._directory) if enabled else None
+                    if saved:
+                        self._saved = saved["last"]
+                        self._data = self._replay(saved, generation)
                 self._flush()
         except _ERRORS:
             pass

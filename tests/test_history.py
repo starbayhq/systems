@@ -447,6 +447,37 @@ class HistoryTests(unittest.TestCase):
                 self.assertEqual(final["month"], [30 if observed else 20, 0])
                 self.assertEqual(final["partialTotal"], not observed)
 
+    def test_last_reader_adopts_a_disconnect_on_exit_even_without_another_poll(self):
+        login = self.path.with_name("login")
+        with (self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader,
+              closing(Traffic(True, login)) as first, closing(Traffic(True, login, follow=True)) as second):
+            writer.sample({"a": (100, 100)}, 1, NOON)
+            first.sample({"a": (100, 100)}, 1, wall=NOON)
+            writer.sample({"a": (110, 100)}, 2, NOON + 1)
+            first.sample({"a": (110, 100)}, 2)
+            reader.sample({"a": (130, 100)}, 3, NOON + 2)
+            second.sample({"a": (130, 100)}, 3)
+            reader.sample({}, 4, NOON + 3)
+            second.sample({}, 4)
+            # The bar closed while the desktop was off screen. The desktop
+            # retires before the next scheduled reading.
+            writer.close()
+            first.close()
+        with self.history() as fresh, closing(Traffic(True, login)) as current:
+            self.assertEqual(current.sample({"a": (5000, 100)}, 6)["download"], 30)
+            result = fresh.sample({"a": (5000, 100)}, 6, NOON + 5)
+            self.assertTrue(result["gapTotal"])
+            self.assertEqual(result["total"], [30, 0])
+
+    def test_closing_reader_discards_prior_observations_after_a_recording_change(self):
+        with self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader:
+            writer.sample({"a": (100, 100)}, 1, NOON)
+            reader.sample({"a": (130, 100)}, 3, NOON + 2)
+            writer.sample({}, 4, NOON + 3, recording=False)
+            saved = self.path.read_bytes()
+            reader.close()
+            self.assertEqual(self.path.read_bytes(), saved)
+
     def test_late_writer_flush_does_not_erase_a_later_disconnect(self):
         login = self.path.with_name("login")
         with (self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader,
