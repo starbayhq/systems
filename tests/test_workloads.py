@@ -207,8 +207,8 @@ class WorkloadTests(unittest.TestCase):
         # process with the same group ID needs it.
         original = jobs._cgroup
 
-        def rename_after_read(fd):
-            path = original(fd)
+        def rename_after_read(fd, **options):
+            path = original(fd, **options)
             if path == "/shared":
                 directory.rename(self.cg / "moved")
                 for pid in (20, 21, 22):
@@ -362,6 +362,81 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual((pinned.directory, pinned.pidfd), (None, None))
         self.assertEqual(self.jobs.signal("20:100", False), "missing")
 
+    def test_temporary_reader_shares_one_verified_group_and_rechecks_permissions(self):
+        group = self.cg / "shared"
+        group.mkdir(parents=True)
+        ident = group.stat().st_ino
+        self.task(20, group="/shared")
+        ioctl = self.enable_reader(limit=1)
+        ioctl.return_value = self.info(20, group=ident)
+        self.jobs._sample(1)
+        pinned = self.jobs._readers[20]
+        self.task(21, group="/shared")
+        other = self.info(21, group=ident)
+        ioctl.side_effect = lambda fd, *_: ioctl.return_value if fd == pinned.pidfd else other
+        with (patch.object(jobs, "_file", wraps=jobs._file) as read,
+              patch.object(jobs, "_read_pinned", wraps=jobs._read_pinned) as sample):
+            self.jobs._sample(2)
+            files = [call.args[1] for call in read.call_args_list]
+            self.assertEqual((files.count("status"), files.count("cgroup")), (0, 1))
+            self.assertEqual(self.jobs._processes[21].cgroup, "/shared")
+            other = self.info(21, group=ident, uids=(1234,) * 4)
+            with patch.object(os, "access", return_value=False):
+                self.jobs._sample(3, group_uid=1000)
+            task = self.jobs._processes[21]
+            self.assertEqual((task.uid, task.owned, task.disk, task.cgroup), (1234, False, None, ""))
+            temporary = [call.args[1] for call in sample.call_args_list if call.args[0] == 21]
+            self.assertEqual(len(temporary), 2)
+            self.assertTrue(all(item.directory is item.pidfd is None for item in temporary))
+        self.assertEqual(self.jobs._readers, {20: pinned})
+
+    def test_temporary_reader_reopens_proc_on_denied_identity(self):
+        self.task(20)
+        ioctl = self.enable_reader(limit=1)
+        ioctl.return_value = self.info(20)
+        self.jobs._sample(1)
+        pinned = self.jobs._readers[20]
+        old = self.task(21, start=1)
+
+        def denied(fd, *_):
+            if fd == pinned.pidfd:
+                return self.info(20)
+            old.rename(self.proc / "gone")
+            self.task(21, start=2, uid=1234)
+            raise PermissionError
+
+        ioctl.side_effect = denied
+        with patch.object(jobs, "_read_pinned", wraps=jobs._read_pinned) as sample:
+            self.jobs._sample(2)
+            reader, = [call.args[1] for call in sample.call_args_list if call.args[0] == 21]
+            self.assertEqual((reader.directory, reader.pidfd), (None, None))
+        task = self.jobs._processes[21]
+        self.assertEqual((task.start, task.uid, task.owned), (2, 1234, False))
+        self.assertEqual(self.jobs._readers, {20: pinned})
+
+    def test_temporary_reader_retries_even_optional_files_on_exhaustion(self):
+        self.task(20)
+        self.task(21)
+        ioctl = self.enable_reader(limit=1)
+        read = jobs._file
+
+        def exhausted(directory, name):
+            if name == target and self.jobs._readers and directory != self.jobs._readers[20].directory:
+                raise OSError(errno.EMFILE, "limit")
+            return read(directory, name)
+
+        with (patch.object(os, "listdir", return_value=[b"20", b"21"]),
+              patch.object(jobs, "_file", side_effect=exhausted)):
+            for target in (b"io", "cgroup"):
+                with self.subTest(target=target):
+                    self.jobs._capacity = 1
+                    ioctl.side_effect = [self.info(20), self.info(21)]
+                    self.jobs._sample(1)
+                    self.assertIsNone(self.jobs._capacity)
+                    self.assertFalse(self.jobs._readers)
+                    task = self.jobs._processes[21]
+                    self.assertEqual((task.disk, task.cgroup), (20, "/user.slice"))
+
     def test_uncached_read_at_real_fd_limit_releases_readers_and_retries(self):
         self.task(20)
         ioctl = self.enable_reader(limit=1)
@@ -372,8 +447,8 @@ class WorkloadTests(unittest.TestCase):
         self.host(1200)
         self.task(20, ticks=150, disk=30)
 
-        # Enumeration releases its descriptor. Leave one slot for a counter.
-        # An uncached task needs a second slot for its directory.
+        # The temporary PID descriptor fits, but its directory does not.
+        # Releasing the pinned pair must leave room for a plain procfs scan.
         with (self.proc / "stat").open() as counter:
             limit = counter.fileno() + 1
         with (patch.object(jobs, "_LINUX_PROC", self.proc),
@@ -391,7 +466,7 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual(again["count"], 2)
         self.assertEqual((pinned.directory, pinned.pidfd), (None, None))
         self.assertFalse(self.jobs._readers)
-        self.open_pid.assert_called_once_with(20)
+        self.assertEqual([call.args[0] for call in self.open_pid.call_args_list], [20, 21])
 
     def test_unverified_proc_pid_numbering_keeps_tasks_read_only(self):
         self.task(20, start=1)

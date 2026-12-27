@@ -107,13 +107,14 @@ def _io_bytes(data):
     return int(_field(lines, b"\nread_bytes:")) + int(_field(lines, b"\nwrite_bytes:"))
 
 
-def _cgroup(directory):
+def _cgroup(directory, *, retry_emfile=False):
     try:
         for line in _file(directory, "cgroup").splitlines():
             if line.startswith(b"0::/"):
                 return os.fsdecode(line[3:])
-    except OSError:
-        pass
+    except OSError as error:
+        if retry_emfile and error.errno == errno.EMFILE:
+            raise
     return ""
 
 
@@ -126,9 +127,10 @@ def _shared_group(directory, group, groups, candidates):
             if os.stat(os.fspath(_CGROUP) + path, follow_symlinks=False).st_ino == group:
                 groups[group] = path
                 return path
-        except OSError:
-            pass
-    path = _cgroup(directory)
+        except OSError as error:
+            if error.errno == errno.EMFILE:
+                raise
+    path = _cgroup(directory, retry_emfile=True)
     if group and path and ".." not in path.split("/"):
         candidates[group] = path
     return path
@@ -149,8 +151,9 @@ def _read_pinned(pid, reader, user, group_uid, groups, candidates):
             else:
                 disk = _io_bytes(data)
                 reader.io_data = data
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as error:
+            if isinstance(error, OSError) and error.errno == errno.EMFILE:
+                raise
     if disk is None:
         reader.io_data = None
     if group_uid is None or uid == group_uid:
@@ -165,7 +168,7 @@ def _read_pinned(pid, reader, user, group_uid, groups, candidates):
     return reader.previous
 
 
-def _read_process(pid, *, counters=True, scope=False, path=None, group_uid=None):
+def _read_process(pid, *, counters=True, scope=False, path=None, group_uid=None, retry_emfile=False):
     # A single directory descriptor prevents mixing recycled PIDs.
     directory = os.open(path or _PROC / str(pid), os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -174,10 +177,11 @@ def _read_process(pid, *, counters=True, scope=False, path=None, group_uid=None)
         if counters:
             try:
                 disk = _io_bytes(_file(directory, b"io"))
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as error:
+                if retry_emfile and isinstance(error, OSError) and error.errno == errno.EMFILE:
+                    raise
         if (counters or (scope and owned)) and (group_uid is None or uid == group_uid):
-            cgroup = _cgroup(directory)
+            cgroup = _cgroup(directory, retry_emfile=retry_emfile)
         return _Process(pid, stat.start, stat.parent, uid, stat.comm, stat.state, stat.threads,
                         stat.memory, stat.ticks, disk, cgroup, owned)
     finally:
@@ -245,12 +249,20 @@ def _snapshot(group_uid=None, readers=None, limit=0):
         if limit:
             try:
                 reader = readers.get(pid)
-                if reader is None and len(readers) < limit:
-                    reader = readers[pid] = process_reader.ProcessFiles(pid, root + name)
-                if reader is not None:
-                    process = _read_pinned(pid, reader, user, group_uid, groups, candidates)
-                    processes[process.pid] = process
-                    continue
+                temporary = False
+                if reader is None:
+                    reader = process_reader.ProcessFiles(pid, root + name)
+                    temporary = len(readers) >= limit
+                    if not temporary:
+                        readers[pid] = reader
+                # Beyond the cache limit, use the same fresh identity and
+                # shared group lookup but hold the pair for just this PID.
+                try:
+                    processes[pid] = _read_pinned(pid, reader, user, group_uid, groups, candidates)
+                finally:
+                    if temporary:
+                        reader.close()
+                continue
             except (OSError, ValueError, IndexError) as error:
                 if isinstance(error, OSError) and error.errno == errno.EMFILE:
                     raise
@@ -259,7 +271,7 @@ def _snapshot(group_uid=None, readers=None, limit=0):
                 if failed := readers.pop(pid, None):
                     failed.close()
         try:
-            processes[pid] = _read_process(pid, path=root + name, group_uid=group_uid)
+            processes[pid] = _read_process(pid, path=root + name, group_uid=group_uid, retry_emfile=bool(limit))
         except (OSError, ValueError, IndexError) as error:
             if limit and isinstance(error, OSError) and error.errno == errno.EMFILE:
                 raise
