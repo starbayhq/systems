@@ -144,7 +144,8 @@ def _read_process(pid, *, counters=True, scope=False, path=None, group_uid=None,
                 disk = _io_bytes(_file(directory, "io"))
             except (OSError, ValueError):
                 pass
-        if (counters or scope) and (group_uid is None or uid == group_uid):
+        # GPU and network lookups only use scopes for owned processes.
+        if (counters or (scope and owned)) and (group_uid is None or uid == group_uid):
             cgroup = _cgroup(directory, groups, group)
         return _Process(pid, stat.start, stat.parent, uid, stat.comm, stat.state, stat.threads,
                         stat.memory, stat.ticks, disk, cgroup, owned)
@@ -630,7 +631,7 @@ class Workloads:
     def app_leaders(self, now, windows):
         """Show only the busiest named apps for this user's resource graphs."""
         self.constraints.clear()
-        self._sample(now)
+        self._sample(now, group_uid=os.getuid())
         apps, _ = self._rows(dict(mode="apps", mine=True, windows=windows), leaders_only=True)
         leaders = {}
         for field in ("cpu", "memory", "io"):

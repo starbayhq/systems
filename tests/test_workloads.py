@@ -764,7 +764,9 @@ class WorkloadTests(unittest.TestCase):
         mine = jobs.gpu_groups({21: dict(memory=111)}, windows)
         self.assertEqual(mine, dict(rows=[dict(name="mine", memory=111, members=1,
                                                activity=None, partial=False)], partial=False))
-        together = jobs.gpu_groups({20: dict(memory=333), 21: dict(memory=111)}, windows)
+        with patch.object(jobs, "_file", wraps=jobs._file) as read:
+            together = jobs.gpu_groups({20: dict(memory=333), 21: dict(memory=111)}, windows)
+            self.assertEqual([c.args[1] for c in read.call_args_list].count("cgroup"), 1)
         self.assertEqual(together, dict(mine, otherUsers=True))
 
     def test_gpu_groups_bound_queries_and_sort_largest_allocations_first(self):
@@ -799,7 +801,7 @@ class WorkloadTests(unittest.TestCase):
               patch.object(self.jobs, "_build_listing", side_effect=AssertionError),
               patch.object(jobs._Process, "actionable", side_effect=AssertionError)):
             self.assertEqual(self.jobs.app_leaders(1, windows), dict(memory=memory))
-            snapshot.assert_called_once_with(None)
+            snapshot.assert_called_once_with(os.getuid())
             self.host(1400)
             self.task(20, pages=10, ticks=128, disk=20)
             self.task(21, parent=20, pages=11, ticks=132, disk=20)
@@ -812,6 +814,25 @@ class WorkloadTests(unittest.TestCase):
             self.host(1800)
             self.assertEqual(self.jobs.app_leaders(5, windows), dict(memory=memory))
             self.assertEqual(snapshot.call_count, 3)
+
+    def test_app_leaders_skip_other_users_groups_but_keep_rates_for_tasks(self):
+        self.task(20, start=1, group="/app-Editor.scope")
+        self.task(21, start=2, group="/app-Editor.scope")
+        self.task(22, start=3, uid=1001, group="/app-Browser.scope", pages=100)
+        self.task(23, start=4, uid=0, group="/system.slice/logger.service")
+        with patch.object(jobs, "_file", wraps=jobs._file) as read:
+            self.assertEqual(self.jobs.app_leaders(1, []), dict(memory=dict(name="Editor", value=8 * jobs._PAGE)))
+            self.assertEqual([c.args[1] for c in read.call_args_list].count("cgroup"), 2)
+            read.reset_mock()
+            self.host(1200)
+            self.task(20, start=1, group="/app-Editor.scope", ticks=120, disk=30)
+            self.task(22, start=3, uid=1001, group="/app-Browser.scope", ticks=150, disk=70)
+            rows = self.jobs.poll(3, dict(mode="processes", sort="pid"))["rows"]
+            self.assertEqual([c.args[1] for c in read.call_args_list].count("cgroup"), 4)
+        self.assertEqual([(r["key"], r["app"], r["cpu"], r["io"]) for r in rows], [
+            ("20:1", "Editor", 10, 20), ("21:2", "Editor", 0, 0),
+            ("22:3", "Browser", 25, 60), ("23:4", "", 0, 0)])
+        self.assertEqual(self.jobs._processes[23].cgroup, "/system.slice/logger.service")
 
     def test_app_leaders_clear_visible_tasks_and_ignore_reused_pids(self):
         self.task(20)
