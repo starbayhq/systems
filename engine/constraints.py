@@ -1,5 +1,6 @@
 """Evidence of recent resource constraints in a bounded set of cgroup v2 jobs."""
 
+from functools import lru_cache
 from itertools import islice
 from math import isfinite
 import os
@@ -10,6 +11,8 @@ import re
 _MAX_GROUPS = 192
 _MIN_PRESSURE = 5.0  # Some task stalled for at least 5% of the 10-second PSI average.
 _MEMORY = {"high": b"high", "max": b"max", "oomKill": b"oom_kill"}
+_THROTTLED = re.compile(rb"^[ \t]*nr_throttled[ \t]+([0-9]{1,20})[ \t]*$", re.M)
+_AVERAGE = re.compile(rb"^some[ \t]+avg10=(\d{1,3}(?:\.\d+)?)(?=\s|$)", re.M)
 _PRIORITY = {"oomKill": 4, "max": 3, "high": 2, "throttled": 1, "pressure": 0}
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -67,15 +70,19 @@ def _number(raw):
     return None
 
 
-def _fields(data):
-    return {pair[0]: _number(pair[1]) for line in (data or b"").splitlines()
-            if len(pair := line.split()) == 2}
+@lru_cache(maxsize=16)
+def _memory_events(data):
+    # Most groups have identical zero event counts. Reuse the parsed
+    # result only for exact matches, never cache files or their freshness.
+    fields = {pair[0]: _number(pair[1]) for line in (data or b"").splitlines()
+              if len(pair := line.split()) == 2}
+    return {key: fields.get(field) for key, field in _MEMORY.items()}
 
 
 def _pressure(fd, resource):
     file = "io" if resource == "disk" else resource
     data = _read(fd, file + ".pressure") or b""
-    match = re.search(rb"^some[ \t]+avg10=(\d{1,3}(?:\.\d+)?)(?=\s|$)", data, re.M)
+    match = _AVERAGE.search(data)
     if match and (value := float(match[1])) <= 100:
         return value
     return None
@@ -138,10 +145,9 @@ class Constraints:
                 identity = (path, stat.st_dev, stat.st_ino)
                 mem = _read(fd, "memory.events.local")
                 local = mem is not None
-                memory = _fields(mem if local else _read(fd, "memory.events"))
-                cpu = _fields(_read(fd, "cpu.stat"))
-                values = {key: memory.get(field) for key, field in _MEMORY.items()}
-                values["throttled"] = cpu.get(b"nr_throttled")
+                values = _memory_events(mem if local else _read(fd, "memory.events")).copy()
+                count = _THROTTLED.search(_read(fd, "cpu.stat") or b"")
+                values["throttled"] = int(count[1]) if count else None
                 fresh[identity] = (local, values)
                 was_local, previous = self._previous.get(identity, (local, {}))
                 deltas = {}

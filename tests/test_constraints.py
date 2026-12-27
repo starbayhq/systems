@@ -51,6 +51,27 @@ class ConstraintsTest(unittest.TestCase):
         })
         self.assertFalse(self.sample(5, name))
 
+    def test_equal_memory_readings_keep_distinct_cpu_events(self):
+        common = {"memory.events.local": "high 7\nmax 0\noom_kill 0\n"}
+        for path, count in (("/a", 4), ("/b", 9)):
+            self.write(path, **common, **{"cpu.stat": f"usage_usec 800\nnr_throttled {count}\n"})
+        self.assertFalse(self.sample(1, "/a", "/b"))
+        self.write("/a", **{"cpu.stat": "usage_usec 902\n\tnr_throttled\t6 \nthrottled_usec 90\n"})
+        self.write("/b", **{"memory.events.local": "high 9\nmax 1\noom_kill 0\n"})
+        a, b = sorted(self.sample(2, "/a", "/b"), key=lambda row: row["path"])
+        self.assertEqual(a["events"], dict(high=0, max=0, oomKill=0, throttled=2))
+        self.assertEqual(b["events"], dict(high=2, max=1, oomKill=0, throttled=0))
+        self.assertFalse(self.sample(3, "/a", "/b"))
+
+    def test_only_exact_valid_throttling_counter_rows_advance(self):
+        for malformed in ("xnr_throttled 3", "nr_throttled_usec 3", "nr_throttled 3 extra",
+                          "nr_throttled 3.0", "nr_throttled 123456789012345678901", "nr_throttled\n3"):
+            with self.subTest(malformed=malformed):
+                self.monitor.clear()
+                for now, value in enumerate(("nr_throttled 1", malformed, "nr_throttled 9")):
+                    self.write("/task", **{"cpu.stat": value})
+                    self.assertFalse(self.sample(now, "/task"))
+
     def test_shared_parent_limit_keeps_its_own_usage(self):
         paths = ["/build.slice/compiler", "/build.slice/linker", "/build.slice/linker"]
         for name in paths:
