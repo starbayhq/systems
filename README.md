@@ -80,7 +80,7 @@ Systems can measure ongoing TCP transfers for your account, including transfers 
 
 ## Resource history
 
-Open **Processor**, **Memory** or **Graphics** and choose **1h**, **24h**, **7d** or **30d**. Turn on **Save resource history** to start collecting usage and available temperatures for all three. Everything stays on this computer. The bar takes a brief reading about every five minutes when the panel is closed. An open window takes more frequent readings.
+Open **Processor**, **Memory** or **Graphics** and choose **1h**, **24h**, **7d** or **30d**. Turn on **Save resource history** to start collecting usage and available temperatures for all three. Everything stays on this computer. A visible window takes frequent readings. A hidden window or the bar with its panel closed takes a brief reading about every five minutes.
 
 Point at a bar to compare average use with the highest reading. Gaps mean no readings were taken. Choose **Live** to return. You can stop saving or choose **Clear… → Clear and stop** to erase these readings without touching your network totals. [How resource history works](docs/engineering.md#resource-history)
 
@@ -120,6 +120,8 @@ In **Tasks**, click a column heading to see the top results. Your previous selec
 Press **Ctrl+F** to search. **Enter** or **↓** selects the first match immediately. **Esc** clears the search. If you’ve scrolled past the selected task, **↓** starts at the first fully visible row and **↑** starts at the last. Enter selects a visible row before it can switch windows.
 
 Use the menu to sample every 1, 2 or 5 seconds and show 30 seconds, 1 minute or 5 minutes of history. Live graphs and refresh settings last for the open session. Resuming starts a fresh graph. Switching into or out of Tasks or Insights also resumes sampling.
+
+When the desktop stops drawing a hidden window, Systems suspends live scans. Returning starts fresh readings and leaves a gap in the graph for the time away. A window you can still see on another monitor keeps updating. If you pressed **Pause**, it stays paused across workspace changes.
 
 ## Development
 

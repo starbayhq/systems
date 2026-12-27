@@ -18,6 +18,7 @@ ShellRoot {
         visible: true
         onClosed: Qt.quit()
         Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
+        Local.WindowExposure { session: desk.session }
         Local.Desk {
             id: desk
             standalone: true

@@ -240,12 +240,50 @@ print(" ".join(sorted(sys.modules)))
 
     def test_checkpoint_accepts_no_options(self):
         with patch.object(monitor, "Network") as network:
-            for extra in ({"query": {}}, {"insights": True}, {"recordHistory": True}, {"detail": "disk"}):
-                with self.assertRaises(ValueError):
-                    self.panel.reply(dict(seq=1, op="checkpoint", **extra))
+            for op in ("checkpoint", "background"):
+                for extra in ({"query": {}}, {"insights": True}, {"recordHistory": True}, {"detail": "disk"}):
+                    with self.assertRaises(ValueError):
+                        self.panel.reply(dict(seq=1, op=op, **extra))
             network.assert_not_called()
         self.devices.read.assert_not_called()
         self.work.poll.assert_not_called()
+
+    def test_background_discards_action_targets_and_skips_live_collectors(self):
+        self.work.poll.return_value = {"detail": dict(key="11:22", visible=True, canEnd=True)}
+        self.panel.reply(dict(seq=1, query={"selected": "11:22"}))
+        self.assertEqual(self.panel.selected, "11:22")
+        with patch.object(monitor, "checkpoint") as save, patch.object(monitor, "resource_checkpoint") as sample:
+            self.assertEqual(self.panel.reply(dict(seq=2, op="background")), {"seq": 2, "checkpoint": True})
+            save.assert_called_once_with(self.panel.traffic, None)
+            sample.assert_not_called()
+        self.devices.read.assert_called_once()
+        self.work.poll.assert_called_once()
+        self.work.clear.assert_called_once()
+        self.assertIsNone(self.panel.selected)
+        for op in ("view", "signal"):
+            with self.assertRaises(ValueError):
+                self.panel.reply(dict(seq=3, op=op, query={"selected": "11:22"}, key="11:22", force=False))
+        self.work.signal.assert_not_called()
+        self.assertIn("jobs", self.panel.reply(dict(seq=4, op="restart", query={})))
+
+    def test_hidden_window_saves_network_and_only_opted_in_resources(self):
+        self.private_network()
+        panel = self.persistent_panel()
+        self.enterContext(patch.object(monitor.time, "time", return_value=1_800_000_000))
+        with patch.object(monitor.Network, "counters", return_value={"a": (10, 15)}) as counters:
+            panel.reply(dict(seq=1, op="background"))
+            self.devices.history_sample.assert_not_called()
+            self.assertFalse(panel.trends.path.exists())
+            panel.trends.sample([], 1, 1, recording=True, expected_revision="")
+            self.devices.history_sample.return_value = [dict(kind="memory", key="memory", value=43)]
+            counters.return_value = {"a": (20, 35)}
+            self.assertEqual(panel.reply(dict(seq=2, op="background")), {"seq": 2, "checkpoint": True})
+            self.devices.history_sample.assert_called_once()
+            self.assertEqual(json.loads(panel.history.path.read_bytes())["total"], [10, 20])
+            chart = panel.trends.sample([], 2, monitor.time.time(), key="memory", span=3600)["history"]
+            self.assertEqual(chart["rows"][-1]["average"], 43)
+        self.devices.read.assert_not_called()
+        self.collector.assert_not_called()
 
     def test_paused_owner_checkpoints_across_month_with_an_active_reader(self):
         root = self.private_network()

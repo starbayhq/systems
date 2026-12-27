@@ -231,9 +231,14 @@ ShellRoot {
         session.record(packet)
         if (session.points.length !== 601 || session.points[0].at !== 0.5
             || session.points[600].values.memory !== 75 || data[0].at !== 0) return false
-        packet.at = 601
-        session.record(packet)
-        return session.points.length === 1 && session.points[0].at === 601
+        packet.at = 312
+        session.record(packet, true)
+        const next = session.points
+        if (!next[next.length - 1].afterGap || next[next.length - 2].at !== 300.5
+            || next[next.length - 1].values.memory !== 75) return false
+        packet.at = 613
+        session.record(packet, true)
+        return session.points.length === 1 && session.points[0].at === 613
     }
 
     function pinHint(desk) {

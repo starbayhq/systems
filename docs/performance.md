@@ -2,6 +2,12 @@
 
 On this workstation, the standalone window used under 1% of a single logical CPU on the pages tested at the default two-second refresh. These are short local measurements. Other hardware, process counts, refresh settings and themes can change the results.
 
+## Tasks on another workspace
+
+On 27 December 2026 we moved Tasks off-screen in a private Sway session with real Linux readings and software rendering. Before the change, it ran six full refreshes in 12 seconds. With the new desktop observer it stopped live polling about 0.6 seconds after the switch. During the next 307 seconds it ran one scheduled history check and no task scans. Network counters and the enabled resource history both advanced. The app and helper together averaged 0.0058% of one logical CPU over that interval.
+
+The first fresh Tasks reply arrived 44 ms after switching back. Rate calculations still need a second reading. A visible window continued updating when a second tile had focus. The [desktop test](../tests/check_window.py) repeats the workspace and manual pause checks with synthetic data. The compositor decides whether a hidden window receives frames, so other desktops may behave differently.
+
 ## Local performance pass
 
 We alternated the previous build (`1ef9d79`) and the updated helper on the same workstation. Each row shows median CPU time for one operation. The two background checks run about once every five minutes. Changing the refresh setting in the open window leaves this schedule alone.

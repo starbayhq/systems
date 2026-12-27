@@ -106,7 +106,8 @@ Canvas {
                     firstX = x
                 } else pen.lineTo(x, y)
                 ++count
-                continue
+                // Never draw a line across an interval we didn't observe.
+                if (!data[i + 1]?.afterGap) continue
             }
             if (!count) continue
             if (count > 1) {

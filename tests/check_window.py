@@ -40,8 +40,8 @@ def private_runtime():
     return home
 
 
-def wait_for(condition, message):
-    until = time.monotonic() + 4
+def wait_for(condition, message, timeout=4):
+    until = time.monotonic() + timeout
     while time.monotonic() < until:
         if result := condition():
             return result
@@ -80,6 +80,39 @@ def check(folder, log):
         modifiers = [] if key == "Escape" else ["-M", "ctrl"]
         run("wtype", "-s", "120", *modifiers, "-k", key, "-s", "80")
 
+    def check_exposure(scans):
+        private_runtime()
+        workspaces = json.loads(run("swaymsg", "-t", "get_workspaces", "-r", output=subprocess.PIPE))
+        original = next(item["num"] for item in workspaces if item["focused"])
+
+        def switch(number):
+            run("swaymsg", "workspace", "number", str(number))
+
+        wait_for(lambda: b"T" in scans.read_bytes(), "Tasks did not warm up.")
+        switch(original + 1)
+        # Let the compositor finish its last frame, then wait longer than
+        # the normal two-second refresh. Inactive windows remain mapped.
+        time.sleep(.8)
+        before = scans.read_bytes()
+        time.sleep(2.3)
+        if scans.read_bytes() != before:
+            raise SystemExit("Tasks kept scanning an off-screen workspace.")
+        switch(original)
+        wait_for(lambda: scans.read_bytes().startswith(before + b"R"),
+                 "Returning did not promptly reset the live task readings.", timeout=1.5)
+
+        keypress("p")
+        before = scans.read_bytes()
+        switch(original + 1)
+        time.sleep(.8)
+        switch(original)
+        time.sleep(2.3)
+        if scans.read_bytes() != before:
+            raise SystemExit("The workspace switch cancelled a manual pause.")
+        keypress("p")
+        wait_for(lambda: scans.read_bytes().startswith(before + b"R"),
+                 "Resuming a paused window did not restart Tasks.", timeout=1.5)
+
     bundle = folder / APP_ID
     for tool in ("package", "desktop"):
         run(sys.executable, "-IBS", SOURCE / "tools" / (tool + ".py"), bundle)
@@ -98,6 +131,8 @@ def check(folder, log):
     engine = monitor.parent / "engine"
     shutil.copyfile(folder / "plugin/engine/__init__.py", engine / "__init__.py")
     shutil.copytree(folder / "plugin/engine/sample", engine / "sample")
+    scans = engine / "sample/task-scans"
+    scans.touch()
     shutil.rmtree(bundle)
 
     # Use the exact desktop ID and option boundary used by the bar's Open window.
@@ -114,6 +149,8 @@ def check(folder, log):
     for key, title in (("2", "Tasks · Systems"), ("3", "Insights · Systems"), ("Escape", "Systems")):
         keypress(key)
         wait_for(lambda: current(title), f"Window did not navigate to {title}.")
+        if key == "2":
+            check_exposure(scans)
     keypress("q")
     wait_for(lambda: not windows() and not Path(f"/proc/{first['pid']}").exists(), "Ctrl+Q did not exit.")
 
@@ -147,4 +184,4 @@ if __name__ == "__main__":
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, SystemExit):
             print(log.read_text(errors="replace")[-3000:], file=sys.stderr)
             raise
-        print("Desktop launcher, single instance, narrow layout, keyboard navigation and exit passed.")
+        print("Desktop launch, single instance, narrow layout, workspace suspension, pause, navigation and exit passed.")

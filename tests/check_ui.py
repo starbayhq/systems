@@ -100,6 +100,10 @@ network._links = moving_links
 # selection by growing the other process. Neither PID changes.
 poll = workloads.Workloads.poll
 def moving_processes(self, now, query):
+    # The private standalone test watches for scans and fresh rate baselines.
+    if (data / "task-scans").exists():
+        with (data / "task-scans").open("ab") as output:
+            output.write(b"R" if self._now is None else b"T")
     if query.get("mode") == "services":
         (data / "732/cgroup").write_text("0::/system.slice/pipewire.service")
         path = data / "732/stat"
@@ -195,7 +199,7 @@ def main():
                               r"Injection of parameters|PANEL_FAIL", output)):
                 raise SystemExit(output[-6000:] or "Shell test exited without output.")
         if curve:
-            print("Bar icon passed at 100%, 125%, 160% and 200%.")
+            print("Bar icon and workspace graph gap passed at 100%, 125%, 160% and 200%.")
             return
         checkpoint = state / "systems/network-history.json"
         if not checkpoint.is_file() or checkpoint.stat().st_mode & 0o077:

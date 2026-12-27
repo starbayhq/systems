@@ -11,17 +11,35 @@ ShellRoot {
     Testing.TestResult { id: frame }
     FloatingWindow {
         visible: true
-        implicitWidth: 64
-        implicitHeight: 32
+        implicitWidth: 100
+        implicitHeight: 64
         Rectangle {
             id: canvas
-            anchors.fill: parent
+            width: parent.width
+            height: 32
             color: "black"
             Local.SignalIcon {
                 id: wave
                 anchors.centerIn: parent
                 ink: "white"
                 displaySize: 12
+            }
+        }
+        Rectangle {
+            id: chart
+            anchors.bottom: parent.bottom
+            width: parent.width
+            height: 32
+            color: "black"
+            // Memory has a reading immediately after returning. Even so,
+            // neither the line nor its fill should bridge the hidden interval.
+            Local.History {
+                anchors.fill: parent
+                miniature: true
+                tint: "white"
+                channel: "memory"
+                samples: [{at:0, values:{memory:50}}, {at:2, values:{memory:50}},
+                    {at:6, values:{memory:50}, afterGap:true}, {at:8, values:{memory:50}}]
             }
         }
     }
@@ -38,8 +56,16 @@ ShellRoot {
                     if (channel >= 247) solids++
                 }
             }
-            const pass = wave.rendererType === Shape.CurveRenderer && edges >= 8 && solids >= 4
-            console.log(pass ? "CURVE_PASS" : "CURVE_FAIL", wave.rendererType, edges, solids)
+            const trace = frame.grabImage(chart)
+            function peak(fraction) {
+                const column = Math.floor(trace.width * fraction)
+                let value = 0
+                for (let y = 0; y < trace.height; ++y) value = Math.max(value, trace.red(column, y))
+                return value
+            }
+            const gap = peak(.125) > 90 && peak(.5) < 8 && peak(.875) > 90
+            const pass = wave.rendererType === Shape.CurveRenderer && edges >= 8 && solids >= 4 && gap
+            console.log(pass ? "CURVE_PASS" : "CURVE_FAIL", wave.rendererType, edges, solids, gap)
             Qt.quit()
         }
     }

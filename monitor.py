@@ -23,9 +23,10 @@ def checkpoint(traffic, history):
         history.sample(totals, now, time.time(), session, checkpoint=True)
 
 
-def resource_checkpoint():
-    """One brief reading from the bar, after releasing the network writer."""
-    trends = Trends()
+def resource_checkpoint(trends=None):
+    """One opt-in reading for a closed bar or a hidden desktop window."""
+    if trends is None:
+        trends = Trends()
     try:
         if trends.enabled():
             from engine.instruments import Instruments
@@ -67,6 +68,16 @@ class Panel:
         self.selected = detail["key"] if detail and detail["canEnd"] and detail["visible"] else None
         return jobs
 
+    def reset_live(self):
+        """Discard stale rates and action targets without losing saved counters."""
+        self.app_network = None
+        self.selected = None
+        self.devices.reset()
+        if self.work is not None:
+            self.work.clear()
+        self.health.clear()
+        self.listing = self.inspecting = self.tracking = False
+
     def resources(self, message, result, visible, wall):
         key, span = message.get("detail"), message.get("trendSpan")
         if not (visible and isinstance(key, str) and type(span) is int and span in RANGES
@@ -99,25 +110,24 @@ class Panel:
             raise ValueError("incorrect request")
         if inspect and query is not None:
             raise ValueError("unexpected query")
-        if operation == "checkpoint":
+        if operation in ("checkpoint", "background"):
             if len(message) != 2:
                 raise ValueError("unexpected checkpoint options")
             self.app_network = None
             checkpoint(self.traffic, self.history)
+            # A manual pause keeps the snapshot for browsing. A hidden
+            # window will request fresh rows before accepting task actions.
+            if operation == "background":
+                self.reset_live()
+                if self.trends is not None:
+                    resource_checkpoint(self.trends)
             return {"seq": seq, "checkpoint": True}
         if operation == "view":
             if self.listing and query is not None:
                 return {"seq": seq, "jobs": self.present(self.work.view(query))}
             raise ValueError("no workload snapshot")
         if operation == "restart":
-            self.app_network = None
-            self.devices.reset()
-            if self.work is not None:
-                self.work.clear()
-            self.health.clear()
-            self.listing = False
-            self.inspecting = False
-            self.tracking = False
+            self.reset_live()
         result = {"seq": seq}
         if operation == "signal":
             key, force = message.get("key"), message.get("force")

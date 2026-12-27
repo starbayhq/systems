@@ -78,7 +78,12 @@ Item {
     property var points: []
     property bool failed: false
     property bool waiting: false
-    property bool pausePending: false
+    property bool pauseRequested: false
+    // The same controls that must wait during a manual pause must also
+    // discard confirmations until the first current snapshot on return.
+    property bool background: false
+    property bool resumePending: false
+    readonly property bool pausePending: pauseRequested || resumePending
     property var historyChange: null
     readonly property bool canPause: !failed && meters.length > 0 && !pausePending && !historyChange && !trendChange && !driveAction
     property string notice: ""
@@ -144,7 +149,7 @@ Item {
         return items
     }
     function visit(pid) {
-        if (!pid || !listing || paused) return
+        if (!pid || !listing || paused || pausePending) return
         for (const win of Hyprland.toplevels.values) {
             if (win.lastIpcObject?.pid === pid && win.wayland) {
                 win.wayland.activate()
@@ -184,14 +189,14 @@ Item {
         if (!waiting && revision !== sentRevision) dispatch("view")
     }
     function endTask(key, force) {
-        if (waiting || paused || !listing || !key || revision !== sentRevision || query.selected !== key
+        if (waiting || paused || pausePending || !listing || !key || revision !== sentRevision || query.selected !== key
             || tasks?.detail?.key !== key || !tasks.detail.canEnd || !tasks.detail.visible) return
         edit.stop()
         dispatch("signal", {key, force})
     }
     function togglePause() {
         if (!canPause) return
-        if (!paused && waiting && sentOp !== "view") pausePending = true
+        if (!paused && waiting && sentOp !== "view") pauseRequested = true
         else paused = !paused
     }
     function saveHistory(enabled) {
@@ -200,7 +205,7 @@ Item {
         if (!waiting) applyHistoryChange()
     }
     function applyHistoryChange() {
-        if (detailKey !== "network" || paused || fresh) {
+        if (detailKey !== "network" || paused || (fresh && !resumePending)) {
             historyChange = null
             announce("traffic.settingFailed")
             return
@@ -215,7 +220,7 @@ Item {
     }
     function applyTrendChange() {
         const request = trendChange
-        if (detailKey !== request.key || trendSpan !== request.span || paused || fresh) {
+        if (detailKey !== request.key || trendSpan !== request.span || paused || (fresh && !resumePending)) {
             trendChange = null
             announce("trends.failed")
             return
@@ -223,7 +228,7 @@ Item {
         request.ticket = serial + 1
         dispatch("tick", Object.assign({trendRevision:request.revision}, request.change))
     }
-    function record(packet) {
+    function record(packet, afterGap = false) {
         health = packet.health || null
         uptime = packet.uptime
         const resource = packet.trends
@@ -254,11 +259,12 @@ Item {
                     c => c.path === old.path && c.resource === old.resource && c.reason === old.reason))).slice(0,12)
             }
         }
-        // A fast follow-up request still updates the page, but doesn't need a
-        // second graph sample. Resume and retry both start with empty points.
+        // A fast follow-up request updates the page without duplicating a
+        // sample. The first reading back on screen must start its own line.
         const data = points
-        if (data.length && packet.at - data[data.length - 1].at <= 0.25) return
+        if (!afterGap && data.length && packet.at - data[data.length - 1].at <= 0.25) return
         const row = {at:packet.at, time, values:{}, leaders:packet.insights?.leaders}
+        if (afterGap) row.afterGap = true
         if (trackApps && canTrack && packet.apps) row.apps = packet.apps
         for (const item of meters) {
             row.values[item.key] = item.value
@@ -278,6 +284,10 @@ Item {
     }
     function dispatch(op, extra = {}) {
         if (failed || !ready || (paused && op !== "view")) return
+        // Honor a recording change submitted just before the window went
+        // away. Only an ordinary live reading can consume the restart.
+        const setting = "recordHistory" in extra || "trendRevision" in extra
+        if (background && !paused && !setting) return
         if (waiting) {
             if (op !== "view") needsPoll = true
             return
@@ -287,7 +297,7 @@ Item {
             tick.stop()
             needsPoll = false
         }
-        if (fresh && op === "tick") {
+        if (fresh && op === "tick" && !setting) {
             op = "restart"
             fresh = false
         }
@@ -327,9 +337,9 @@ Item {
     // Share the existing writer without sending window data, changing the
     // current task query or advancing the frozen graph.
     function checkpoint() {
-        if (!paused || failed || !ready) return
+        if ((!paused && !background) || failed || !ready) return
         checkpointPending = waiting
-        if (!waiting) sendRequest({seq:++serial, op:"checkpoint"})
+        if (!waiting) sendRequest({seq:++serial, op:paused ? "checkpoint" : "background"})
     }
     function sendRequest(payload) {
         sentOp = payload.op
@@ -344,22 +354,23 @@ Item {
         try {
             const packet = JSON.parse(line)
             if (packet.error || packet.seq !== serial) return fault()
-            if (sentOp === "checkpoint") {
+            if (sentOp === "checkpoint" || sentOp === "background") {
                 if (packet.checkpoint !== true) return fault()
-                if (!paused) dispatch("tick")
+                if (!paused && !background) dispatch("tick")
                 else if (checkpointPending) checkpoint()
-                else if (listing && revision !== sentRevision && !edit.running) dispatch("view")
+                else if (paused && listing && revision !== sentRevision && !edit.running) dispatch("view")
                 return
             }
             if (packet.effect) announce(packet.effect)
             const poll = sentOp !== "view"
+            const restarted = sentOp === "restart"
             const warmingUp = (trackApps && canTrack && !points[points.length - 1]?.apps)
                 || (networkAppsEnabled && !!packet.networkApps?.warming)
-            if (poll && !paused && !fresh) record(packet)
+            if (poll && !paused && !fresh) record(packet, restarted && resumePending)
             if (refreshingDrive && refreshTicket === packet.seq) refreshingDrive = null
-            if (packet.jobs && listing) {
+            if (packet.jobs && listing && !fresh) {
                 hasSnapshot = true
-                if (revision === sentRevision && !fresh) {
+                if (revision === sentRevision) {
                     // When a page disappears, keep the page actually shown.
                     // Otherwise the next poll can jump back as new tasks start.
                     const offset = packet.jobs.offset
@@ -368,26 +379,29 @@ Item {
                     tasks = packet.jobs
                 }
             }
+            if (resumePending && !fresh && (!listing || (packet.jobs && revision === sentRevision)))
+                resumePending = false
             if (historyChange?.ticket === serial) historyChange = null
             else if (historyChange) applyHistoryChange()
             if (trendChange?.ticket === serial) trendChange = null
             else if (trendChange && !waiting) applyTrendChange()
-            if (pausePending) {
-                pausePending = false
+            if (pauseRequested) {
+                pauseRequested = false
                 paused = true
             }
             replyProcessed(packet.effect || "")
             // An explicit action may already have started the next request.
             if (waiting) return
-            if (paused && checkpointPending) checkpoint()
-            else if (needsPoll && !paused) dispatch("tick")
+            if ((paused || background) && checkpointPending) checkpoint()
+            else if (background && !paused) return
+            else if ((needsPoll || fresh) && !paused) dispatch("tick")
             else {
                 if (poll && !paused) {
                     // Rates need two readings. Keep the first Overview interval
                     // above the 250 ms graph cutoff without changing live refresh.
                     const waitingForCpu = packet.jobs && tasks?.rows?.length && !tasks.rows.some(r => r.cpu != null)
                     if (warmingUp || waitingForCpu) tick.interval = 550
-                    else if (points.length < 2) tick.interval = page === "overview" ? 350 : 550
+                    else if (restarted || points.length < 2) tick.interval = page === "overview" ? 350 : 550
                     else tick.interval = intervalMs
                     tick.restart()
                 }
@@ -402,7 +416,7 @@ Item {
         trendSpan = 0
         refreshingDrive = null
         historyChange = null
-        pausePending = false
+        pauseRequested = resumePending = false
         trackApps = false
         showGpuApps = false
         ready = waiting = false
@@ -438,7 +452,7 @@ Item {
     Timer { id: modeUpdate; interval: 0; onTriggered: model.updateMode() }
     function updateMode() {
         if (!ready) return
-        pausePending = false
+        pauseRequested = false
         if (query.pss) query = Object.assign({}, query, {pss:""})
         revision++
         hasSnapshot = false
@@ -453,15 +467,35 @@ Item {
         tick.stop()
         checkpointPending = false
         if (paused) checkpoint()
-        else if (ready) {
-            fresh = true
-            points = []
-            networkApps = null
-            gpuReport = null
-            incidents = []
-            insights = null
-            dispatch("tick")
+        else if (ready) resume()
+    }
+    onBackgroundChanged: {
+        if (paused || pauseRequested || failed) return
+        checkpointPending = false
+        if (background) {
+            tick.stop()
+            edit.stop()
+            needsPoll = hasSnapshot = false
+            // Ignore replies already in flight, including an earlier restart
+            // if the workspace switched away again before its reply arrived.
+            resumePending = fresh = true
+        } else if (ready) {
+            if (listing) Hyprland.refreshToplevels()
+            resume()
         }
+    }
+    function resume() {
+        fresh = true
+        // A workspace switch keeps recent observations. Explicit Resume
+        // starts over, as the user may have been inspecting a frozen view.
+        if (!resumePending) {
+            points = []
+            incidents = []
+        }
+        networkApps = null
+        gpuReport = null
+        insights = null
+        dispatch("tick")
     }
     onIntervalMsChanged: if (tick.running) {
         tick.interval = intervalMs
@@ -469,7 +503,7 @@ Item {
     }
 
     CheckpointTimer {
-        enabled: model.ready && model.paused && !model.failed
+        enabled: model.ready && (model.paused || model.background) && !model.failed
         onDue: model.checkpoint()
     }
     Timer { id: tick; onTriggered: model.dispatch("tick") }
@@ -483,6 +517,7 @@ Item {
         onStarted: {
             if (!stdinEnabled) return
             model.ready = true
+            if (model.background) return deadline.stop()
             if (model.listing) Hyprland.refreshToplevels()
             model.dispatch("tick")
         }

@@ -40,7 +40,7 @@ Each minute can include up to one reading per second per metric across all open 
 
 The open chart keeps one set of interval totals in memory. Each refresh checks the database for changes in the same transaction that reads the recording preference. A change from either window, a different chart or a new minute causes a fresh read. The current window adds unpublished readings separately, checking the stored seconds to avoid double counting. A failed transaction discards the cached totals.
 
-The bar checks network counters on startup, about every five minutes when closed and near midnight. With resource history enabled it also checks CPU activity over a brief interval, memory and active graphics cards. This path skips per-core readings, pressure reports, process lists and drives. A paused view skips these resource samples, though other views can still record. A closed desktop app alone cannot record. Brief spikes between samples can go unobserved.
+The bar checks network counters on startup, about every five minutes when closed and near midnight. A hidden desktop window uses the same schedule. With resource history enabled they also check CPU activity over a brief interval, memory and active graphics cards. This path skips per-core readings, pressure reports, process lists and drives. A manually paused view skips these resource samples, though other views can still record. A closed desktop app alone cannot record. Brief spikes between samples can go unobserved.
 
 ## Related processes, services and sign-in
 
@@ -82,7 +82,9 @@ Saving history is on by default. The Network control saves the choice in a priva
 
 [Systems.qml](../Systems.qml) opens the panel. The [desktop entry](../desktop/starbay.systems.desktop) uses Omarchy’s launch-or-focus command and starts a [resizable window](../desktop/shell.qml) in its own Quickshell instance. Both load [Desk.qml](../ui/Desk.qml) and use the same Omarchy menu colors, typography and keyboard hints as Hatchway. A wide window shows the selected graph beside the overview. Narrowing the window keeps an explicitly selected resource open.
 
-Each [session](../ui/Session.qml) shares one [Python helper](../monitor.py) between the overview, resource details and tasks. The helper uses the standard library and exchanges JSON over private pipes. Closing the bar menu releases focus and closes the helper’s input so it can save its last readings and exit. The last page stays visible through Omarchy’s fade, then unloads. A screen lock removes it immediately. Reopening during the fade starts a fresh session. The independent window samples until paused or closed.
+Each [session](../ui/Session.qml) shares one [Python helper](../monitor.py) between the overview, resource details and tasks. The helper uses the standard library and exchanges JSON over private pipes. Closing the bar menu releases focus and closes the helper’s input so it can save its last readings and exit. The last page stays visible through Omarchy’s fade, then unloads. A screen lock removes it immediately. Reopening during the fade starts a fresh session.
+
+The [desktop observer](../ui/WindowExposure.qml) checks for a frame after a live reply or exposure change. If the compositor stops delivering frames, the session suspends its refresh timer. It keeps its network writer and schedules short history checks. Returning requests a new snapshot, rate baselines and calendar before enabling task actions. The first new observation starts a separate line in the live chart. Earlier points expire on the usual five-minute schedule. Manual pause keeps the frozen snapshot instead. An unfocused window that keeps receiving frames continues to update.
 
 The bar reserves space for the health summary and six resource rows on first open. Subsequent opens use the last row count held in memory. This keeps the controls in place while the first reading arrives. Different hardware or a longer warning can change the height. Overview takes its second sample after 350 ms to measure rates, then follows the selected refresh interval.
 
@@ -137,7 +139,7 @@ omarchy plugin validate .
 
 The graphical tests use disposable headless sessions. The panel test sends pointer events during a refresh, uses synthetic processes and guards against sending signals. The curve test renders the bar icon at 100%, 125%, 160% and 200% with Mesa OpenGL and checks the edges for intermediate shades.
 
-The desktop test launches the packaged app twice, checks that a single window remains, resizes it, navigates with the keyboard and quits. It checks [rapid navigation](../tests/TaskNavigation.qml) as tasks move between pages and groups, services change leaders and startup entries move. The [sort and search checks](../tests/TaskQueries.qml) use the real helper with synthetic processes. Real Hyprland window activation, process termination and hardware sleep transitions still need separate testing. The current interface is in English.
+The desktop test launches the packaged app twice, checks that a single window remains, resizes it, switches workspaces, navigates with the keyboard and quits. It checks that hidden Tasks stops scanning, starts fresh on return and respects a manual pause. It checks [rapid navigation](../tests/TaskNavigation.qml) as tasks move between pages and groups, services change leaders and startup entries move. The [sort and search checks](../tests/TaskQueries.qml) use the real helper with synthetic processes. Real Hyprland window activation, process termination and hardware sleep transitions still need separate testing. The current interface is in English.
 
 ## Screenshot tour
 
