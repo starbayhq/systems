@@ -607,12 +607,7 @@ Item {
     Timer { id: deadline; interval: 6000; onTriggered: model.fault() }
     Timer { id: clearNotice; interval: 7500; onTriggered: model.notice = "" }
     readonly property string helperPath: decodeURIComponent(Qt.resolvedUrl("../monitor.py").toString().slice(7))
-    // An outgoing helper gets a bounded interval to flush and exit.
-    Timer {
-        interval: model.background ? 4000 : 500
-        running: model.parked && source.running
-        onTriggered: source.running = false
-    }
+    ExitDeadline { target: source; active: model.parked; foreground: !model.background }
     CheckpointJob {
         id: idleCheck
         eligible: model.parked && model.background

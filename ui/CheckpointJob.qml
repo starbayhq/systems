@@ -30,10 +30,5 @@ Item {
         command: ["/usr/bin/python3", "-IBS", decodeURIComponent(
             Qt.resolvedUrl("../monitor.py").toString().slice(7)), "--baseline"]
     }
-    Timer {
-        // Give an in-flight write a short grace period on return.
-        interval: job.eligible ? 4000 : 500
-        running: job.busy
-        onTriggered: worker.running = false
-    }
+    ExitDeadline { target: worker; foreground: !job.eligible }
 }

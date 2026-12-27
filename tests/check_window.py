@@ -20,8 +20,8 @@ from check_ui import SOURCE, stage
 APP_ID = "starbay.systems"
 
 # Observe the disposable session between frames as well as after replies.
-# Deliver closely spaced checks while the first background job stalls.
-# Leave the timeout, calendar and live refresh cadence intact.
+# Simulate quick returns while the first background job stalls. They must
+# neither extend its deadline nor start overlapping checks.
 PROBE = """
     readonly property bool testRows: model.meters.length > 0 && !!model.tasks?.rows?.length
     onTestRowsChanged: if (model.listing && !testRows) console.log("TASKS_EMPTY")
@@ -39,12 +39,18 @@ PROBE = """
         id: schedule
         readonly property bool testParked: model.parked && !model.ready
         onTestParkedChanged: if (testParked && running) Qt.callLater(due)
-        property Connections repeats: Connections {
+        property bool firstCheck: true
+        property Connections observe: Connections {
             target: idleCheck
-            property bool sent: false
-            function onBusyChanged() {
-                if (!idleCheck.busy || sent) return
-                sent = true
+            function onBusyChanged() { if (!idleCheck.busy) schedule.firstCheck = false }
+        }
+        property Timer switches: Timer {
+            running: schedule.firstCheck && idleCheck.busy
+            interval: 200
+            repeat: true
+            onTriggered: {
+                model.background = false
+                model.background = true
                 schedule.due()
                 schedule.due()
             }
