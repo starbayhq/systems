@@ -6,8 +6,9 @@ From the project root, check capacity and run the two-cycle smoke test.
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 50 -- /usr/bin/python3 -IBS tests/check_stability.py
 
 For a sustained run, use --seconds 750 and append --cycles 12 --step-ms 1000.
-Each cycle takes 48 steps. Memory and FD medians cover successive quarters
-with a resident helper. Real task rows and adapter counters stay private.
+Each cycle takes 48 steps. PSS, private dirty memory and open file medians
+cover successive quarters with a resident helper. Real task rows and adapter
+counters stay private.
 """
 import argparse
 from contextlib import closing, contextmanager
@@ -107,7 +108,15 @@ def helpers(pid):
 
 def usage(pid):
     proc = Path(f"/proc/{pid}")
-    return benchmark.kib(proc / "smaps_rollup", "Pss:"), len(list((proc / "fd").iterdir()))
+    # PSS changes as other applications map or release shared libraries.
+    # Read the process's own modified pages in the same kernel snapshot.
+    memory = {}
+    with (proc / "smaps_rollup").open() as stream:
+        for line in stream:
+            key, _, value = line.partition(":")
+            if key in ("Pss", "Private_Dirty"):
+                memory[key] = int(value.split()[0])
+    return memory["Pss"], memory["Private_Dirty"], len(list((proc / "fd").iterdir()))
 
 
 class View:
@@ -164,7 +173,7 @@ class View:
     def report(self):
         if len(self.samples) < 4:
             raise SystemExit(f"Missing {self.name} resource measurements.")
-        fields = ("app_pss_kib", "app_fds", "helper_pss_kib", "helper_fds")
+        fields = ("app_pss_kib", "app_dirty_kib", "app_fds", "helper_pss_kib", "helper_dirty_kib", "helper_fds")
 
         def quarters(values):
             n = len(values)
