@@ -160,7 +160,7 @@ The optional [native Hyprland test](../tests/check_hyprland.py) runs a separate 
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 48 -- /usr/bin/python3 -IBS tests/check_hyprland.py
 ```
 
-The optional [stability check](../tests/check_stability.py) runs the packaged bar and desktop together with live Linux counters. It needs a network adapter. Both views use the same disposable history. It tests sorting, navigation, pause, close, writer handoff and the consistency of both network totals and resource history. It reports memory and open file counts in four sections of the run. No task names or transfer counts leave the private session.
+The optional [stability check](../tests/check_stability.py) runs the packaged bar and desktop together with live Linux counters. It needs a network adapter. Both views use the same disposable history. It tests sorting, navigation, pause, close, writer handoff and the consistency of both network totals and resource history. For each quarter of the run it reports median proportional memory, private dirty memory and open file counts for each process. Private dirty pages help distinguish changes in the app’s own allocations from changes in the number of programs sharing a library. No task names or transfer counts leave the private session.
 
 ```sh
 ../deck/tools/run-limited.sh --capacity --high 768M --max 1G --swap 0

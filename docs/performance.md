@@ -2,11 +2,50 @@
 
 On this workstation, the standalone window used under 1% of a single logical CPU on the pages tested at the default two-second refresh. These are short local measurements. Other hardware, process counts, refresh settings and themes can change the results.
 
-## Tasks on another workspace
+## Live window and sampler
+
+On 27 December 2026 we alternated `a647fcc` and `f0dd2ec` (build `1390ce1f`) on this workstation. The [window benchmark](../tools/benchmark_window.py) measured the app and helper together in a private Sway session with software rendering. Each run used live Linux counters, two warm-up readings and eight measured intervals. The computer had 678–751 processes at the run boundaries. Other private stability checks ran during parts of the comparison.
+
+The table gives medians across four runs per build for Overview, Apps and Insights and two per build for the other views. CPU is a percentage of one logical core. Time is CPU work per refresh. Proportional memory (PSS) divides shared pages among the processes using them.
+
+| View | CPU before | CPU after | Time before | Time after | PSS after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Tasks, Apps | 0.719% | 0.500% | 14.48 ms | 10.05 ms | 83.2 MiB |
+| Insights | 0.706% | 0.553% | 14.22 ms | 11.13 ms | 83.5 MiB |
+| Tasks, Services | 0.749% | 0.573% | 15.10 ms | 11.52 ms | 89.6 MiB |
+| Overview | 0.201% | 0.208% | 4.03 ms | 4.16 ms | 78.3 MiB |
+| Memory history | 0.166% | 0.165% | 3.33 ms | 3.30 ms | 81.6 MiB |
+| Tasks, Startup | 0.153% | 0.152% | 3.08 ms | 3.03 ms | 90.5 MiB |
+
+CPU use fell by 30% in Apps, 22% in Insights and 24% in Services. Apps refreshed every 2.012 seconds and Insights every 2.013 seconds with the two-second setting. The goal of halving CPU use remains open. Overview rose by 0.007 percentage points of one core. The tests show little change in memory while visible. The main memory saving comes from letting the helper exit off screen.
+
+## Workspace switching and NVIDIA memory
+
+On 27 December 2026 we ran the [workspace test](../tests/check_hyprland.py) on Hyprland 0.57.2 with two virtual displays and synthetic counters. Tiled and floating windows stopped scanning on a hidden workspace. A visible, unfocused window kept refreshing. The launcher returned to the original window. The first fresh replies took 19–41 ms on the three workspace returns with a warm helper. Across 339 frames of the primary output, the test detected no extra blank frames. It detects loss of content and cleared task rows. It cannot rule out every small visual shift on a physical display.
+
+We repeated the same transitions with the idle delay shortened in a disposable copy to force a helper restart. The first replies took 53–79 ms. The test found no extra blank frames in 342 frames. Both runs verified that the next sample supplied rates and that a manual pause stayed paused.
+
+With real counters on a private Sway display, a 308-second test of `f0dd2ec` released all 754 cached process readers in 604 ms. The helper exited 61 seconds after the switch, freeing 39.7 MiB of proportional memory. The network checkpoint advanced by 301 seconds and resource history gained one reading. There were no hidden task scans. The first fresh Tasks reply took 116 ms on return. In a separate 307-second test with the helper left resident, it took 29 ms. The minute-long delay keeps brief switches fast.
+
+The faster process reader trades file descriptors for CPU time. During a separate 752-process scan it used 1,504 extra descriptors. Reducing the soft limit to 96 during a live run preserved the list and returned the helper to four open descriptors. With an initial limit of 256, it used the fast path for 62 processes. Pausing released those handles.
+
+Loading NVIDIA’s management library here added about 26 MiB of resident memory, including 21 MiB of private dirty pages retained after library shutdown. Letting the helper exit releases that memory. On one awake NVIDIA device with other sensors simulated, eight two-second readings per mode averaged 0.46 ms of CPU time with technical details closed and 3.73 ms with them open. Systems now reads the PCI fan speed only for live technical details. The other graphics readings stay available.
+
+## Both views running together
+
+In a 28-minute, 50-second [stability run](../tests/check_stability.py) on `94370a6`, the bar and desktop each completed 36 cycles. They moved between Tasks, Insights and detail pages, changed sorts, paused, resumed and transferred responsibility for saving history. The bar closed and reopened each cycle. Both views received fresh readings when active. The test found no duplicate resident helpers, duplicate resource samples or inconsistencies between the saved network totals and adapter counters.
+
+We compared medians for each quarter of the run. The bar held 47–48 file descriptors and the window held 41. Both helpers had a median of 19. Memory varied with the pages and with shared libraries. From the first quarter to the last, proportional memory changed by less than 1 MiB in each of the four processes. This test can reveal growth over repeated use. It cannot rule out a slow leak over days.
+
+Build `1390ce1f` passed a further ten cycles per view. Proportional memory rose by about 3 MiB in each UI process as other tests finished. To check whether this reflected private allocations, we repeated 16 cycles over five minutes without the other GUI tests. Between the first and last quarters, median private dirty memory rose by 900 KiB in the bar, 1,088 KiB in the window, 28 KiB in the bar helper and 60 KiB in the window helper. Median open file counts stayed at 19 for both helpers and 41 for the window. The bar ranged from 47 to 49.
+
+For network accounting we compared 50,000 synthetic updates and 10,986 writer changes against independent totals. A second set replayed 8,800 updates in each of Kolkata, New York and London. The running, daily and monthly totals matched through simulated long sleeps, month changes, clock adjustments, adapter resets and reconnects. The tests changed the simulated clocks and counters. The workstation stayed awake and connected.
+
+## Earlier tests of Tasks on another workspace
 
 On 27 December 2026 we moved Tasks off-screen in a private Sway session with real Linux readings and software rendering. Before the change, it ran six full refreshes in 12 seconds. With the new desktop observer it stopped live polling about half a second after the switch. We tested two builds for 307 seconds each. Both ran one scheduled history check and no task scans. Network counters and the enabled resource history both advanced.
 
-The app and helper together averaged 0.0058% of one logical CPU in the first run and 0.011% in the final run. The first fresh Tasks reply arrived 44 ms and 47 ms after switching back, respectively. Rate calculations still need a second reading. A visible window continued updating when a second tile had focus. The [desktop test](../tests/check_window.py) repeats the workspace and manual pause checks with synthetic data. The compositor decides whether a hidden window receives frames, so other desktops may behave differently.
+With the helper still resident, the app and helper together averaged 0.0058% of one logical CPU in the first run and 0.011% in the second. The first fresh Tasks reply arrived 44 ms and 47 ms after switching back, respectively. Rate calculations still need a second reading. A visible window continued updating when a second tile had focus. The [desktop test](../tests/check_window.py) repeats the workspace and manual pause checks with synthetic data. The compositor decides whether a hidden window receives frames, so other desktops may behave differently.
 
 ## Local performance pass
 
