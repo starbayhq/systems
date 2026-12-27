@@ -20,10 +20,19 @@ Flickable {
     readonly property bool slim: width < C.Style.space(660)
     readonly property bool roomy: !slim && height >= C.Style.space(420)
     readonly property bool tall: roomy && height >= C.Style.space(610)
-    readonly property var recent: dataNow ? session.incidents : []
+    readonly property bool loaded: !!dataNow
+    readonly property var recent: loaded ? session.incidents : []
     property bool expanded: false
     readonly property var displays: Hyprland.monitors.values.map(output => output.lastIpcObject)
         .filter(screen => screen?.width > 0 && screen.height > 0 && !screen.disabled)
+    readonly property string displayText: displays.map(screen => {
+        // Connector names distinguish identical displays without collecting serials.
+        const connector = expanded || displays.length > 1 ? screen.name : ""
+        const mode = screen.width + " × " + screen.height
+        const hz = screen.refreshRate > 0 ? Units.number(screen.refreshRate, expanded ? 2 : 0) + " Hz" : ""
+        const scale = screen.scale > 0 ? words.t("computer.scale").arg(Units.number(screen.scale * 100, 0)) : ""
+        return [connector, mode, hz, scale].filter(Boolean).join(" · ")
+    }).join("\n")
     property int readings: 0
     property double firstReading: 0
     property double lastReading: 0
@@ -175,15 +184,7 @@ Flickable {
         const graphics = meters.filter(m => m.kind === "gpu")
         if (graphics.length) rows.push({label:"gpu", wide:true,
             lines:graphics.map(gpu => [gpu.name, Overview.gpuRole(gpu, words)])})
-        const screens = displays.map(screen => {
-            // Connector names distinguish identical displays without collecting serials.
-            const connector = expanded || displays.length > 1 ? screen.name : ""
-            const mode = screen.width + " × " + screen.height
-            const hz = screen.refreshRate > 0 ? Units.number(screen.refreshRate, expanded ? 2 : 0) + " Hz" : ""
-            const scale = screen.scale > 0 ? words.t("computer.scale").arg(Units.number(screen.scale * 100, 0)) : ""
-            return [connector, mode, hz, scale].filter(Boolean).join(" · ")
-        })
-        add(screens.length > 1 ? "computer.displaysTitle" : "computer.screen", screens.join("\n"), "", true)
+        add(displays.length > 1 ? "computer.displaysTitle" : "computer.screen", displayText, "", true)
         const battery = meters.find(m => m.kind === "battery")
         if (battery) {
             const status = Overview.fact(battery, "Status")
@@ -263,6 +264,8 @@ Flickable {
         font.bold: true
     }
     function hardwareText(lines, available) {
+        // advanceWidth() alone doesn't tell the binding when the menu font changes.
+        const font = valueMetrics.font
         return lines.map(pair => {
             const parts = pair.filter(Boolean)
             if (!parts.length) return words.t("noReading")
@@ -415,7 +418,10 @@ Flickable {
                         text: finding.event ? report.words.t(finding.event.reason === "pressure"
                             ? "health.groupWait" : "health.tip." + finding.event.reason) : ""
                     }
-                    Note { visible: report.expanded; text: report.evidence(finding.event) }
+                    Note {
+                        visible: report.expanded
+                        text: visible ? report.evidence(finding.event) : ""
+                    }
                     Note {
                         visible: report.expanded
                         text: finding.event?.path || ""
@@ -437,8 +443,8 @@ Flickable {
             }
             Note {
                 visible: report.recent.length > report.findings.length
-                text: report.words.t("insights.moreFindings")
-                    .arg(Units.number(report.findings.length, 0)).arg(Units.number(report.recent.length, 0))
+                text: visible ? report.words.t("insights.moreFindings")
+                    .arg(Units.number(report.findings.length, 0)).arg(Units.number(report.recent.length, 0)) : ""
             }
             Ui.PanelSeparator { Layout.fillWidth: true; foreground: C.Color.menu.text }
             RowLayout {
@@ -510,7 +516,7 @@ Flickable {
                                     Layout.minimumWidth: 0
                                     elide: Text.ElideMiddle
                                     text: {
-                                        if (!report.dataNow) return report.words.t("loading")
+                                        if (!report.loaded) return report.words.t("loading")
                                         if (!leader.task && report.readings < 2 && resource.modelData !== "memory")
                                             return report.words.t("sampling")
                                         if (!leader.task) return report.words.t("noActivity")
@@ -520,15 +526,15 @@ Flickable {
                                 }
                                 Ink {
                                     id: amount
+                                    readonly property var usage: leader.task?.value
                                     visible: !!leader.task
                                     font.bold: true
                                     font.features: ({ "tnum": 1 })
                                     text: {
-                                        if (!leader.task) return ""
-                                        const value = leader.task.value
-                                        if (resource.modelData === "memory") return Units.memory(value)
-                                        if (resource.modelData === "cpu") return Units.pretty(value, "%")
-                                        return Units.friendly(value, "B/s")
+                                        if (!visible) return ""
+                                        if (resource.modelData === "memory") return Units.memory(usage)
+                                        if (resource.modelData === "cpu") return Units.pretty(usage, "%")
+                                        return Units.friendly(usage, "B/s")
                                     }
                                 }
                             }
@@ -579,11 +585,21 @@ Flickable {
                         id: fact
                         required property int index
                         readonly property var row: report.profile[index]
+                        readonly property string label: row?.label || ""
+                        // Each snapshot supplies fresh arrays. Only remeasure the GPU
+                        // and disk lines when their text, available width or font changes.
+                        property var lines: null
+                        onRowChanged: {
+                            const next = row?.lines
+                            if (next?.length !== lines?.length || next?.some((pair, i) =>
+                                    pair[0] !== lines[i][0] || pair[1] !== lines[i][1]))
+                                lines = next
+                        }
                         Layout.preferredWidth: 1
                         Layout.alignment: Qt.AlignTop
                         Layout.columnSpan: row?.wide ? hardware.columns : 1
-                        caption: row ? report.words.t(row.label) : ""
-                        value: row?.lines ? report.hardwareText(row.lines, width) : row?.value || ""
+                        caption: label ? report.words.t(label) : ""
+                        value: lines ? report.hardwareText(lines, width) : row?.value || ""
                     }
                 }
             }
