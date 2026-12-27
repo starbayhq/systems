@@ -246,6 +246,53 @@ class TrafficTests(unittest.TestCase):
         reader.close()
         self.assertEqual(self.persistent().sample({"a": (8, 5)}, 8), current)
 
+    def test_reopen_failure_preserves_disconnect_on_close_and_next_read(self):
+        for target in ("engine.traffic._state_file", "engine.traffic.json.loads"):
+            for close in (False, True):
+                with self.subTest(target=target, close=close):
+                    path = self.root / f"{target}-{close}"
+                    writer = self.persistent(path)
+                    writer.sample({"a": (100, 100)}, 1)
+                    writer.sample({"a": (110, 104)}, 2)
+                    reader = Traffic(True, path, follow=True)
+                    self.addCleanup(reader.close)
+                    reader.sample({"a": (130, 105)}, 3)
+                    with patch(target, side_effect=OSError):
+                        reader.sample({}, 4)
+                    writer.close()
+                    if close:
+                        reader.close()
+                        reader = self.persistent(path)
+                    result = reader.sample({"a": (5000, 6000)}, 5)
+                    self.assertEqual((result["download"], result["upload"]), (30, 5))
+
+    def test_disconnect_before_the_first_successful_reader_open(self):
+        owner = self.persistent()
+        owner.sample({"a": (100, 100)}, 1)
+        with patch("engine.traffic._state_file", side_effect=OSError):
+            reader = Traffic(True, self.path, follow=True)
+            self.addCleanup(reader.close)
+            reader.sample({"a": (130, 105)}, 2)
+            reader.sample({}, 3)
+        owner.close()
+        reader.close()
+        current = self.persistent().sample({"a": (5000, 6000)}, 4)
+        self.assertEqual((current["download"], current["upload"]), (30, 5))
+
+    def test_previous_owner_keeps_observations_when_it_becomes_the_reader(self):
+        reader = Traffic(True, self.path, follow=True)
+        self.addCleanup(reader.close)
+        reader.sample({"a": (100, 100)}, 1)
+        reader.yield_writer()
+        writer = self.persistent()
+        writer.sample({"a": (110, 104)}, 2)
+        reader.sample({"a": (130, 105)}, 3)
+        reader.sample({}, 4)
+        writer.close()
+        reader.close()
+        current = self.persistent().sample({"a": (5000, 6000)}, 5)
+        self.assertEqual((current["download"], current["upload"]), (30, 5))
+
     def test_immediate_checkpoints_for_resets_and_disappearing_adapters(self):
         traffic = self.persistent()
         traffic.sample({"a": (100, 200)}, 1)

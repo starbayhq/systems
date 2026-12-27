@@ -89,7 +89,7 @@ class Observations:
     def after(self, source, stamp):
         # A writer's last flush can arrive late. Discard only observations
         # it already covers, or all of them if the source changed.
-        if self._source != source or self._baseline is None or stamp < self._baseline:
+        if self._baseline is not None and (self._source != source or stamp < self._baseline):
             self.reset()
         self._source, self._baseline = source, stamp
         self._points = [point for point in self._points if point[0] > stamp and point[3] >= stamp]
@@ -128,6 +128,9 @@ class Traffic:
         except OSError:
             self._file = None
             self._retry_reader = follow
+
+    def _following(self):
+        return self._retry_reader or (self._file is not None and not self._file.writable())
 
     def _restore(self, now, handoff):
         try:
@@ -200,7 +203,7 @@ class Traffic:
             # A second visible window can display the login total while its
             # peer owns the checkpoint. Retry for ownership on every sample
             # and always reload the writer's final reading before taking over.
-            following = self._retry_reader or (self._file is not None and not self._file.writable())
+            following = self._following()
             if following:
                 if self._file is not None:
                     self._file.close()
@@ -219,7 +222,9 @@ class Traffic:
                 if current and self._started is None:
                     self._started = wall
                 gap = self._advance(current, now)
-                if self._file is not None and not self._file.writable():
+                # A temporary open or read error does not invalidate the
+                # adapter counters. Keep them for the next successful read.
+                if self._following():
                     self._observed.remember(now, current, gap, read_start)
                 elif following and self._file is not None:
                     self._observed.reset()
@@ -240,17 +245,20 @@ class Traffic:
             self._flush()
             if self._started is not None and self._saved is None:
                 return  # Keep the only copy until the next save attempt.
+            if self._saved is not None:
+                self._observed.after(self._started, self._saved)
             self._file.close()
             self._file = None
             self._retry_reader = True
 
     def close(self):
         try:
-            if self._file is not None and not self._file.writable() and self._last != self._saved:
+            if self._following() and self._last != self._saved:
                 # A view going to sleep can be the last one left. Preserve
                 # its observations only if the writer has already exited.
-                self._file.close()
-                self._file = None
+                if self._file is not None:
+                    self._file.close()
+                    self._file = None
                 self._file = _state_file(self._path, False)
                 if self._file is None or not self._restore(self._last, True):
                     return
@@ -258,6 +266,7 @@ class Traffic:
         except OSError:
             pass
         finally:
+            self._retry_reader = False
             if self._file is not None:
                 self._file.close()
                 self._file = None

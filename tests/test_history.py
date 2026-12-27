@@ -469,12 +469,48 @@ class HistoryTests(unittest.TestCase):
             self.assertTrue(result["gapTotal"])
             self.assertEqual(result["total"], [30, 0])
 
+    def test_transient_failure_does_not_erase_earlier_confirmed_reader_observations(self):
+        for failed in ("_lock", "_load", "read_setting"):
+            for final_read in (False, True):
+                with self.subTest(failed=failed, final_read=final_read):
+                    path = self.path.with_name(f"{failed}-{final_read}")
+                    with (closing(History(path, "boot-a")) as writer,
+                          closing(History(path, "boot-a", follow=True)) as reader):
+                        writer.sample({"a": (100, 100)}, 1, NOON)
+                        writer.sample({"a": (110, 100)}, 2, NOON + 1)
+                        reader.sample({"a": (130, 100)}, 3, NOON + 2)
+                        reader.sample({}, 4, NOON + 3)
+                        if final_read:
+                            writer.close()
+                        with patch("engine.history." + failed, side_effect=OSError):
+                            self.assertIsNone(reader.sample({"a": (800, 100)}, 5, NOON + 4))
+                        writer.close()
+                    with closing(History(path, "boot-a")) as reopened:
+                        result = reopened.sample({"a": (5000, 100)}, 6, NOON + 5)
+                        self.assertEqual(result["total"], [30, 0])
+                        self.assertTrue(result["gapTotal"])
+
+    def test_adapter_disappears_while_a_reader_cannot_check_the_setting(self):
+        with self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader:
+            writer.sample({"a": (100, 100)}, 1, NOON)
+            reader.sample({"a": (130, 100)}, 3, NOON + 2)
+            with patch("engine.history.read_setting", side_effect=OSError):
+                self.assertIsNone(reader.sample({}, 4, NOON + 3))
+                self.assertIsNone(reader.sample({"a": (800, 100)}, 5, NOON + 4))
+            writer.close()
+        with self.history() as reopened:
+            result = reopened.sample({"a": (5000, 100)}, 6, NOON + 5)
+            self.assertEqual(result["total"], [30, 0])
+            self.assertTrue(result["gapTotal"])
+
     def test_closing_reader_discards_prior_observations_after_a_recording_change(self):
         with self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader:
             writer.sample({"a": (100, 100)}, 1, NOON)
             reader.sample({"a": (130, 100)}, 3, NOON + 2)
             writer.sample({}, 4, NOON + 3, recording=False)
             saved = self.path.read_bytes()
+            with patch("engine.history.read_setting", side_effect=OSError):
+                reader.sample({}, 5, NOON + 4)
             reader.close()
             self.assertEqual(self.path.read_bytes(), saved)
 

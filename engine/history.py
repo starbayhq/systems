@@ -378,7 +378,20 @@ class History:
                 return None
             return self._report(self._data, day, known_day)
         except _ERRORS:
-            if self._data is None or self.recording is None:
+            # A reader can retry a temporary lock, preference or file
+            # failure without losing previously confirmed observations.
+            # Never retain new counters without verifying the setting.
+            if self._projection and self._data is None:
+                if self._directory is not None:
+                    os.close(self._directory)
+                    self._directory = None
+                # A missing adapter list can still invalidate the old
+                # baseline. Publish the gap only if consent is unchanged.
+                last = self._projection[1]
+                if not totals and last["links"] and now > last["last"] and read_start >= last["last"]:
+                    _advance(last, {}, self.boot, now, None, last["day"], None, last.get("generation"))
+                    self._observations.remember(now, {}, True, read_start, last["day"])
+            elif self._data is None or self.recording is None:
                 self.close()
             return None
 
@@ -457,17 +470,18 @@ class History:
 
     def close(self):
         try:
-            if self.recording:
-                # The other window may have closed since our last reading.
-                # Adopt only the uncovered tail under the writer lock, and
-                # only if recording still belongs to the same generation.
-                if self._directory is None and self._projection:
-                    self._directory, _ = _lock(self.path, False)
-                    enabled, generation, _ = read_setting(self._directory)
-                    saved = _load(self.path, self._directory) if enabled else None
-                    if saved:
-                        self._saved = saved["last"]
-                        self._data = self._replay(saved, generation)
+            # The other window may have closed since our last reading.
+            # Adopt only the uncovered tail under the writer lock, and
+            # only if recording still belongs to the same generation.
+            if self._directory is None and self._projection:
+                self._directory, _ = _lock(self.path, False)
+                enabled, generation, _ = read_setting(self._directory)
+                saved = _load(self.path, self._directory) if enabled else None
+                if saved:
+                    self._saved = saved["last"]
+                    self._data = self._replay(saved, generation)
+                    self._flush()
+            elif self.recording:
                 self._flush()
         except _ERRORS:
             pass
