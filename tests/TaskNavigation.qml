@@ -69,7 +69,8 @@ ShellRoot {
                 cpu:1, memory:1e6, io:0, members:1, windowPid:pid, unit:"task" + pid + ".service"}
     }
     function sample(index, extra = {}) {
-        const rows = Array.from({length:50}, (_, i) => task(101 + i))
+        const length = Math.min(model.query.limit, (extra.count ?? 100) - model.query.offset)
+        const rows = Array.from({length}, (_, i) => task(101 + i))
         const detail = Object.assign(task(100), {visible:index >= 0, canEnd:index >= 0, facts:[["Threads", 3]]})
         if (index >= 0) rows[index] = detail
         model.publish(Object.assign({rows, detail, count:100, offset:model.query.offset}, extra))
@@ -192,6 +193,8 @@ ShellRoot {
             case 5:
                 if (model.query.expanded !== "app:editor" || test.inspector.actionable) return test.fail("regroup")
                 test.sample(-1, {selectedOffset:50})
+                test.press(Qt.Key_Down)
+                if (model.query.selected !== "100:8") return test.fail("arrow before page follow")
                 break
             case 6:
                 if (model.query.offset !== 50 || model.query.selected !== "100:8") return test.fail("new page")
@@ -318,9 +321,63 @@ ShellRoot {
             case 22:
                 if (work.selection !== 42 || test.inspector.detail?.key !== "100:8" || !test.inView(test.table, 42))
                     return test.fail("search result moved")
+                // Key input can arrive after publication, before the queued reveal.
+                test.sample(2)
+                test.press(Qt.Key_Down)
+                if (work.selection !== 3 || model.query.selected !== "104:8" || !test.inView(test.table, 3))
+                    return test.fail("arrow during live sort")
+                model.change({search:"", offset:10000, selected:"100:8"})
+                test.sample(49, {count:10050})
+                model.visited = 0
+                test.press(Qt.Key_Return)
+                if (model.visited || work.selection !== 49 || !test.inView(test.table, 49))
+                    return test.fail("enter before reveal")
+                test.sample(0, {count:10050})
+                break
+            case 23:
+                events.mouseWheel(test.table, 80, 75, 0, 0, 0, -720, 0)
+                break
+            case 24:
+                if (test.table.moving) return
+                if (model.followSelection || test.inView(test.table, 0)) return test.fail("last page scroll")
+                test.listTop = test.table.contentY
+                test.sample(1, {count:10049})
+                break
+            case 25:
+                if (test.table.count !== 49 || test.table.contentY !== test.listTop)
+                    return test.fail("last page shrank")
+                test.sample(2, {count:10050})
+                break
+            case 26: {
+                if (test.table.count !== 50 || test.table.contentY !== test.listTop)
+                    return test.fail("last page grew")
+                const edge = test.table.firstFull
+                test.press(Qt.Key_Down)
+                const item = test.table.itemAtIndex(edge)
+                if (work.selection !== edge || !test.inView(test.table, edge)
+                    || !item.chosen || item.Accessible.name !== model.tasks.rows[edge].name)
+                    return test.fail("last page selection")
+                model.change({selected:"100:8"})
+                test.sample(0, {count:10050})
+                break
+            }
+            case 27:
+                work.detachSelection()
+                test.table.positionViewAtEnd()
+                break
+            case 28:
+                if (test.table.firstFull < 25) return test.fail("missing scroll distance")
+                test.sample(0, {count:10024})
+                break
+            case 29: {
+                if (test.inView(test.table, 0) || !test.inView(test.table, 23))
+                    return test.fail("whole viewport disappeared")
+                test.press(Qt.Key_Return)
+                if (model.visited) return test.fail("offscreen selection activated")
                 console.log("NAV_PASS")
                 Qt.quit()
                 break
+            }
             }
             ++test.step
         }

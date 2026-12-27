@@ -34,8 +34,9 @@ class Stat:
         self.start = int(fields[19])
         self.memory = int(fields[21]) * PAGE_SIZE
 
-    def owned(self, uid, same, user):
-        return same and uid == user != 0 and not self.kernel
+
+def owned(uid, same, user, kernel):
+    return same and uid == user != 0 and not kernel
 
 
 def _identity(fd, pid):
@@ -50,7 +51,7 @@ def _identity(fd, pid):
 def local_pids(proc="/proc"):
     """Only a local proc mount uses the same PID numbering as pidfd_open."""
     try:
-        with open(os.path.join(proc, "self/status"), "rb") as status:
+        with open(os.path.join(proc, "self/status"), "rb", buffering=4096) as status:
             for line in status:
                 if line.startswith(b"NSpid:"):
                     # On an ancestor mount even identical numbers are ambiguous.
@@ -84,13 +85,13 @@ def capacity():
 class ProcessFiles:
     """Pin one process and its proc directory, never an open counter file."""
 
-    __slots__ = ("pidfd", "directory", "_data", "_parsed")
+    __slots__ = ("pidfd", "directory", "_data", "_kernel", "previous")
 
     def __init__(self, pid, path):
         # Pin before opening procfs. The subsequent identity call must still
         # find this PID alive after reading stat, including on the first scan.
         self.pidfd = self.directory = None
-        self._data = None
+        self._data = self.previous = None
         self.pidfd = os.pidfd_open(pid)
         self.directory = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
 
@@ -106,9 +107,13 @@ class ProcessFiles:
 
     def sample(self, pid, user, data):
         uid, same, group = _identity(self.pidfd, pid)
-        # Most sleeping tasks have byte-for-byte identical counters. Still
-        # read every record, including credentials, on every sample.
-        if data != self._data:
-            self._parsed = Stat(data)
+        # The previous process record already holds all the parsed stat
+        # fields except PF_KTHREAD. Only reuse them on an exact byte match.
+        if self.previous is None or data != self._data:
+            stat = Stat(data)
             self._data = data
-        return self._parsed, uid, self._parsed.owned(uid, same, user), group
+            self._kernel = stat.kernel
+            self.previous = None
+        else:
+            stat = self.previous
+        return stat, uid, owned(uid, same, user, self._kernel), group

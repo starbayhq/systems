@@ -94,7 +94,56 @@ class WorkloadTests(unittest.TestCase):
             self.host(1400)
             changed, = self.jobs.poll(5, {})["rows"]
             self.assertEqual((changed["name"], changed["cpu"], changed["canEnd"]), ("renamed", 25, False))
+            # The cached fields must still exclude an idle kernel thread.
+            self.assertFalse(self.jobs.poll(7, {})["rows"][0]["canEnd"])
             self.assertEqual(parse.call_count, 2)
+
+    def test_unchanged_records_recalculate_rates_and_ownership(self):
+        self.task(20, start=1)
+        ioctl = self.enable_reader()
+        ioctl.return_value = self.info(20)
+        self.jobs.poll(1, {})
+        self.task(20, start=1, ticks=150, disk=30)
+        self.host(1200)
+        busy, = self.jobs.poll(3, {})["rows"]
+        record = self.jobs._processes[20]
+        self.host(1400)
+        idle, = self.jobs.poll(5, {})["rows"]
+        self.assertIs(self.jobs._processes[20], record)
+        self.assertEqual((busy["cpu"], busy["io"]), (25, 20))
+        self.assertEqual((idle["cpu"], idle["io"]), (0, 0))
+        repeated, = self.jobs.poll(5, {})["rows"]
+        self.assertEqual((repeated["cpu"], repeated["io"]), (None, None))
+        self.host(1600)
+        self.assertEqual(self.jobs.poll(7, {})["rows"][0]["cpu"], 0)
+        (self.proc / "stat").unlink()
+        missing, = self.jobs.poll(9, {})["rows"]
+        self.assertEqual((missing["cpu"], missing["io"]), (None, 0))
+
+        # Only the saved UID changes. All proc files still match exactly.
+        ioctl.return_value = self.info(20, uids=(1000, 1000, 0, 1000))
+        self.assertFalse(self.jobs.poll(11, {})["rows"][0]["canEnd"])
+        self.assertEqual(self.jobs.signal("20:1", False), "denied")
+        ioctl.return_value = self.info(20)
+        self.assertTrue(self.jobs.poll(13, {})["rows"][0]["canEnd"])
+        self.send.assert_not_called()
+
+    def test_unchanged_task_can_enter_and_leave_the_protected_ancestry(self):
+        self.task(20, start=1)
+        ioctl = self.enable_reader()
+
+        def info(fd, *_):
+            pid = next(pid for pid, reader in self.jobs._readers.items() if reader.pidfd == fd)
+            return self.info(pid)
+
+        ioctl.side_effect = info
+        for now, parent in enumerate((1, 20, 1)):
+            self.task(999, "monitor", parent=parent)
+            result = self.jobs.poll(now, dict(selected="20:1"))
+            self.assertEqual(result["detail"]["canEnd"], parent != 20)
+            if parent == 20:
+                self.assertEqual(self.jobs.signal("20:1", False), "denied")
+        self.send.assert_not_called()
 
     def test_reader_never_authorizes_a_signal_from_cached_credentials(self):
         folder = self.task(20)
@@ -246,10 +295,10 @@ class WorkloadTests(unittest.TestCase):
         self.host(1200)
         self.task(20, ticks=150, disk=30)
 
-        # Leave two slots for scandir and one counter. An uncached task
-        # needs a third slot for its directory until the cache is dropped.
-        with (self.proc / "stat").open() as scan, (self.proc / "uptime").open() as counter:
-            limit = max(scan.fileno(), counter.fileno()) + 1
+        # Enumeration releases its descriptor. Leave one slot for a counter.
+        # An uncached task needs a second slot for its directory.
+        with (self.proc / "stat").open() as counter:
+            limit = counter.fileno() + 1
         with (patch.object(jobs, "_LINUX_PROC", self.proc),
               patch.object(jobs.process_reader, "capacity", return_value=0) as capacity):
             original = resource.getrlimit(resource.RLIMIT_NOFILE)

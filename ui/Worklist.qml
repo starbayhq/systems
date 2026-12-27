@@ -226,9 +226,12 @@ FocusScope {
 
     function move(step, byScreen = false) {
         if ((!canNavigate && !turningPage) || lastRow < 0 || !table.height) return
-        // After a manual scroll the inspector still describes the last pick.
-        // Start at the visible edge instead of jumping back to that task.
-        if (!turningPage && !table.selectionVisible) {
+        // Start at the visible edge after a manual scroll. A live sort can
+        // also move a followed task out of view before its queued reveal.
+        // Keep navigating from its new index, or wait for its new page.
+        if (selection < 0 && session.followSelection && query.selected
+                && (result.selectedOffset !== undefined || result.selectedParent)) return
+        if (!turningPage && (selection < 0 || (!table.selectionVisible && !session.followSelection))) {
             const fromEnd = byScreen ? step > 0 : step < 0 && !session.followSelection
             const edge = fromEnd ? table.lastFull : table.firstFull
             return pick(Math.max(0, Math.min(lastRow, edge)), false)
@@ -490,8 +493,25 @@ FocusScope {
         }
         onHeightChanged: if (visible && root.session.followSelection && root.query.selected)
             Qt.callLater(root.revealSelection)
-        // Numeric model preserves scroll position and delegates across samples.
-        model: root.rows.length
+        // Changing a numeric model resets the entire view. Only grow or trim
+        // the tail when the last page changes size, keeping scrolled rows alive.
+        model: ListModel {
+            readonly property int size: root.rows.length
+            onSizeChanged: {
+                if (size < count) {
+                    // When *all* visible rows disappear Qt otherwise jumps
+                    // to the beginning, exposing an unrelated selection.
+                    const pastEnd = size > 0 && !root.session.followSelection && size <= table.firstFull
+                    remove(size, count - size)
+                    if (pastEnd) table.positionViewAtEnd()
+                }
+                while (count < size) append({})
+            }
+        }
+        // Recycle cells on jumps and limit how many offscreen readings
+        // are formatted on every live reorder.
+        reuseItems: true
+        cacheBuffer: 2 * root.rowHeight
         currentIndex: -1
         Accessible.role: Accessible.List
         Accessible.name: root.strings.t(root.apps ? "work.apps" : "work.processes")
@@ -513,7 +533,8 @@ FocusScope {
                     event.accepted = true
                     return
                 }
-                if (!row) root.move(1)
+                if (!row && root.session.followSelection && root.selection >= 0) root.revealSelection()
+                else if (!row) root.move(1)
                 else if (key !== Qt.Key_Space && row.windowPid && !row.background && !root.session.paused)
                     root.session.visit(row.windowPid)
                 else if (row.group) root.pick(root.selection, true)

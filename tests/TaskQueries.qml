@@ -122,7 +122,8 @@ ShellRoot {
                 break
             case 12: {
                 const field = test.find(work, item => item.filterHint)
-                if (s.tasks.count || !field?.activeFocus) return test.fail("empty search")
+                const list = test.find(work, item => item instanceof ListView)
+                if (s.tasks.count || list?.count !== 0 || !field?.activeFocus) return test.fail("empty search")
                 test.click(test.find(work, item => item instanceof Local.Press && item.text === "×"))
                 if (!test.sent("")) return test.fail("clear button")
                 break
@@ -133,12 +134,16 @@ ShellRoot {
                 test.press(Qt.Key_Down)
                 if (s.query.selected) return test.fail("stale selection")
                 break
-            case 14:
-                if (s.tasks.detail?.pid !== 732 || s.tasks.count !== 1) return test.fail("search during poll")
+            case 14: {
+                const list = test.find(work, item => item instanceof ListView)
+                const match = list?.itemAtIndex(0)
+                if (s.tasks.detail?.pid !== 732 || s.tasks.count !== 1 || list?.count !== 1
+                    || !match?.chosen || match.itemRow.key !== s.tasks.detail.key) return test.fail("search during poll")
                 test.typeDigits("731")
                 test.press(Qt.Key_Return)
                 test.press(Qt.Key_Escape)
                 break
+            }
             case 15:
                 if (!test.sent("") || s.query.selected || s.tasks.count !== 2) return test.fail("cancel pending search")
                 console.log("QUERY_PASS")

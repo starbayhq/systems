@@ -727,8 +727,11 @@ ShellRoot {
             case 33:
                 if (session.waiting || session.revision !== session.sentRevision) return
                 const inspector = test.findVisible(desk, item => item.detailsOpen && item.selectedKey)
-                const table = test.findVisible(desk, item => item.keyNavigationEnabled === false && item.model > 0)
-                if (!inspector || inspector.contentHeight <= inspector.height || !table || table.height < 2 * table.itemAtIndex(0).height)
+                const table = test.findVisible(desk, item => item instanceof ListView && !item.keyNavigationEnabled
+                    && item.count === session.tasks.rows.length)
+                const first = table?.itemAtIndex(0)
+                if (!inspector || inspector.contentHeight <= inspector.height || !first
+                    || first.itemRow.key !== session.tasks.rows[0].key || table.height < 2 * first.height)
                     return test.finish(false)
                 if (session.tasks.detail?.pss?.bytes !== 155 * 1024 || !test.press(desk, "hideDetails")
                     || session.query.pss) return test.finish(false)

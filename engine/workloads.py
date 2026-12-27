@@ -98,7 +98,7 @@ def _status(directory):
     # without allocating a copy of every subsequent line for each PID.
     status = _file(directory, "status")
     ids = list(map(int, _field(status, b"\nUid:").split()))
-    return stat, ids[0], stat.owned(ids[0], ids == [ids[0]] * 4, os.getuid())
+    return stat, ids[0], process_reader.owned(ids[0], ids == [ids[0]] * 4, os.getuid(), stat.kernel)
 
 
 def _io_bytes(data):
@@ -147,8 +147,19 @@ def _read_process(pid, *, counters=True, scope=False, path=None, group_uid=None,
         # GPU and network lookups only use scopes for owned processes.
         if (counters or (scope and owned)) and (group_uid is None or uid == group_uid):
             cgroup = _cgroup(directory, groups, group)
-        return _Process(pid, stat.start, stat.parent, uid, stat.comm, stat.state, stat.threads,
-                        stat.memory, stat.ticks, disk, cgroup, owned)
+        # sample() has already discarded the record if stat changed. Check
+        # all other readings afresh, including ownership. The ancestor walk
+        # below must start with every process unprotected.
+        if reader:
+            last = reader.previous
+            if (last is not None and uid == last.uid and owned == last.owned
+                    and disk == last.disk and cgroup == last.cgroup and not last.protected):
+                return last
+        process = _Process(pid, stat.start, stat.parent, uid, stat.comm, stat.state, stat.threads,
+                           stat.memory, stat.ticks, disk, cgroup, owned)
+        if reader:
+            reader.previous = process
+        return process
     finally:
         if not reader:
             os.close(directory)
@@ -205,32 +216,34 @@ def _close_readers(readers):
 def _snapshot(group_uid=None, readers=None, limit=0):
     processes, groups = {}, {}
     user = os.getuid()
-    with os.scandir(_PROC) as entries:
-        for entry in entries:
-            if not entry.name.isdecimal():
-                continue
-            pid = int(entry.name)
-            if limit:
-                try:
-                    reader = readers.get(pid)
-                    if reader is None and len(readers) < limit:
-                        reader = readers[pid] = process_reader.ProcessFiles(pid, entry.path)
-                    if reader is not None:
-                        processes[pid] = _read_process(pid, reader=reader, user=user,
-                                                       groups=groups, group_uid=group_uid)
-                        continue
-                except (OSError, ValueError, IndexError) as error:
-                    if isinstance(error, OSError) and error.errno == errno.EMFILE:
-                        raise
-                    # The old process may have exited and the number may
-                    # already be back in use. Retry from a fresh directory.
-                    if failed := readers.pop(pid, None):
-                        failed.close()
+    # Pinned readers only need the PID. Build paths for new or uncached
+    # tasks and release the enumeration descriptor before opening any files.
+    root = os.fsencode(_PROC) + b"/"
+    for name in os.listdir(root):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if limit:
             try:
-                processes[pid] = _read_process(pid, path=entry.path, group_uid=group_uid)
+                reader = readers.get(pid)
+                if reader is None and len(readers) < limit:
+                    reader = readers[pid] = process_reader.ProcessFiles(pid, root + name)
+                if reader is not None:
+                    process = _read_process(pid, reader=reader, user=user, groups=groups, group_uid=group_uid)
+                    processes[process.pid] = process
+                    continue
             except (OSError, ValueError, IndexError) as error:
-                if limit and isinstance(error, OSError) and error.errno == errno.EMFILE:
+                if isinstance(error, OSError) and error.errno == errno.EMFILE:
                     raise
+                # The old process may have exited and the number may
+                # already be back in use. Retry from a fresh directory.
+                if failed := readers.pop(pid, None):
+                    failed.close()
+        try:
+            processes[pid] = _read_process(pid, path=root + name, group_uid=group_uid)
+        except (OSError, ValueError, IndexError) as error:
+            if limit and isinstance(error, OSError) and error.errno == errno.EMFILE:
+                raise
     if readers:
         for pid in tuple(readers):
             if pid not in processes:
@@ -248,7 +261,7 @@ def _snapshot(group_uid=None, readers=None, limit=0):
 def _host_ticks():
     # The guest fields already contribute to user and nice.
     try:
-        with (_PROC / "stat").open("rb") as stream:
+        with (_PROC / "stat").open("rb", buffering=4096) as stream:
             return sum(map(int, stream.readline().split()[1:9]))
     except (OSError, ValueError):
         return None
@@ -353,9 +366,13 @@ def _window(process, processes, owners):
     return None
 
 
-def _app_context(process, processes, windows, scopes):
+def _app_context(process, processes, windows, scopes, contexts=None):
     aliases, leaders, owners = scopes
     owner = _window(process, processes, owners)
+    # Descendants of the same window share its name and identity. This
+    # cache is only valid for the current filtered snapshot and window list.
+    if owner and contexts is not None and owner in contexts:
+        return contexts[owner]
     leader = processes[owner] if owner else process
     desktop = _text(windows[owner].get("app")) if owner else ""
     scope, name = _app_scope(leader.cgroup)
@@ -363,7 +380,10 @@ def _app_context(process, processes, windows, scopes):
         return None, "", None
     key = process.uid, scope
     identity = desktop.casefold() or aliases.get(key) or scope.casefold() or leader.key
-    return owner, desktop or name or leaders.get(key, leader).name, identity
+    context = owner, desktop or name or leaders.get(key, leader).name, identity
+    if owner and contexts is not None:
+        contexts[owner] = context
+    return context
 
 
 def _app_label(name):
@@ -491,23 +511,24 @@ class _Member:
     owner: int | None
     app: str
     caption: tuple
+    parent: str | None = None
+    name: str = ""
 
-    def row(self, child, search=False):
-        # The ordering pass needs only sortable fields and the stable key.
-        # Add the remaining fields for searches, displayed rows and selections.
-        p = self.process
-        row = dict(cpu=p.cpu, memory=p.memory, io=p.io, key=p.key, pid=p.pid, name=p.name,
-                   child=child, member=self)
-        if search:
-            self.describe(row)
-        return row
+    def row(self):
+        """Text shared by search and display. Leave collapsed members unformatted."""
+        if not self.name:
+            self.name = self.process.name
+        return self.name, _user(self.process.uid), self.app, *self.caption
 
-    def describe(self, row):
-        del row["member"]
-        workspace, title = self.caption
-        row.update(threads=self.process.threads, windowPid=self.owner, app=self.app, uid=self.process.uid,
-                   user=_user(self.process.uid), group=False, members=1, workspace=workspace, title=title,
-                   background=row["child"] and not (self.owner or self.app))
+    def matches(self, search):
+        name, user, app, workspace, title = self.row()
+        return (search in name.casefold() or search in str(self.process.pid) or search in user.casefold()
+                or search in app.casefold() or search in workspace.casefold() or search in title.casefold())
+
+    def order(self):
+        if not self.name:
+            self.name = self.process.name
+        return self.name.casefold(), self.process.key
 
 
 def _group(key, members, label=None):
@@ -516,6 +537,7 @@ def _group(key, members, label=None):
     memory = threads = 0
     cpu, io = [], []
     for member in members:
+        member.parent = key  # Share one group key, also for collapsed selections.
         if member.owner and (not leader.owner or member.owner < leader.owner):
             leader = member
         p = member.process
@@ -592,6 +614,123 @@ def _number(value, default):
         return default
 
 
+class _Listing:
+    """One filtered sample, with just the latest ordering and rendered rows."""
+
+    def __init__(self, filters, roots, groups, members):
+        self.filters = filters
+        self.roots = roots
+        self.groups = groups
+        self.members = members
+        self.order = None
+        self.relations = {}
+
+    @staticmethod
+    def remember(cache, key, value):
+        # Back-and-forth navigation needs only two pages or selections.
+        if len(cache) == 2:
+            del cache[next(iter(cache))]
+        cache[key] = value
+
+    def related(self, processes, key):
+        # Finding the children can visit the whole snapshot. Cache the
+        # read-only links for this selection, never the action or visibility.
+        if key not in self.relations:
+            links = relationships(processes, key, mine=self.filters.get("mine"), scope=self.filters.get("scope"))
+            self.remember(self.relations, key, links)
+        return deepcopy(self.relations[key])
+
+    def arrange(self, query):
+        field = query.get("sort")
+        if field not in ("cpu", "memory", "io", "name", "pid"):
+            field = "cpu"
+        asc = bool(query.get("asc", field in ("name", "pid")))
+        search = _text(query.get("search")).casefold()
+        expanded = query.get("expanded")
+        if not isinstance(expanded, str):
+            expanded = None
+        order = field, asc, search, expanded
+        if self.order == order:
+            return
+
+        def ordered(members):
+            if field == "pid":
+                return sorted(members, key=lambda m: m.process.pid, reverse=not asc)
+            # Stable ties always use ascending name and then the full text
+            # key, even when the primary value is descending.
+            items = sorted(members, key=_Member.order)
+            if field == "name":
+                if not asc:
+                    items.sort(key=lambda m: m.name.casefold(), reverse=True)
+            else:
+                # Measured counters are nonnegative. Unknowns go last in
+                # either direction, after measured zeros.
+                missing = float("inf") if asc else float("-inf")
+
+                def reading(member):
+                    value = getattr(member.process, field)
+                    return missing if value is None else value
+
+                items.sort(key=reading, reverse=not asc)
+            return items
+
+        def name(group):
+            return group.get("displayName", group["name"]).casefold()
+
+        if not self.groups:
+            members = self.members.values()
+            rows = ordered(m for m in members if m.matches(search)) if search else ordered(members)
+        else:
+            roots = sorted(self.roots.values(), key=lambda r: (name(r), r["key"]))
+            roots.sort(key=name if field == "name" else lambda r: r[field] or 0, reverse=not asc)
+            roots.sort(key=lambda r: (r["background"], r[field] is None))
+            rows = []
+            for group in roots:
+                key = group["key"]
+                members = self.groups[key]
+                if search and (group["background"] or not any(
+                        search in group[k].casefold() for k in
+                        ("name", "displayName", "user", "title", "app", "workspace"))):
+                    matches = [m for m in members if m.matches(search)]
+                    if not matches:
+                        continue
+                    # Matching background tasks are shown directly. A match
+                    # in an app keeps its total and all its expanded children.
+                    if group["background"]:
+                        rows.extend(ordered(matches))
+                        continue
+                rows.append(group)
+                if key == expanded:
+                    rows.extend(ordered(members))
+        self.rows = rows
+        self.positions = {item.process.pid if isinstance(item, _Member) else item["key"]: index
+                          for index, item in enumerate(rows)}
+        self.pages = {}
+        self.search = search
+        self.order = order
+
+    def selected(self, key):
+        if isinstance(key, str):
+            if key in self.roots:
+                return self.roots[key]
+            # The index covers filtered members only. Always check the start
+            # tick as well, including for off-page and collapsed selections.
+            pid = _number(key.partition(":")[0], None)
+            if pid is None:
+                return None
+            if pid in self.positions:
+                member = self.rows[self.positions[pid]]
+            else:
+                # Only the first selection outside the ordered rows needs a
+                # reverse lookup for collapsed groups in this sample.
+                if self.groups and not self.members:
+                    self.members = {m.process.pid: m for group in self.groups.values() for m in group}
+                member = self.members.get(pid)
+            if member and member.process.key == key:
+                return member
+        return None
+
+
 class Workloads:
     def __init__(self):
         self.constraints = Constraints(_CGROUP)
@@ -632,7 +771,8 @@ class Workloads:
         """Show only the busiest named apps for this user's resource graphs."""
         self.constraints.clear()
         self._sample(now, group_uid=os.getuid())
-        apps, _ = self._rows(dict(mode="apps", mine=True, windows=windows), leaders_only=True)
+        roots, _, _ = self._rows(dict(mode="apps", mine=True, windows=windows), leaders_only=True)
+        apps = roots.values()
         leaders = {}
         for field in ("cpu", "memory", "io"):
             top = max(apps, key=lambda row: row[field] or 0, default=None)
@@ -690,6 +830,9 @@ class Workloads:
         capacity = ticks - self._ticks if ticks is not None and self._ticks is not None else 0
         for pid, process in processes.items():
             old = self._processes.get(pid)
+            # Even identical counters can lose their rate when an interval
+            # or the host tick reading is missing.
+            process.cpu = process.io = None
             if old is None or old.start != process.start or elapsed <= 0:
                 continue
             if capacity > 0 and process.ticks >= old.ticks:
@@ -703,26 +846,25 @@ class Workloads:
         self._facts.clear()
         self._pss.clear()
 
-    def _rows(self, query, *, leaders_only=False):
+    def _members(self, query, leaders_only):
         windows = _windows(query.get("windows"))
         apps = query.get("mode") == "apps"
         # A window and its descendants share the same display metadata.
         captions = {} if leaders_only else {
             pid: (_text(window.get("workspace")), _text(window.get("title"))) for pid, window in windows.items()
         }
-        search = bool(_text(query.get("search")))
         processes = visible_processes(self._processes, mine=query.get("mine"), scope=query.get("scope"))
-        roots, groups, labels = [], {}, {}
+        groups, labels, members, contexts = {}, {}, {}, {}
         scopes = _scope_apps(processes, windows)
         for process in processes.values():
-            owner, app, identity = _app_context(process, processes, windows, scopes)
+            owner, app, identity = _app_context(process, processes, windows, scopes, contexts)
             background = not (owner or app)
             # A blank process name falls back to its PID in the task list.
             if leaders_only and (background or (owner is not None and app == str(owner))):
                 continue
             member = _Member(process, owner, app, captions.get(owner, ("", "")))
             if not apps:
-                roots.append(member.row(False, search))
+                members[process.pid] = member
                 continue
             key = _BACKGROUND if background else f"app:{process.uid}:{identity}"
             groups.setdefault(key, []).append(member)
@@ -736,70 +878,35 @@ class Workloads:
                         and parent.cgroup.endswith(f"-appimage-{parent.pid}.scope")
                         and _image_id(parent.cgroup) == app and not _image_id(process.cgroup)):
                     labels[key] = process.name
-        for key, members in groups.items():
-            group = _group(key, members, labels.get(key))
+        return groups, labels, members
+
+    def _rows(self, query, *, leaders_only=False):
+        groups, labels, members = self._members(query, leaders_only)
+        roots = {}
+        for key, group in groups.items():
+            row = _group(key, group, labels.get(key))
             if not leaders_only and key != _BACKGROUND:
-                group["user"] = _user(group["uid"])
-            roots.append(group)
+                row["user"] = _user(row["uid"])
+            roots[key] = row
 
-        return roots, groups
+        return roots, groups, members
 
-    def _build_listing(self, query):
-        roots, groups = self._rows(query)
-        field = query.get("sort")
-        if field not in ("cpu", "memory", "io", "name", "pid"):
-            field = "cpu"
-        asc = query.get("asc", field in ("name", "pid"))
-        search = _text(query.get("search")).casefold()
+    def _build_listing(self, filters):
+        # Keep the window metadata independent of later edits by the caller.
+        return _Listing(deepcopy(filters), *self._rows(filters))
 
-        def matches(row):
-            return any(search in str(row[k]).casefold() for k in
-                       ("pid", "name", "displayName", "user", "title", "app", "workspace") if row.get(k) is not None)
-
-        def name(row):
-            return row.get("displayName", row["name"]).casefold()
-
-        def ordered(items):
-            items = sorted(items, key=lambda r: (name(r), r["key"]))
-            items.sort(key=name if field == "name" else lambda r: r[field] or 0, reverse=not asc)
-            items.sort(key=lambda r: r[field] is None)
-            return items
-
-        # Keep off-page and collapsed selections inspectable, but never actionable.
-        rows, by_key = [], {}
-        roots = ordered(roots)
-        if _BACKGROUND in groups:
-            roots.sort(key=lambda row: row["background"])
-        for row in roots:
-            key = row["key"]
-            by_key[key] = row
-            children = ()
-            if key in groups and (search or query.get("expanded") == key):
-                children = [member.row(True, search) for member in groups[key]]
-                for child in children:
-                    by_key[child["key"]] = child
-            if search and row["background"]:
-                # A search presents only matching tasks, without a second
-                # expansion state or the combined totals for unrelated work.
-                for child in children:
-                    child["child"] = False
-                rows.extend(ordered(child for child in children if matches(child)))
-                continue
-            if search and not (matches(row) or any(map(matches, children))):
-                continue
-            rows.append(row)
-            if children and query.get("expanded") == row["key"]:
-                rows.extend(ordered(children))
-        return rows, groups, by_key, {row["key"]: index for index, row in enumerate(rows)}
-
-    def _complete_row(self, row):
-        # Fill in a process once per listing, when a page or selection needs
-        # it. Visibility and signal authorization are still checked per view.
-        process = self._processes[row["pid"]]
-        if "member" in row:
-            row["member"].describe(row)
-        age = max(0, self._uptime - process.start / _HZ) if self._uptime is not None else None
-        row.update(state=process.state, age=age, canEnd=process.actionable())
+    def _complete_row(self, item):
+        if not isinstance(item, _Member):
+            return item
+        p = item.process
+        name, user, app, workspace, title = item.row()
+        background = item.parent == _BACKGROUND
+        child = item.parent is not None and not (background and self._listing.search)
+        age = max(0, self._uptime - p.start / _HZ) if self._uptime is not None else None
+        return dict(cpu=p.cpu, memory=p.memory, io=p.io, key=p.key, pid=p.pid, name=name,
+                    child=child, threads=p.threads, windowPid=item.owner, app=app, uid=p.uid, user=user,
+                    group=False, members=1, workspace=workspace, title=title, background=background,
+                    state=p.state, age=age, canEnd=p.actionable())
 
     def view(self, query):
         """Reuse one ordered listing while moving through the latest sample."""
@@ -813,55 +920,44 @@ class Workloads:
                                               scope=query.get("scope"), limit=32,
                                               search=_text(query.get("search")))
             return result
-        fields = ("mode", "windows", "mine", "scope", "search", "sort", "asc", "expanded")
-        options = {key: query[key] for key in fields if key in query}
-        if self._listing is None or self._listing[0] != options:
-            # Keep the window metadata independent of later edits by the caller.
-            self._listing = deepcopy(options), self._build_listing(options)
-        rows, groups, by_key, positions = self._listing[1]
+        filters = {key: query[key] for key in ("mode", "windows", "mine", "scope") if key in query}
+        if self._listing is None or self._listing.filters != filters:
+            self._listing = self._build_listing(filters)
+        listing = self._listing
+        listing.arrange(query)
+        rows, positions = listing.rows, listing.positions
 
         limit = min(200, max(1, _number(query.get("limit"), 50)))
         offset = max(0, _number(query.get("offset"), 0))
         if offset >= len(rows):
             offset = max(0, len(rows) - 1) // limit * limit
-        page, visible, processes = [], {}, self._processes
-        for row in rows[offset:offset + limit]:
-            if "canEnd" not in row:
-                self._complete_row(row)
-            visible[row["key"]] = processes[row["pid"]] if row["canEnd"] else None
-            page.append(row.copy())
-        self._visible = visible
-        result = dict(rows=page, count=len(rows), offset=offset)
-        if page and page[0]["child"]:
-            result["parent"] = by_key[query["expanded"]].copy()
-            result["parentOffset"] = positions[query["expanded"]] // limit * limit
+        # Keep back-and-forth paging cheap without retaining a full display
+        # dictionary for every task after a long scroll through a frozen list.
+        page = listing.pages.get((offset, limit))
+        if page is None:
+            page = {}
+            for item in rows[offset:offset + limit]:
+                row = self._complete_row(item)
+                page[row["key"]] = row
+            listing.remember(listing.pages, (offset, limit), page)
+        self._visible = {key: self._processes[row["pid"]] if row["canEnd"] else None
+                         for key, row in page.items()}
+        result = dict(rows=[row.copy() for row in page.values()], count=len(rows), offset=offset)
+        if page and result["rows"][0]["child"]:
+            parent = query["expanded"]
+            result["parent"] = listing.roots[parent].copy()
+            result["parentOffset"] = positions[parent] // limit * limit
         key = query.get("selected")
-        # A collapsed child need not have a display row or even a formatted
-        # key until selected. Match the full identity in the filtered groups.
-        if groups and isinstance(key, str) and key not in by_key:
-            process = processes.get(_number(key.partition(":")[0], None))
-            if process and process.key == key:
-                for members in groups.values():
-                    match = next((m for m in members if m.process is process), None)
-                    if match:
-                        by_key[key] = match.row(True)
-                        break
-        if isinstance(key, str) and key in by_key:
-            selected = by_key[key]
-            if "canEnd" not in selected:
-                self._complete_row(selected)
-            result["detail"] = self._detail(selected, groups, query)
-            if key not in self._visible:
-                if key in positions:
-                    result["selectedOffset"] = positions[key] // limit * limit
-                elif selected["child"]:
-                    # A window change can move a process into a collapsed group.
-                    # Only search for its parent on this uncommon path, and never
-                    # direct the UI to a group excluded by the current filter.
-                    for parent, members in groups.items():
-                        if parent in positions and any(m.process.pid == selected["pid"] for m in members):
-                            result["selectedParent"] = parent
-                            break
+        if isinstance(key, str) and key in page:
+            result["detail"] = self._detail(page[key], listing.groups, query)
+        elif (item := listing.selected(key)) is not None:
+            selected = self._complete_row(item)
+            result["detail"] = self._detail(selected, listing.groups, query)
+            position = positions.get(key if selected["group"] else selected["pid"])
+            if position is not None:
+                result["selectedOffset"] = position // limit * limit
+            elif selected["child"] and item.parent in positions:
+                result["selectedParent"] = item.parent
         return result
 
     def _detail(self, selected, groups, query):
@@ -895,8 +991,7 @@ class Workloads:
             if selected["age"] is not None:
                 facts.append(["Age", selected["age"], "s"])
             if visible:
-                detail["relations"] = relationships(self._processes, selected["key"],
-                                                     mine=query.get("mine"), scope=query.get("scope"))
+                detail["relations"] = self._listing.related(self._processes, selected["key"])
             if not query.get("mine") and not query.get("scope") and not detail.get("relations", {}).get("parent"):
                 facts.append(["Parent PID", process.parent, ""])
         if len(paths) == 1:
