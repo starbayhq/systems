@@ -217,7 +217,9 @@ class Traffic:
                 elif following and self._file is not None:
                     self._observed.reset()
                 # A restart cannot reconstruct a reset from the older baseline.
-                if checkpoint or gap or self._saved is None or now - self._saved >= 30:
+                # A new reader must see any disconnects we just adopted
+                # before it tries to compare its counters with this file.
+                if following or checkpoint or gap or self._saved is None or now - self._saved >= 30:
                     self._flush()
         result = dict(download=self._bytes[0], upload=self._bytes[1], started=self._started,
                       persisted=self._file is not None and self._saved is not None)

@@ -426,6 +426,27 @@ class HistoryTests(unittest.TestCase):
                 self.assertEqual(adopted[period], [50, 7])
         self.assertEqual(json.loads(self.path.read_bytes())["total"], [50, 7])
 
+    def test_reader_checkpoint_keeps_disconnect_and_midnight_without_writing_or_reporting(self):
+        midnight = datetime(2026, 2, 1).timestamp()
+        for observed in ({}, {"a": (130, 200)}):
+            path = self.path.with_name("crossing" if observed else "disconnected")
+            with (self.subTest(observed=observed), closing(History(path, "boot")) as owner,
+                  closing(History(path, "boot", follow=True)) as reader):
+                owner.sample({"a": (100, 200)}, 1, midnight - 3)
+                before = path.read_bytes()
+                reader.sample({"a": (130, 200)}, 2, midnight - 1)
+                with patch("engine.history._summary", side_effect=AssertionError):
+                    self.assertIsNone(reader.sample(observed, 3, midnight, checkpoint=True))
+                self.assertEqual(path.read_bytes(), before)
+                owner.close()
+                new = 130 if observed else 5000
+                measured = reader.sample({"a": (new + 10, 200)}, 4, midnight + 1)
+                self.assertEqual(measured["month"], [10 if observed else 0, 0])
+                final = reader.sample({"a": (new + 30, 200)}, 5, midnight + 2)
+                self.assertEqual(final["total"], [60 if observed else 50, 0])
+                self.assertEqual(final["month"], [30 if observed else 20, 0])
+                self.assertEqual(final["partialTotal"], not observed)
+
     def test_late_writer_flush_does_not_erase_a_later_disconnect(self):
         login = self.path.with_name("login")
         with (self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader,

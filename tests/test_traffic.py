@@ -140,6 +140,20 @@ class TrafficTests(unittest.TestCase):
         self.assertEqual((result["download"], result["upload"]), (50, 7))
         self.assertEqual(json.loads(self.path.read_bytes())["bytes"], [50, 7])
 
+    def test_handoff_publishes_observed_reset_before_another_reader_opens(self):
+        writer = self.persistent()
+        writer.sample({"a": (100, 100)}, 1)
+        reader = Traffic(True, self.path, follow=True)
+        self.addCleanup(reader.close)
+        reader.sample({"a": (130, 100)}, 2)
+        reader.sample({}, 3)
+        reader.sample({"a": (5000, 100)}, 4)
+        writer.close()
+        self.assertEqual(reader.sample({"a": (5010, 100)}, 5)["download"], 40)
+        reopened = Traffic(True, self.path, follow=True)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.sample({"a": (5020, 100)}, 6)["download"], 50)
+
     def test_reopen_after_clock_correction_keeps_monotonic_login_total(self):
         writer = self.persistent()
         writer.sample({"a": (10, 20)}, 1, wall=1500)

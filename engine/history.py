@@ -306,9 +306,7 @@ class History:
                 directory, self.read_only = _lock(self.path, self.follow)
                 if self.read_only:
                     try:
-                        if checkpoint:
-                            return None
-                        return self._preview(directory, totals, now, wall, known_day)
+                        return self._preview(directory, totals, now, wall, known_day, checkpoint)
                     finally:
                         os.close(directory)
                 self._directory = directory
@@ -401,7 +399,7 @@ class History:
         self._projection = baseline, saved
         return saved
 
-    def _preview(self, directory, totals, now, wall, known_day):
+    def _preview(self, directory, totals, now, wall, known_day, checkpoint):
         saved = _load(self.path, directory, retry_replaced=True)
         enabled, generation, _ = read_setting(directory)
         self.recording = enabled
@@ -421,6 +419,11 @@ class History:
                     self._observations.remember(now, links, gap, day)
         else:
             self._clear_preview()
+        # Even a paused reader may have the only observation of a counter
+        # reset or a new date. Keep it without consuming a calendar refresh.
+        if checkpoint:
+            self._calendar = ()
+            return None
         return self._report(saved, day, known_day, stamp)
 
     def _flush(self, *, durable=False):
