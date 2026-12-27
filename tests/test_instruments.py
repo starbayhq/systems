@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from engine.gpu_apps import Clients
-from engine.instruments import Instruments, _number
+from engine.instruments import Instruments, _number, _pci_name, _text
 
 
 def facts(item):
@@ -153,7 +153,11 @@ class InstrumentsTest(unittest.TestCase):
         for kind in ("cpu", "memory", "disk"):
             self.assertEqual(facts(data[kind])["Pressure (10s)"], (0.52, "%"))
 
-    def test_io_deltas(self):
+    @patch("engine.network.time.monotonic")
+    def test_io_deltas(self, clock):
+        # A one-second delay before the first adapter read halves the
+        # measured network interval. Disk and request timing stay separate.
+        clock.return_value = 1
         for path in ("sys/block/sda/device", "sys/class/net/eth0/device"):
             (self.base / path).mkdir(parents=True)
         self.write("proc/diskstats", "8 0 sda 0 0 10 0 0 0 20 0")
@@ -163,14 +167,33 @@ class InstrumentsTest(unittest.TestCase):
         self.assertIsNone(first["disk"]["value"])
         self.write("proc/diskstats", "8 0 sda 0 0 12 0 0 0 24 0\n8 1 sda1 0 0 12 0 0 0 24 0")
         self.write("proc/net/dev", "eth0: 102 0 0 0 0 0 0 0 120\ntun0: 100 0 0 0 0 0 0 0 10")
+        clock.return_value = 2
         data = self.sample(2)
         self.assertEqual(data["disk"]["value"], 1536)
         self.assertEqual(facts(data["disk"])["Read total"], (6144, "B"))
-        self.assertEqual(data["network"]["value"], 11)
+        self.assertEqual(data["network"]["value"], 22)
+        self.assertEqual(data["network"]["seconds"], 1)
+        self.assertEqual(data["network"]["interfaces"][0]["write"], 20)
         self.assertEqual(facts(data["network"])["Received"], (102, "B"))
         self.write("proc/net/dev", "eth0: 1 0 0 0 0 0 0 0 2")
+        clock.return_value = 3
         self.assertIsNone(self.sample(3)["network"]["value"])
+        clock.return_value = 4
         self.assertEqual(self.sample(4)["network"]["value"], 0)
+
+    def test_disk_reset_skips_only_the_affected_drive_in_totals(self):
+        for name in ("sda", "sdb"):
+            (self.base / "sys/block" / name / "device").mkdir(parents=True)
+        first = "8 0 sda 9 0 10 0 2 0 2 0 0 0 0\n8 16 sdb 2 0 4 0 1 0 2 0 0 0 0"
+        self.write("proc/diskstats", first)
+        self.sample(0)
+        self.write("proc/diskstats", "8 0 sda 1 0 18 0 2 0 4 0 0 0 0\n8 16 sdb 3 0 6 0 1 0 2 0 0 0 0")
+        disk = self.sample(1)["disk"]
+        self.assertIsNone(disk["drives"][0]["read"])
+        self.assertEqual(disk["drives"][1]["read"], 1024)
+        self.assertEqual(disk["value"], 1024)
+        self.assertEqual(facts(disk)["Read total"], (24 * 512, "B"))
+        self.assertEqual(self.sample(2)["disk"]["value"], 0)
 
     def test_offline_cpu_and_missing_counters(self):
         self.write("proc/stat", "cpu 0 0 0 0\ncpu0 0 0 0 0\ncpu2 0 0 0 0")
@@ -181,6 +204,24 @@ class InstrumentsTest(unittest.TestCase):
         self.assertEqual(item["cpu"]["cores"], [0, None, 40])
         self.assertEqual(facts(item["cpu"])["Logical CPUs"], (2, ""))
         self.assertIsNone(item["memory"]["value"])
+
+    def test_reassigned_cpu_sensor_is_not_read(self):
+        for node, kind, name, value in (
+            ("hwmon/hwmon2", "name", "coretemp", "temp1_input"),
+            ("thermal/thermal_zone0", "type", "x86_pkg_temp", "temp"),
+        ):
+            with self.subTest(node=node):
+                sensor = self.base / "sys/class" / node
+                self.write(sensor / kind, name)
+                self.write(sensor / value, 42000)
+                self.monitor.reset()
+                self.assertEqual(facts(self.sample(0)["cpu"])["Temperature"], (42, "°C"))
+                self.write(sensor / kind, "amdgpu")
+                self.write(sensor / value, 77000)
+                with patch("engine.instruments._text", wraps=_text) as reads:
+                    cpu = self.sample(1)["cpu"]
+                    self.assertNotIn(sensor / value, [c.args[0] for c in reads.call_args_list])
+                    self.assertEqual(facts(cpu)["Temperature"], (None, "°C"))
 
     def test_gpu_discovery_and_suspend(self):
         self.sample(0)
@@ -299,6 +340,75 @@ class InstrumentsTest(unittest.TestCase):
         self.write(device / "power/runtime_status", "active")
         self.assertEqual(self.sample(91)[key]["displays"], 1)
 
+    def test_waking_gpu_skips_connectors_reassigned_to_sleeping_peer(self):
+        card = self.gpu("0000:01:00.0", "0x1002")
+        peer = self.gpu("0000:02:00.0", "0x8086")
+        self.drm_card("card0", card)
+        self.drm_card("card1", peer)
+        self.output("card0-DP-1")
+        self.output("card1-HDMI-A-1", enabled="disabled")
+        for device in (card, peer):
+            self.write(device / "power/runtime_status", "suspended")
+        self.sample(0)
+        drm = self.base / "sys/class/drm"
+        for number, device in enumerate((peer, card)):
+            link = drm / f"card{number}/device"
+            link.unlink()
+            link.symlink_to(self.base / device)
+        self.write(card / "power/runtime_status", "active")
+        with patch("engine.instruments._text", wraps=_text) as reads:
+            awake = self.sample(1)["gpu:" + card.name]
+            self.assertFalse(any(c.args[0].parent == drm / "card0-DP-1" for c in reads.call_args_list))
+            self.assertIsNone(awake["displays"])
+        self.assertEqual(self.sample(30)["gpu:" + card.name]["displays"], 0)
+
+    def test_cached_gpu_name_tracks_vendor_and_model_at_same_address(self):
+        card = self.gpu("0000:01:00.0", "0x1002")
+        key = "gpu:" + card.name
+        self.write(card / "device", "0x1234")
+        self.write(card / "product_name", "Original")
+        self.assertEqual(self.sample(0)[key]["name"], "Original")
+        self.write(card / "power/runtime_status", "suspended")
+        with patch("engine.instruments._pci_name", wraps=_pci_name) as lookup, \
+                patch("engine.instruments._driver_metrics") as sensors:
+            self.assertEqual(self.sample(1)[key]["name"], "Original")
+            self.write(card / "device", "0x5678")
+            self.assertEqual(self.sample(2)[key]["name"], "AMD 0x5678")
+            self.write(card / "vendor", "0x8086")
+            for now in (3, 4, 30):
+                self.assertEqual(self.sample(now)[key]["name"], "Intel 0x5678")
+            self.assertEqual(lookup.call_count, 2)
+            sensors.assert_not_called()
+        self.write(card / "power/runtime_status", "active")
+        self.write(card / "product_name", "Replacement")
+        self.assertEqual(self.sample(31)[key]["name"], "Replacement")
+        self.write(card / "device", "0x9999")
+        self.write(card / "product_name", "Next")
+        self.assertEqual(self.sample(32)[key]["name"], "Next")
+
+    @patch("engine.video.CDLL")
+    def test_pci_identity_uses_one_read_per_tick_without_repolling(self, loader):
+        driver = loader.return_value = Driver()
+        card = self.gpu("0000:01:00.0", "0x10de", "nvidia")
+        key = "gpu:" + card.name
+        self.write(card / "modalias", "pci:v000010DEd00001B80sv000010DEsd00001190bc03sc00i00")
+        self.drm_card("card0", card)
+        self.output("card0-DP-1")
+        with patch("engine.instruments._text", wraps=_text) as reads, \
+                patch.object(driver, "nvmlDeviceGetName", wraps=driver.nvmlDeviceGetName) as name:
+            for now in range(3):
+                self.assertEqual(self.sample(now, detail="")[key]["name"], "NVIDIA Test")
+            self.write(card / "power/runtime_status", "suspended")
+            self.write(card / "modalias", "pci:v000010DEd00001C82sv000010DEsd00001190bc03sc00i00")
+            self.assertEqual(self.sample(3)[key]["name"], "NVIDIA 0x1c82")
+            paths = [c.args[0].name for c in reads.call_args_list]
+            self.assertEqual(paths.count("modalias"), 4)
+            self.assertTrue({"vendor", "device", "product_name"}.isdisjoint(paths))
+            self.assertEqual(paths.count("enabled"), 1)
+            self.assertEqual(paths.count("status"), 1)
+            self.assertEqual(driver.calls, [card.name.encode()] * 3)
+            self.assertEqual(name.call_count, 1)
+
     @patch("engine.video.CDLL")
     def test_resume_releases_driver_and_resets_rates_but_keeps_drive_worker(self, loader):
         driver = loader.return_value = Driver()
@@ -308,17 +418,23 @@ class InstrumentsTest(unittest.TestCase):
         self.sample(1)
         self.assertEqual(driver.closed, 0)
         reports = self.monitor.drive_health
+        volumes = self.monitor.volumes
+        self.assertTrue(volumes._background)
         self.monitor.reset()
+        self.assertIs(self.monitor.volumes, volumes)
+        self.assertIsNone(volumes._watch)
         self.assertIs(self.monitor.drive_health, reports)
         self.assertFalse(reports._stop.is_set())
         self.assertEqual(driver.closed, 1)
         self.write("proc/stat", "cpu 15 0 0 45")
         self.write("proc/net/dev", "eth0: 300 0 0 0 0 0 0 0 500")
         readings = self.sample(10)
+        self.assertIs(self.monitor.volumes, volumes)
         self.assertIsNone(readings["cpu"]["value"])
         self.assertIsNone(readings["network"]["value"])
         self.assertIsNone(readings["network"]["seconds"])
         self.monitor.close()
+        self.assertIsNone(volumes._watch)
         self.assertTrue(reports._stop.is_set())
 
     @patch("engine.video.CDLL")
@@ -392,6 +508,60 @@ class InstrumentsTest(unittest.TestCase):
             self.assertFalse(gpu["canListApps"])
             sensors.assert_not_called()
             count.assert_not_called()
+
+    @patch("engine.video.CDLL")
+    def test_suspend_on_successful_last_nvml_query_discards_sample(self, loader):
+        driver = loader.return_value = Driver()
+        card = self.gpu("0000:05:00.0", "0x10de", "nvidia")
+        key = "gpu:" + card.name
+        self.drm_card("card0", card)
+        self.output("card0-DP-1")
+
+        def suspend(*args):
+            self.write(card / "power/runtime_status", "suspended")
+            return 0
+
+        with patch.object(driver, "nvmlDeviceGetFanSpeed", side_effect=suspend), \
+                patch("engine.instruments._driver_metrics") as sensors, \
+                patch("engine.instruments._display_count") as displays:
+            gpu = self.sample(0, detail=key)[key]
+            displays.assert_not_called()
+            sensors.assert_not_called()
+            self.assertTrue(gpu["sleeping"])
+            self.assertFalse(gpu["canListApps"])
+            self.assertIsNone(gpu["value"])
+            self.assertIsNone(gpu["displays"])
+            self.assertEqual(facts(gpu), {"PCI address": (card.name, "")})
+            self.assertEqual(driver.closed, 1)
+        self.write(card / "power/runtime_status", "active")
+        self.assertEqual(self.sample(1, detail=key)[key]["displays"], 1)
+        with patch.object(driver, "nvmlDeviceGetTemperature", side_effect=suspend), \
+                patch("engine.instruments.time.sleep"):
+            self.assertNotIn(key, [row["key"] for row in self.monitor.history_sample()])
+        self.assertEqual(driver.calls, [card.name.encode()] * 3)
+
+    @patch("engine.video.CDLL")
+    def test_suspend_during_sysfs_fallback_discards_both_sources(self, loader):
+        driver = loader.return_value = Driver()
+        card = self.gpu("0000:05:00.0", "0x10de", "nvidia")
+        sensor = self.base / card / "hwmon/hwmon0/temp1_input"
+        self.write(sensor, 48000)
+
+        def suspend(path):
+            if path == sensor:
+                self.write(card / "power/runtime_status", "suspending")
+            return _text(path)
+
+        with patch.object(driver, "nvmlDeviceGetTemperature", return_value=3), \
+                patch("engine.instruments._text", side_effect=suspend), \
+                patch("engine.instruments._display_count") as displays:
+            gpu = self.sample(1)["gpu:" + card.name]
+            displays.assert_not_called()
+            self.assertTrue(gpu["sleeping"])
+            self.assertFalse(gpu["canListApps"])
+            self.assertIsNone(gpu["value"])
+            self.assertEqual(facts(gpu), {"PCI address": (card.name, "")})
+            self.assertEqual(driver.calls, [card.name.encode()])
 
     @patch("engine.video.CDLL")
     def test_nvml_unavailable_sentinels_are_not_measurements(self, loader):

@@ -222,6 +222,9 @@ def _batch(root, keys, stop, results):
         for key in keys:
             if stop.is_set() or (bus and time.monotonic() >= bus.deadline):
                 break
+            # An attempted lookup (including a failed one) should be cached.
+            # Drives beyond the deadline still need their first chance.
+            results[key] = None
             name, size, sequence = key
             disk, nvme = root / name, name.startswith("nvme")
             try:
@@ -253,7 +256,10 @@ class DriveHealth:
         self._cache.clear()
 
     def _finish(self, wall):
+        # Back off the whole batch only if the worker made no progress.
         for key in self._pending:
+            if self._results and key not in self._results:
+                continue
             report = self._results.get(key) or _blank()
             if key in self._cache:
                 saved = self._cache[key][1]
@@ -262,26 +268,62 @@ class DriveHealth:
                 if _alert(saved, wall) and not _supersedes_alert(report, saved, wall):
                     report = saved
             self._cache[key] = self._started, report
-        self._worker = None
+        self._worker = self._results = self._pending = None
+
+    def _pending_alerts(self, wall):
+        # An unfinished capacity scan tells us nothing about removals. Show
+        # only live warnings, without reusing mount state, links or actions.
+        rows = []
+        for (name, size, sequence), (_, report) in self._cache.items():
+            if not _alert(report, wall):
+                continue
+            disk = self._root / name
+            if (size % 512 == 0 and _text(disk / "size") == str(size // 512)
+                    and _text(disk / "diskseq") == sequence):
+                health = dict(report, warnings=report["warnings"].copy())
+                rows.append(dict(name=name, size=size, model="", usb=False, state="unavailable",
+                                 volumes=[], health=health))
+        return rows
 
     def sample(self, now, devices, *, refresh=True):
+        """None means inventory pending. A completed empty inventory is []."""
+        if self._stop.is_set():
+            return devices if devices is not None else []
         wall = time.time()
         if self._worker and not self._worker.is_alive():
             self._finish(wall)
+        if devices is None:
+            return self._pending_alerts(wall)
+        if not devices:
+            self._cache.clear()
+            if self._worker:
+                self._pending = []
+            return devices
         # Keep fresh warnings visible in Overview without starting any work
         # or even looking up device identities in the ordinary quiet case.
         if not refresh and not any(_alert(row, wall) for _, row in self._cache.values()):
             return devices
+        # CLOCK_MONOTONIC pauses during suspend. Expire cached readings (even
+        # hwmon temperatures without a SMART timestamp) across actual sleep.
+        boot = time.clock_gettime(time.CLOCK_BOOTTIME)
+
+        def age(start):
+            return max(now - start[0], boot - start[1]) if now >= start[0] else -1
+
         keys = [_identity(self._root, device) for device in devices]
         # Preserve input order so the primary disk gets the first chance within
         # the batch budget. Keep a valid report on screen during a refresh.
         current = dict.fromkeys(key for key in keys if key)
+        if self._worker:
+            # A late SMART reply cannot revive a confirmed removal. Leave
+            # the worker's own list intact while it finishes its batch.
+            self._pending = [key for key in self._pending if key in current]
         self._cache = {k: v for k, v in self._cache.items() if k in current
-                       and (0 <= now - v[0] < _CACHE + _BUDGET or _alert(v[1], wall))}
-        due = [key for key in current if key not in self._cache or now - self._cache[key][0] >= _CACHE]
-        if refresh and not self._worker and not self._stop.is_set() and due:
+                       and (0 <= age(v[0]) < _CACHE + _BUDGET or _alert(v[1], wall))}
+        due = [key for key in current if key not in self._cache or age(self._cache[key][0]) >= _CACHE]
+        if refresh and not self._worker and due:
             self._pending = due
-            self._started, self._results = now, {}
+            self._started, self._results = (now, boot), {}
             self._worker = Thread(target=_batch, daemon=True, args=(self._root, due, self._stop, self._results))
             try:
                 self._worker.start()
@@ -295,7 +337,7 @@ class DriveHealth:
                 if health["updated"] and not _fresh(health, wall):
                     health.update(status="stale", stale=True)
             else:
-                checking = key and self._worker and now - self._started <= _BUDGET
+                checking = key and self._worker and 0 <= age(self._started) <= _BUDGET
                 health = _blank("checking" if checking else "unavailable")
             if refresh or health["status"] in ("warning", "failing"):
                 rows.append(dict(device, health=health))

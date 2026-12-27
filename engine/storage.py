@@ -1,13 +1,28 @@
 """Per-drive intervals from Linux /proc/diskstats, sampled in monotonic seconds."""
 
+import os
 from pathlib import Path
 
 
 def _read(path):
     try:
-        return path.read_text(errors="replace").strip()
+        with open(path, errors="replace") as file:
+            return file.read().strip()
     except OSError:
         return ""
+
+
+def _physical(disk):
+    # Recheck the live topology, even for a familiar name. Stacked devices
+    # count the same transfers as their underlying disks.
+    if not os.path.exists(disk + "/device") or os.path.exists(disk + "/partition"):
+        return False
+    try:
+        return not os.listdir(disk + "/slaves")
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
 
 
 def _interval(row, current, previous, seconds):
@@ -30,7 +45,7 @@ def _interval(row, current, previous, seconds):
 class Storage:
     def __init__(self, proc=Path("/proc"), sys=Path("/sys")):
         self._stats = proc / "diskstats"
-        self._block = sys / "block"
+        self._block = str(sys / "block") + "/"
         self._last = None
         self._previous = {}
         self.totals = {}
@@ -39,6 +54,7 @@ class Storage:
         seconds = now - self._last if self._last is not None else 0
         rows, snapshot = [], {}
         self.totals = {}
+        self.resets = set()
         for line in _read(self._stats).splitlines():
             fields = line.split()
             if len(fields) < 3 or not fields[0].isdecimal() or not fields[1].isdecimal():
@@ -46,21 +62,31 @@ class Storage:
             major, minor, name, *stats = fields
             if "/" in name or name in (".", ".."):
                 continue
-            disk = self._block / name
-            # Only whole, hardware-backed leaves. Stacked volumes count the
-            # same transfers as their underlying devices.
-            if (not (disk / "device").exists() or (disk / "partition").exists()
-                    or any((disk / "slaves").glob("*"))):
+            # eMMC boot and replay-protected regions are not separate drives.
+            if name.startswith("mmcblk") and ("boot" in name or name.endswith("rpmb")):
                 continue
-            key = major, minor, name, _read(disk / "diskseq")
-            if len(stats) >= 7 and stats[2].isdecimal() and stats[6].isdecimal():
-                self.totals[key] = int(stats[2]) * 512, int(stats[6]) * 512
-            pending = int(stats[8]) if len(stats) > 8 and stats[8].isdecimal() else None
-            row = dict(name=name, read=None, write=None, busy=None, latency=None, queue=None, pending=pending)
+            disk = self._block + name
+            if not _physical(disk):
+                continue
+            key = major, minor, name, _read(disk + "/diskseq")
+            row = dict(name=name, read=None, write=None, busy=None, latency=None, queue=None, pending=None)
             if len(stats) >= 11 and all(value.isdecimal() for value in stats[:11]):
                 # A replacement can reuse both the name and device numbers.
-                snapshot[key] = tuple(map(int, stats[:11]))
-                _interval(row, snapshot[key], self._previous.get(key), seconds)
+                current = snapshot[key] = tuple(map(int, stats[:11]))
+                self.totals[key] = current[2] * 512, current[6] * 512
+                row["pending"] = current[8]
+                previous = self._previous.get(key)
+                _interval(row, current, previous, seconds)
+                if previous is not None and row["read"] is None:
+                    # A reset in an operation or time counter invalidates
+                    # sector deltas too, even if the sector counts grew.
+                    self.resets.add(key)
+            else:
+                # Older kernels and short reads can still supply byte totals.
+                if len(stats) >= 7 and stats[2].isdecimal() and stats[6].isdecimal():
+                    self.totals[key] = int(stats[2]) * 512, int(stats[6]) * 512
+                if len(stats) > 8 and stats[8].isdecimal():
+                    row["pending"] = int(stats[8])
             rows.append(row)
         self._last, self._previous = now, snapshot
         return rows

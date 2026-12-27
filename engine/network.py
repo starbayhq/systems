@@ -77,8 +77,11 @@ class Network:
         self._read()
         return self.totals
 
-    def sample(self, now):
+    def sample(self):
         current = self._read()
+        # Storage or a driver may have delayed the request. Measure the
+        # interval between counter reads, not between starts of requests.
+        now = self.sampled_at
         tcp = _retransmits(self.proc / "net/snmp")
         seconds = float(now - self._last) if self._last is not None and now > self._last else None
         rows = []

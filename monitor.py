@@ -63,6 +63,7 @@ class Panel:
         self.inspecting = False
         self.tracking = False
         self.selected = None
+        self._last_poll = None
 
     def present(self, jobs):
         # Only a target shown in the inspector can be confirmed by the next request.
@@ -80,7 +81,7 @@ class Panel:
         self.health.clear()
         self.listing = self.inspecting = self.tracking = False
 
-    def resources(self, message, result, visible, wall):
+    def resources(self, message, result, visible, now, wall):
         key, span = message.get("detail"), message.get("trendSpan")
         if not (visible and isinstance(key, str) and type(span) is int and span in RANGES
                 and any(m.get("key") == key and m["kind"] in ("cpu", "memory", "gpu")
@@ -93,7 +94,7 @@ class Panel:
                 recording, revision = message["recordTrends"], expected
             elif message.get("clearTrends") is True and "recordTrends" not in message:
                 clear, revision = True, expected
-        data = self.trends.sample(result["meters"], result["at"], wall, key=key, span=span,
+        data = self.trends.sample(result["meters"], now, wall, key=key, span=span,
                                   recording=recording, clear=clear, expected_revision=revision)
         if data["history"] is not None:
             data["history"]["sampledAt"] = wall
@@ -141,23 +142,36 @@ class Panel:
             if self.listing and query is not None:
                 return {"seq": seq, "jobs": self.present(self.work.view(query))}
             raise ValueError("no workload snapshot")
-        if operation == "restart":
-            self.reset_live()
-        result = {"seq": seq}
+        # Linux's monotonic clock stops during suspend. Boottime keeps
+        # advancing, so chart points age even across helper restarts. The
+        # on-disk checkpoints still use monotonic time to order observations.
+        now = time.monotonic()
+        uptime = time.clock_gettime(time.CLOCK_BOOTTIME)
+        offset = uptime - now
+        gap = False
+        if self._last_poll is not None:
+            previous, previous_offset = self._last_poll
+            # Four missed readings at the slowest refresh rate also make
+            # rates stale, e.g. if the whole session was frozen.
+            gap = offset - previous_offset > .25 or now - previous > 20
+        result = {"seq": seq, "at": uptime, "uptime": int(uptime)}
         if operation == "signal":
             key, force = message.get("key"), message.get("force")
             if not self.listing or query is None or not isinstance(key, str) or type(force) is not bool:
                 raise ValueError("incorrect selection")
             result["effect"] = (self.work.signal(key, force)
-                                if key == self.selected == query.get("selected") else "denied")
+                                if not gap and key == self.selected == query.get("selected") else "denied")
         elif operation not in ("tick", "restart"):
             raise ValueError("unknown operation")
 
+        self._last_poll = now, offset
+        if operation == "restart" or gap:
+            self.reset_live()
+        if gap:
+            result["afterGap"] = True
         self.selected = None
-        now = time.monotonic()
         # An in-flight sample must not cross a change of recording consent.
         wall = time.time()
-        result["at"] = now
         detail = message.get("detail")
         recording = message.get("recordHistory")
         revision = message.get("recordingRevision")
@@ -208,8 +222,7 @@ class Panel:
         else:
             self.app_network = None
         if self.trends:
-            self.resources(message, result, not inspect and query is None, wall)
-        result["uptime"] = int(time.clock_gettime(time.CLOCK_BOOTTIME))
+            self.resources(message, result, not inspect and query is None, now, wall)
         if self.work is None and (inspect or query is not None or track):
             from engine.workloads import Workloads
             self.work = Workloads()

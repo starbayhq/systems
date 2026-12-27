@@ -64,6 +64,30 @@ class StorageTest(unittest.TestCase):
         (self.disk / "device").mkdir()
         self.assert_unknown(self.read(4, stats))
 
+    def test_live_topology_and_partial_counters(self):
+        stats = "1 0 2 3 4 5 6 7 8 9 10"
+        self.read(0, stats)
+        slave = self.disk / "slaves/sda"
+        slave.mkdir(parents=True)
+        self.assertEqual(self.storage.sample(1), [])
+        self.assertFalse(self.storage.totals)
+        slave.rmdir()
+        self.assert_unknown(self.read(2, stats))
+        partial = self.read(3, "1 0 3 3 4 5 7 7 6")
+        self.assert_unknown(partial)
+        self.assertEqual(partial["pending"], 6)
+        self.assertEqual(list(self.storage.totals.values()), [(1536, 3584)])
+        self.assert_unknown(self.read(4, stats))
+
+    def test_embedded_flash_boot_regions_are_not_extra_drives(self):
+        names = ["mmcblk0", "mmcblk0boot0", "mmcblk0boot1", "mmcblk0rpmb"]
+        for name in names:
+            (self.block / name / "device").mkdir(parents=True)
+        (self.proc / "diskstats").write_text("".join(
+            f"179 {i} {name} 1 0 4 1 3 0 8 2 0 3 6\n" for i, name in enumerate(names)))
+        self.assertEqual([row["name"] for row in self.storage.sample(0)], ["mmcblk0"])
+        self.assertEqual(list(self.storage.totals.values()), [(2048, 4096)])
+
     def test_all_whole_disks_including_the_ninth(self):
         (self.block / "nvme0n1p1/device").mkdir(parents=True)
         (self.block / "nvme0n1p1/partition").touch()

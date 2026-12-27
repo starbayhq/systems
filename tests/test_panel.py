@@ -110,7 +110,7 @@ class PanelTests(unittest.TestCase):
         self.adapter.parent.mkdir()
         self.enterContext(patch.object(monitor, "Network", partial(monitor.Network, proc=root, sys=root)))
         self.devices.network = monitor.Network()
-        self.devices.read.side_effect = lambda now, **kw: [dict(kind="network", **self.devices.network.sample(now))]
+        self.devices.read.side_effect = lambda now, **kw: [dict(kind="network", **self.devices.network.sample())]
         return root
 
     def counters(self, rx, tx=0):
@@ -132,7 +132,8 @@ class PanelTests(unittest.TestCase):
             counter.assert_not_called()
             counter.return_value.sample.return_value = dict(warming=True)
             for start in (10, 12):
-                with patch.object(monitor.time, "monotonic", side_effect=[start, start + .3]):
+                with patch.object(monitor.time, "monotonic", side_effect=[start, start + .3]), \
+                     patch.object(monitor.time, "clock_gettime", return_value=start):
                     result = self.panel.reply(request)
                 self.assertTrue(result["networkApps"]["warming"])
                 self.assertEqual(result["at"], start)
@@ -185,10 +186,10 @@ class PanelTests(unittest.TestCase):
             started.set()
             self.assertTrue(captured.wait(5))
             self.counters(120)
-            return [dict(kind="network", **owner.devices.network.sample(now))]
+            return [dict(kind="network", **owner.devices.network.sample())]
 
         def delayed_reader(now, **kw):
-            sample = reader.devices.network.sample(now)
+            sample = reader.devices.network.sample()
             if not captured.is_set():
                 captured.set()
                 pending.result(timeout=5)
@@ -254,6 +255,7 @@ class PanelTests(unittest.TestCase):
 
         midnight = datetime(2026, 2, 1).timestamp()
         elapsed = self.enterContext(patch.object(monitor.time, "monotonic"))
+        self.enterContext(patch.object(monitor.time, "clock_gettime", return_value=10))
         wall = self.enterContext(patch.object(monitor.time, "time"))
 
         def read(path):
@@ -356,14 +358,16 @@ print(" ".join(sorted(sys.modules)))
         with patch("engine.network._links") as links, patch("engine.network._retransmits") as tcp:
             links.return_value = {"a": (100, 200, 0, 0, 0, 0)}
             tcp.return_value = 0
-            live.sample(10)
+            with patch.object(monitor.time, "monotonic", return_value=10):
+                live.sample()
             links.return_value = {"a": (120, 230, 0, 0, 0, 0)}
             self.assertEqual(self.panel.reply(dict(seq=2, op="checkpoint")), {"seq": 2, "checkpoint": True})
             self.assertEqual(live.totals, {"a": (100, 200)})
             self.assertEqual(tcp.call_count, 1)
             self.assertEqual(links.call_count, 2)
             links.return_value = {"a": (160, 280, 0, 0, 0, 0)}
-            sample = live.sample(14)
+            with patch.object(monitor.time, "monotonic", return_value=14):
+                sample = live.sample()
         self.assertEqual(sample["seconds"], 4)
         self.assertEqual(sample["interfaces"][0]["read"], 15)
         self.devices.read.assert_called_once()
@@ -565,6 +569,49 @@ print(" ".join(sorted(sys.modules)))
         self.assertIs(self.panel.devices, self.devices)
         self.assertFalse(self.panel.listing)
 
+    def test_kernel_sleep_expires_live_readings_but_keeps_traffic(self):
+        self.private_network()
+        self.devices.reset.side_effect = lambda: setattr(self.devices, "network", monitor.Network())
+        panel = self.persistent_panel()
+        awake = self.enterContext(patch.object(monitor.time, "monotonic"))
+        boot = self.enterContext(patch.object(monitor.time, "clock_gettime"))
+
+        def sample(now, suspended, count):
+            awake.return_value = now
+            boot.return_value = now + suspended
+            self.counters(count)
+            return panel.reply(dict(seq=now, detail="network"))
+
+        sample(10, 0, 100)
+        self.assertEqual(sample(12, 0, 120)["meters"][0]["seconds"], 2)
+        first = sample(14, 28800, 135)
+        self.assertTrue(first["afterGap"])
+        self.assertEqual(first["at"], 28814)
+        meter = first["meters"][0]
+        self.assertIsNone(meter["seconds"])
+        self.assertIsNone(meter["interfaces"][0]["read"])
+        self.assertEqual(meter["session"]["download"], 35)
+        self.assertEqual(meter["history"]["total"], [35, 0])
+        next_tick = sample(16, 28800, 175)
+        self.assertNotIn("afterGap", next_tick)
+        self.assertEqual(next_tick["meters"][0]["interfaces"][0]["read"], 20)
+        self.devices.reset.assert_called_once()
+
+    def test_stale_live_target_cannot_receive_a_signal(self):
+        key = "12:321"
+        self.work.poll.return_value = {"detail": dict(key=key, visible=True, canEnd=True)}
+        for frozen, sleeping in ((32, 32), (2, 3602)):
+            with self.subTest(frozen=frozen, sleeping=sleeping), \
+                 patch.object(monitor.time, "monotonic", side_effect=[30, 30 + frozen]), \
+                 patch.object(monitor.time, "clock_gettime", side_effect=[30, 30 + sleeping]):
+                self.panel.reply(dict(seq=1, query={"selected": key}))
+                self.assertEqual(self.panel.selected, key)
+                result = self.panel.reply(dict(seq=2, op="signal", force=True,
+                                               query={"selected": key}, key=key))
+                self.assertTrue(result["afterGap"])
+                self.assertEqual(result["effect"], "denied")
+                self.work.signal.assert_not_called()
+
     def test_card_processes_only_for_the_expanded_card(self):
         key = "gpu:0000:01:00.0"
         self.panel.reply(dict(seq=1, detail=key))
@@ -576,7 +623,7 @@ print(" ".join(sorted(sys.modules)))
         windows = [dict(app="Example", pid=731)]
         with patch("engine.workloads.gpu_groups", return_value={"rows": [], "partial": True}) as groups:
             report = self.panel.reply(dict(seq=4, detail=key, gpuApps=True, windows=windows))
-            self.devices.gpu_apps.assert_called_once_with(key, report["at"])
+            self.devices.gpu_apps.assert_called_once_with(key, self.devices.read.call_args.args[0])
             groups.assert_called_once_with(clients.readings, windows)
             self.assertEqual(report["gpuReport"], dict(key=key, data=dict(rows=[], partial=True, queryFailed=True)))
             self.assertNotIn("jobs", report)
@@ -595,7 +642,7 @@ print(" ".join(sorted(sys.modules)))
         for detail in ("cpu", "memory", "disk"):
             response = self.panel.reply(dict(seq=3, detail=detail, trackApps=True, windows=windows))
             self.assertEqual(response["apps"], self.work.app_leaders.return_value)
-            self.work.app_leaders.assert_called_with(response["at"], windows)
+            self.work.app_leaders.assert_called_with(self.devices.read.call_args.args[0], windows)
             self.assertNotIn("jobs", response)
         self.assertEqual(self.work.app_leaders.call_count, 3)
         with self.assertRaises(ValueError):

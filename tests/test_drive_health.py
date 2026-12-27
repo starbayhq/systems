@@ -7,11 +7,14 @@ import sys
 import tempfile
 from threading import Event
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from engine import drive_health as health
+from engine.instruments import Instruments
+from engine.volumes import Volumes
 
 
 class FakeBus:
@@ -54,6 +57,7 @@ class Readings(unittest.TestCase):
         self.disk = self.sensor._root / name
         self.devices = [dict(name=name, size=4096, state="locked", volumes=[])]
         self.write("diskseq", 8)
+        self.write("size", 8)
         self.write("dev", "8:16")
         self.write("device/state", "live" if name.startswith("nvme") else "running")
         self.write("device/power/runtime_status", "active")
@@ -126,6 +130,94 @@ class Readings(unittest.TestCase):
         row, = self.sensor.sample(500, self.devices, refresh=False)
         self.assertNotIn("health", row)
         self.factory.assert_called_once()
+
+    @patch("engine.volumes._WAIT", 1)
+    @patch("engine.volumes.inventory")
+    def test_overview_keeps_warning_through_mount_notification_until_confirmed_removal(self, inventory):
+        root = self.sensor._root.parent
+        proc = root / "proc"
+        (proc / "self").mkdir(parents=True)
+        (proc / "self/mountinfo").write_text("1 1 8:16 / / rw - ext4 /dev/nvme0n1 rw\n")
+        stat = Mock(return_value=SimpleNamespace(f_frsize=512, f_blocks=8, f_bfree=4, f_bavail=4))
+        monitor = Instruments(proc, root)
+        self.addCleanup(monitor.close)
+        monitor.drive_health = self.sensor
+        monitor.volumes = Volumes(proc, sys=root, statvfs=stat, background=True)
+        self.bus.props["SmartCriticalWarning"] = ["spare"]
+        inventory.return_value = [dict(self.devices[0], state="mounted", volumes=[0], actions=[dict(op="mount")])]
+
+        def disk(now, **options):
+            return next(m for m in monitor.read(now, **options) if m["kind"] == "disk")
+
+        disk(0, detail="disk")
+        self.join()
+        original, = disk(1, detail="disk")["devices"]
+        self.assertEqual(original["health"]["status"], "failing")
+        entered, release = Event(), Event()
+
+        def slow(path):
+            entered.set()
+            release.wait(2)
+            return stat.return_value
+
+        stat.side_effect = slow
+        inventory.return_value = self.devices
+        try:
+            with patch.object(monitor.volumes, "_mount_changed", side_effect=[True, False]), \
+                    patch("engine.volumes._WAIT", 0):
+                pending = disk(2)
+            self.assertTrue(entered.wait(1))
+            self.assertEqual(pending["volumes"], [])
+            row, = pending["devices"]
+            self.assertEqual(row["health"], original["health"])
+            self.assertNotIn("actions", row)
+            self.assertEqual((row["volumes"], row["state"]), ([], "unavailable"))
+            self.assertTrue(original["actions"])
+            row["health"]["warnings"].clear()
+        finally:
+            release.set()
+            monitor.volumes._worker.join(1)
+        restored, = disk(3)["devices"]
+        self.assertEqual(restored["health"], original["health"])
+        inventory.return_value = []
+        self.assertEqual(disk(4, refresh_storage=True)["devices"], [])
+        self.assertFalse(self.sensor._cache)
+        self.factory.assert_called_once()
+
+    def test_pending_inventory_only_shows_unexpired_warnings_for_the_same_drive(self):
+        self.bus.props["SmartCriticalWarning"] = ["spare"]
+        self.ready()
+        self.assertEqual(self.sensor.sample(150, None)[0]["health"]["status"], "failing")
+        self.write("size", 9)
+        self.assertEqual(self.sensor.sample(151, None), [])
+        self.write("size", 8)
+        self.write("diskseq", 9)
+        self.assertEqual(self.sensor.sample(152, None, refresh=False), [])
+        self.write("diskseq", 8)
+        self.wall.return_value = 10901
+        self.assertEqual(self.sensor.sample(153, None), [])
+        self.factory.assert_called_once()
+
+    def test_confirmed_removal_discards_a_late_reply_before_next_pending_scan(self):
+        self.bus.props["SmartCriticalWarning"] = ["spare"]
+        self.ready()
+        entered, release = Event(), Event()
+
+        def delayed(*args):
+            entered.set()
+            release.wait(2)
+            return {}
+
+        self.bus.attributes.side_effect = delayed
+        try:
+            self.assertEqual(self.sample(150)["status"], "failing")
+            self.assertTrue(entered.wait(1))
+            self.assertEqual(self.sensor.sample(151, [], refresh=False), [])
+        finally:
+            release.set()
+            self.join()
+        self.assertEqual(self.sensor.sample(152, None, refresh=False), [])
+        self.assertFalse(self.sensor._cache)
 
     def test_inconclusive_refresh_keeps_warning_without_hot_polling(self):
         self.bus.props["SmartCriticalWarning"] = ["spare"]
@@ -257,6 +349,50 @@ class Readings(unittest.TestCase):
         self.assertEqual(self.sample(122)["status"], "checking")
         self.assertEqual(self.ready(123)["status"], "failing")
         self.assertEqual(self.factory.call_count, 3)
+
+    def test_suspend_ages_unstamped_controller_temperature(self):
+        self.factory.side_effect = OSError()
+        with patch.object(health.time, "clock_gettime", return_value=100) as boot:
+            self.assertEqual(self.ready()["temperature"], 41.5)
+            self.write("device/hwmon1/temp1_input", 39500)
+            # Monotonic sampling barely advanced, but the computer slept.
+            boot.return_value += 1000
+            self.wall.return_value += 1000
+            self.assertIsNone(self.sample(2)["temperature"])
+            self.join()
+            self.assertEqual(self.sample(3)["temperature"], 39.5)
+            self.assertEqual(self.factory.call_count, 2)
+
+    def test_slow_first_disk_does_not_starve_remaining_reports(self):
+        first, = self.devices
+        self.select("nvme1n1")
+        self.devices.insert(0, first)
+
+        def slow(*args):
+            self.bus.deadline = 0
+            return {}
+
+        self.bus.attributes.side_effect = slow
+        self.sensor.sample(0, self.devices)
+        self.join()
+        self.sensor.sample(3, self.devices, refresh=False)
+        self.factory.assert_called_once()
+        self.bus.deadline = time.monotonic() + 10
+        self.sensor.sample(4, self.devices)
+        self.join()
+        results = self.sensor.sample(8, self.devices)
+        self.assertEqual([r["health"]["status"] for r in results], ["ok", "ok"])
+        self.assertEqual(self.factory.call_count, 2)
+        self.assertEqual(self.bus.attributes.call_count, 2)
+
+    def test_close_does_not_publish_an_uncollected_warning(self):
+        self.bus.props["SmartCriticalWarning"] = ["spare"]
+        self.sensor.sample(0, self.devices)
+        self.join()
+        self.sensor.close()
+        self.assertEqual(self.sensor.sample(1, self.devices), self.devices)
+        self.assertFalse(self.sensor._cache)
+        self.factory.assert_called_once()
 
     def test_no_lookup_without_identity_or_storage_devices(self):
         self.assertEqual(self.sensor.sample(0, []), [])
