@@ -167,7 +167,9 @@ omarchy plugin validate .
 
 The graphical tests use disposable headless sessions. The panel test sends pointer events during a refresh, uses synthetic processes and guards against sending signals. The curve test renders the bar icon at 100%, 125%, 160% and 200% with Mesa OpenGL and checks the edges for intermediate shades.
 
-The [panel benchmark](../tools/benchmark_panel.py) reports the first visible frame, the first frame with a complete footer and the first readings. Add `--live` to test the packaged widget with local counters and disposable history. Both modes report only timings and geometry. The [listing benchmark](../tools/benchmark_listing.py) measures sorting, searching and paging with thousands of synthetic processes, without a display.
+The [panel benchmark](../tools/benchmark_panel.py) reports the first visible frame, the first frame with a complete footer and the first readings. Add `--live` to test the packaged widget with local counters and disposable history. Both modes report only timings and geometry.
+
+The [listing benchmark](../tools/benchmark_listing.py) measures sorting, searching and paging with thousands of synthetic processes. By default it measures the helper alone. With [`--frames` on a private display](performance.md#repeat-the-measurements) it measures time from a click or the last keypress until the correct first row is visible. It also counts helper requests so a faster result can be checked for unnecessary intermediate lookups.
 
 The desktop test launches the packaged app twice, checks that a single window remains, resizes it, switches workspaces, navigates with the keyboard and quits. It checks that hidden Tasks stops scanning, starts fresh on return and respects a manual pause. The test shortens the idle delay only in its disposable package. It stalls a background check and verifies that repeated workspace changes cannot extend its deadline. It checks [rapid navigation](../tests/TaskNavigation.qml) as tasks move between pages and groups, services change leaders and startup entries move. The [sort and search checks](../tests/TaskQueries.qml) use the real helper with synthetic processes.
 

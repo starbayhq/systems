@@ -1,18 +1,24 @@
-"""Measure task listing work on one synthetic snapshot, without procfs or a GUI.
+"""Measure task listing work on one synthetic snapshot.
 
-Run with /usr/bin/python3 -IBS tools/benchmark_listing.py. Refresh drops the
+By default this runs without a display or procfs. Refresh drops the
 listing and installs the same raw sample again. Other cases traverse two or
 six requests within a sample. Report median per-request time across runs.
 Python allocation peaks cover a full run, measured separately from timings.
 Fixture setup and serialization are excluded.
+
+Under Deck's run-gui.py, --frames measures a click or the last keystroke
+through the first matching Qt frame on a paused list. The real helper pipe,
+input delay and drawing are included. Compositor presentation is excluded.
 """
 
 import argparse
 import gc
 import json
 from pathlib import Path
+import shutil
 import statistics
 import sys
+import tempfile
 import time
 import tracemalloc
 from unittest.mock import patch
@@ -101,13 +107,43 @@ def measure(processes, case, *queries, samples):
                 cpu_ms=round(statistics.median(cpu) / 1e6, 3), peak_kib=round(peak / 1024))
 
 
+def frames(count, rounds):
+    from tools.benchmark_panel import capture, private_runtime, stage
+
+    with tempfile.TemporaryDirectory(dir=private_runtime()) as directory:
+        folder = Path(directory)
+        stage(folder)
+        engine = folder / "plugin/engine"
+        # Reuse the same synthetic sample in the disposable helper. The
+        # installed package and the user's task list are never involved.
+        shutil.copyfile(__file__, engine / "benchmark_listing.py")
+        with (engine / "__init__.py").open("a") as stream:
+            stream.write("""
+from .benchmark_listing import snapshot
+rows, _ = snapshot(int(os.environ["SYSTEMS_BENCH_TASKS"]))
+def fixed_sample(self, now, group_uid=None):
+    self.clear()
+    self._processes = rows
+    self._now, self._uptime = now, 90000
+workloads.Workloads._sample = fixed_sample
+workloads._user = lambda uid: f"user{uid}"
+""")
+        return capture(folder, "Task", timeout=10 + 10 * rounds,
+                       SYSTEMS_BENCH_TASKS=str(count), SYSTEMS_BENCH_ROUNDS=str(rounds))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--processes", type=int, default=5000)
     parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument("--frames", action="store_true", help="Measure the interface on a private display")
     args = parser.parse_args()
     if not 1000 <= args.processes <= 20000 or not 1 <= args.samples <= 20:
         parser.error("Choose 1000–20000 processes and 1–20 samples")
+    if args.frames:
+        for sample in frames(args.processes, args.samples):
+            print(json.dumps(dict(processes=args.processes, **sample)))
+        return
     processes, windows = snapshot(args.processes)
     with patch.object(workloads, "_user", lambda uid: f"user{uid}"):
         for case in cases(args.processes, windows):

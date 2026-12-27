@@ -27,26 +27,34 @@ from check_ui import stage
 from check_window import private_runtime
 
 
+def capture(folder, probe, *, timeout=20, **settings):
+    """Run one frame probe in a staged shell. Keep diagnostics and task data private."""
+    shutil.copyfile(ROOT / "tests" / f"{probe}Frames.qml", folder / "shell.qml")
+    env = benchmark.environment(folder)
+    env.update({k: os.environ[k] for k in ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")})
+    env.update(OMARCHY_PATH="/usr/share/omarchy", DBUS_SYSTEM_BUS_ADDRESS="disabled:", XDG_SESSION_ID=folder.name,
+               QT_QPA_PLATFORM="wayland", QT_QUICK_BACKEND="software", QSG_RENDER_LOOP="basic", **settings)
+    result = subprocess.run(["/usr/bin/qs", "--no-color", "-p", folder / "shell.qml"], cwd=folder, env=env,
+                            timeout=timeout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    marker = probe.upper()
+    samples = [json.loads(line.split(f"{marker}_FRAME ", 1)[1])
+               for line in result.stdout.splitlines() if f"{marker}_FRAME " in line]
+    if (result.returncode or not samples or f"{marker}_FRAMES_DONE" not in result.stdout
+            or f"{marker}_FRAME_FAIL" in result.stdout
+            or re.search(r"TypeError|ReferenceError|Binding loop|Unable to assign", result.stdout)):
+        raise SystemExit(f"{probe} frame check failed after {len(samples)} samples.")
+    return samples
+
+
 def run(folder, check, live=False):
     if live:
         from check_stability import stage_widget
         stage_widget(folder)
     else:
         stage(folder)
-    shutil.copyfile(ROOT / "tests/PanelFrames.qml", folder / "shell.qml")
-    env = benchmark.environment(folder)
-    env.update({k: os.environ[k] for k in ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")})
-    env.update(OMARCHY_PATH="/usr/share/omarchy", DBUS_SYSTEM_BUS_ADDRESS="disabled:", XDG_SESSION_ID=folder.name,
-               QT_QPA_PLATFORM="wayland", QT_QUICK_BACKEND="software", QSG_RENDER_LOOP="basic")
-    result = subprocess.run(["/usr/bin/qs", "--no-color", "-p", folder / "shell.qml"], cwd=folder, env=env,
-                            timeout=20, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    samples = [json.loads(line.split("PANEL_FRAME ", 1)[1])
-               for line in result.stdout.splitlines() if "PANEL_FRAME " in line]
+    samples = capture(folder, "Panel")
     for sample in samples:
         print(json.dumps(sample))
-    if (result.returncode or not samples or "PANEL_FRAMES_DONE" not in result.stdout or
-            re.search(r"TypeError|ReferenceError|Binding loop|Unable to assign|PANEL_FRAME_FAIL", result.stdout)):
-        raise SystemExit("Panel frame check failed.")
     if check:
         for sample in samples:
             if sample.get("clipped_frames"):

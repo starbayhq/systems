@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import benchmark as bench
+import benchmark_panel
 import benchmark_window
 
 
@@ -73,6 +74,23 @@ class BenchmarkTest(unittest.TestCase):
         for wall in (10000000, 4000000000):
             with self.assertRaisesRegex(RuntimeError, "cadence"):
                 bench.summary("test", 2000, [start, start._replace(wall=wall)])
+
+    def test_frame_probes_require_their_own_completion_and_discard_diagnostics(self):
+        addresses = dict(WAYLAND_DISPLAY="test", XDG_RUNTIME_DIR="test", DBUS_SESSION_BUS_ADDRESS="test")
+        with patch.dict(os.environ, addresses), patch.object(benchmark_panel.subprocess, "run") as launch:
+            launch.return_value.returncode = 0
+            timing = 'qml: TASK_FRAME {"action":"sort","ms":14}\n'
+            for index, end in enumerate(("PANEL_FRAMES_DONE", "TASK_FRAME_FAIL\nTASK_FRAMES_DONE",
+                                         "TypeError\nTASK_FRAMES_DONE", "TASK_FRAMES_DONE")):
+                folder = self.home / str(index)
+                folder.mkdir()
+                launch.return_value.stdout = 'private\nPANEL_FRAME {"ms":42}\n' + timing + end
+                if end == "TASK_FRAMES_DONE":
+                    self.assertEqual(benchmark_panel.capture(folder, "Task"), [dict(action="sort", ms=14)])
+                else:
+                    with self.assertRaises(SystemExit) as error:
+                        benchmark_panel.capture(folder, "Task")
+                    self.assertNotIn("private", str(error.exception))
 
     def test_common_rss_with_optional_pss(self):
         (self.home / "status").write_text("VmPeak: 2048 kB\nVmRSS: 1300 kB\n")
