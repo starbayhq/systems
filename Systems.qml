@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
-import Quickshell.Io
 import qs.Commons as C
 import qs.Ui as Ui
 import "ui" as Local
@@ -61,13 +60,13 @@ Ui.BarWidget {
     Local.DriveJob { id: driveJob }
     // Save network totals and any opted-in resource history, then exit.
     // No resident worker or process scans while closed.
-    Process {
+    Local.CheckpointJob {
         id: checkpoint
-        command: ["/usr/bin/python3", "-IBS", decodeURIComponent(Qt.resolvedUrl("monitor.py").toString().slice(7)), "--baseline"]
-        running: true
+        eligible: !mount.item?.session.draining && (!host.opened || !!host.desk?.session.failed)
+        Component.onCompleted: request()
     }
     Local.CheckpointTimer {
-        onDue: if (!mount.item?.session.draining && (!host.opened || host.desk?.session.failed)) checkpoint.running = true
+        onDue: checkpoint.request()
     }
     Ui.BarIconButton {
         id: knob

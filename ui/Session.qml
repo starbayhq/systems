@@ -84,6 +84,7 @@ Item {
     // The same controls that must wait during a manual pause must also
     // discard confirmations until the first current snapshot on return.
     property bool background: false
+    property bool parked: false
     property bool resumePending: false
     readonly property bool pausePending: pauseRequested || resumePending
     property var historyChange: null
@@ -369,6 +370,14 @@ Item {
         // the reply. There is no need to read or save another sample here.
         if (ready && !failed && !waiting) sendRequest({seq:++serial, op:"suspend"})
     }
+    function wake() {
+        // EOF lets the old helper finish its writes. A scheduled history
+        // check may also be ending just as the workspace comes back.
+        if (!parked || background || source.running || idleCheck.busy) return
+        parked = false
+        source.stdinEnabled = true
+        source.running = true
+    }
     function sendRequest(payload) {
         sentOp = payload.op
         waiting = true
@@ -463,6 +472,7 @@ Item {
         } catch (_) { fault() }
     }
     function fault() {
+        parked = false
         failed = true
         networkAppsEnabled = false
         trendChange = trends = trendData = null
@@ -476,12 +486,14 @@ Item {
         tick.stop()
         deadline.stop()
         source.running = false
+        source.stdinEnabled = true
         draining = false
     }
     function retire() {
         // Freeze the closing page immediately. Keep just the request deadline
         // and the existing writer until it replies to the user's last change.
         ready = false
+        parked = false
         tick.stop()
         edit.stop()
         clearNotice.stop()
@@ -533,6 +545,7 @@ Item {
         if (paused || pauseRequested || failed) return
         checkpointPending = false
         if (background) {
+            if (parked) deadline.stop()
             tick.stop()
             edit.stop()
             needsPoll = hasSnapshot = false
@@ -540,6 +553,9 @@ Item {
             // if the workspace switched away again before its reply arrived.
             resumePending = fresh = true
             suspend()
+        } else if (parked) {
+            deadline.restart()
+            wake()
         } else if (ready) {
             if (listing) Hyprland.refreshToplevels()
             resume()
@@ -563,26 +579,61 @@ Item {
         tick.restart()
     }
 
+    // Fast workspace changes keep the helper warm. After a minute away,
+    // process exit releases Python and driver memory. A manual pause keeps
+    // its frozen task snapshot available for sorting and searching.
+    Timer {
+        id: releaseIdle
+        interval: 60000
+        running: model.background && model.ready && !model.paused && !model.waiting
+            && !model.pauseRequested && !model.historyChange && !model.trendChange && !model.driveJob.active
+        onTriggered: {
+            model.parked = true
+            model.ready = false
+            source.stdinEnabled = false
+        }
+    }
     CheckpointTimer {
-        enabled: model.ready && (model.paused || model.background) && !model.failed
-        onDue: model.checkpoint()
+        enabled: (model.ready || model.parked) && (model.paused || model.background) && !model.failed
+        onDue: {
+            if (model.parked) idleCheck.request()
+            else model.checkpoint()
+        }
     }
     Timer { id: tick; onTriggered: model.dispatch("tick") }
     Timer { id: edit; onTriggered: model.flushQuery() }
     Timer { id: deadline; interval: 6000; onTriggered: model.fault() }
     Timer { id: clearNotice; interval: 7500; onTriggered: model.notice = "" }
+    readonly property string helperPath: decodeURIComponent(Qt.resolvedUrl("../monitor.py").toString().slice(7))
+    // An outgoing helper gets a bounded interval to flush and exit.
+    Timer {
+        interval: model.background ? 4000 : 500
+        running: model.parked && source.running
+        onTriggered: source.running = false
+    }
+    CheckpointJob {
+        id: idleCheck
+        eligible: model.parked && model.background
+        blocked: source.running
+        onBusyChanged: if (!busy && model.parked) Qt.callLater(model.wake)
+    }
     Process {
         id: source
-        command: ["/usr/bin/python3", "-IBS", decodeURIComponent(Qt.resolvedUrl("../monitor.py").toString().slice(7)), "--bar"]
+        command: ["/usr/bin/python3", "-IBS", model.helperPath, "--bar"]
         stdinEnabled: true
         onStarted: {
             if (!stdinEnabled) return
             model.ready = true
-            if (model.background) return deadline.stop()
+            if (model.background) return model.suspend()
             if (model.listing) Hyprland.refreshToplevels()
-            model.dispatch("tick")
+            if (model.resumePending) model.resume()
+            else model.dispatch("tick")
         }
-        onRunningChanged: if (!running && stdinEnabled && !model.failed) model.fault()
+        onRunningChanged: {
+            if (running) return
+            if (model.parked) Qt.callLater(model.wake)
+            else if (stdinEnabled && !model.failed) model.fault()
+        }
         stdout: SplitParser { onRead: line => { if (model.ready || model.draining) model.receive(line) } }
     }
     Component.onCompleted: {

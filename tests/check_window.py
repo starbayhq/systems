@@ -19,6 +19,38 @@ from check_ui import SOURCE, stage
 
 APP_ID = "starbay.systems"
 
+# Observe the disposable session between frames as well as after replies.
+# Deliver closely spaced checks while the first background job stalls.
+# Leave the timeout, calendar and live refresh cadence intact.
+PROBE = """
+    readonly property bool testRows: model.meters.length > 0 && !!model.tasks?.rows?.length
+    onTestRowsChanged: if (model.listing && !testRows) console.log("TASKS_EMPTY")
+    Connections {
+        target: model
+        function onBackgroundChanged() {
+            if (model.background) console.log("TASKS_HIDDEN")
+        }
+        function onReplyProcessed() {
+            if (model.listing && model.testRows && model.ready && !model.parked && !model.resumePending)
+                console.log("TASKS_READ", model.sentOp, model.tasks.rows[0].cpu == null ? "baseline" : "rate")
+        }
+    }
+    CheckpointTimer {
+        id: schedule
+        readonly property bool testParked: model.parked && !model.ready
+        onTestParkedChanged: if (testParked && running) Qt.callLater(due)
+        property Connections repeats: Connections {
+            target: idleCheck
+            property bool sent: false
+            function onBusyChanged() {
+                if (!idleCheck.busy || sent) return
+                sent = true
+                schedule.due()
+                schedule.due()
+            }
+        }
+"""
+
 
 def private_runtime():
     # Only send keys if this service's own Sway owns both test sockets.
@@ -84,37 +116,83 @@ def check(folder, log):
         private_runtime()
         workspaces = json.loads(run("swaymsg", "-t", "get_workspaces", "-r", output=subprocess.PIPE))
         original = next(item["num"] for item in workspaces if item["focused"])
+        events = Path(log.name)
+        released = scans.with_name("readers-released")
 
         def switch(number):
             run("swaymsg", "workspace", "number", str(number))
 
+        def starts(role="--bar"):
+            records = scans.with_name("helper-starts").read_text().splitlines()
+            return [Path("/proc", pid) for command, pid in map(str.split, records) if command == role]
+
+        def hide():
+            offset = events.stat().st_size
+            switch(original + 1)
+            wait_for(lambda: b"TASKS_HIDDEN" in events.read_bytes()[offset:], "Window did not suspend.")
+            wait_for(released.exists, "Hidden Tasks retained its process readers.")
+            return scans.read_bytes()
+
+        def resume(before, *, paused=False):
+            offset = events.stat().st_size
+            if paused:
+                keypress("p")
+            else:
+                switch(original)
+            wait_for(lambda: b"TASKS_READ restart baseline" in events.read_bytes()[offset:],
+                     "Returning did not promptly reset the live task readings.", timeout=1.5)
+            # Advance the synthetic host counter between the two readings.
+            idle = time.monotonic_ns() // 10_000_000
+            scans.with_name("stat").write_text(f"cpu 10 20 30 {idle}\ncpu0 10 20 30 {idle}\n")
+            wait_for(lambda: b"TASKS_READ tick rate" in events.read_bytes()[offset:],
+                     "No fresh Tasks rates after the restart.", timeout=1.5)
+            if not scans.read_bytes().startswith(before + b"RT") or released.exists():
+                raise SystemExit("Tasks scanned while hidden or reused old counters.")
+
         wait_for(lambda: b"T" in scans.read_bytes(), "Tasks did not warm up.")
-        released = scans.with_name("readers-released")
         if released.exists():
             raise SystemExit("Live Tasks lost its process readers.")
-        switch(original + 1)
-        # Let the compositor finish its last frame, then wait longer than
-        # the normal two-second refresh. Inactive windows remain mapped.
-        time.sleep(.8)
-        before = scans.read_bytes()
-        time.sleep(2.3)
-        if scans.read_bytes() != before or not released.exists():
-            raise SystemExit("Off-screen Tasks kept scanning or retained process readers.")
-        switch(original)
-        wait_for(lambda: scans.read_bytes().startswith(before + b"R"),
-                 "Returning did not promptly reset the live task readings.", timeout=1.5)
+        first, = starts()
+        resume(hide())
+        if starts() != [first] or not first.exists():
+            raise SystemExit("A short workspace switch replaced the helper.")
+
+        before = hide()
+        hidden = time.monotonic()
+        time.sleep(2.3)  # Longer than both the shortened idle delay and a regular refresh.
+        wait_for(lambda: not first.exists(), "Hidden window retained its primary helper.")
+        wait_for(lambda: starts("--baseline"), "Parked session missed its checkpoint.")
+        wait_for(lambda: len(starts("--baseline")) >= 2, "Stalled checkpoint blocked the next reading.", timeout=7)
+        wait_for(lambda: not any(pid.exists() for pid in starts("--baseline")), "The checkpoint helper did not exit.")
+        if len(starts("--baseline")) != 2:
+            raise SystemExit("Busy checkpoints did not coalesce into one follow-up.")
+        if json.loads(history.read_bytes())["last"] <= hidden:
+            raise SystemExit("The parked checkpoint did not advance network history.")
+        if starts() != [first] or scans.read_bytes() != before:
+            raise SystemExit("Parked Tasks restarted a primary helper or kept scanning.")
+        resume(before)
+        helpers = starts()
+        if len(helpers) != 2:
+            raise SystemExit("Returning did not start exactly one replacement helper.")
 
         keypress("p")
-        before = scans.read_bytes()
-        switch(original + 1)
-        time.sleep(.8)
+        before = hide()
+        # Stay hidden beyond the accelerated retirement interval, then
+        # visible beyond one normal refresh. Browse the frozen rows.
+        time.sleep(2.3)
         switch(original)
         time.sleep(2.3)
+        offset = events.stat().st_size
+        keypress("f")
+        run("wtype", "atlas")
+        wait_for(lambda: b"TASKS_READ view" in events.read_bytes()[offset:], "Could not browse paused Tasks.")
         if scans.read_bytes() != before or not released.exists():
             raise SystemExit("Paused Tasks ran or retained process readers across a workspace switch.")
-        keypress("p")
-        wait_for(lambda: scans.read_bytes().startswith(before + b"R"),
-                 "Resuming a paused window did not restart Tasks.", timeout=1.5)
+        resume(before, paused=True)
+        if starts() != helpers or not helpers[1].exists():
+            raise SystemExit("Manual pause replaced the frozen helper.")
+        if b"TASKS_EMPTY" in events.read_bytes():
+            raise SystemExit("Tasks briefly cleared its rows or meters.")
 
     bundle = folder / APP_ID
     for tool in ("package", "desktop"):
@@ -125,8 +203,7 @@ def check(folder, log):
     if ("Icon=" + APP_ID not in launcher.read_text().splitlines()
             or icon.read_bytes() != (SOURCE / "assets/logo-dark.svg").read_bytes()):
         raise SystemExit("The desktop launcher must use the same artwork as the Systems header.")
-    # Replace only the private test copy's Linux inputs. Leave its desktop
-    # command, Quickshell entry, window, key handling and sampling loop intact.
+    # Replace Linux inputs and instrument only the private test copy.
     stage(folder)
     monitor, = (data / "starbay/systems").rglob("monitor.py")
     if not monitor.resolve().is_relative_to(folder):
@@ -134,6 +211,23 @@ def check(folder, log):
     engine = monitor.parent / "engine"
     shutil.copyfile(folder / "plugin/engine/__init__.py", engine / "__init__.py")
     shutil.copytree(folder / "plugin/engine/sample", engine / "sample")
+    # Record every start, including duplicate processes too short to see
+    # in a snapshot of the window's children.
+    with (engine / "__init__.py").open("a") as fixture:
+        fixture.write("""
+import sys
+with (data / "helper-starts").open("a") as starts:
+    print(sys.argv[1], os.getpid(), file=starts)
+if sys.argv[1] == "--baseline" and not (data / "stalled").exists():
+    import time
+    (data / "stalled").touch()
+    time.sleep(30)
+""")
+    session = monitor.parent / "ui/Session.qml"
+    qml, count = re.subn(r"(id: releaseIdle\s*;?\s*interval: )60000\b", r"\g<1>1500", session.read_text())
+    if count != 1 or qml.count("CheckpointTimer {") != 1:
+        raise SystemExit("Expected one idle release timer and one checkpoint timer.")
+    session.write_text(qml.replace("CheckpointTimer {", PROBE))
     scans = engine / "sample/task-scans"
     scans.touch()
     shutil.rmtree(bundle)
@@ -141,7 +235,8 @@ def check(folder, log):
     # Use the exact desktop ID and option boundary used by the bar's Open window.
     run("gtk-launch", "--", APP_ID + ".desktop")
     first = wait_for(lambda: current("Systems"), "Launcher did not open the Systems window.")
-    wait_for((folder / "state/systems/network-history.json").is_file, "Window did not start sampling.")
+    history = folder / "state/systems/network-history.json"
+    wait_for(history.is_file, "Window did not start sampling.")
     run("gtk-launch", APP_ID)
     time.sleep(.5)
     second = current("Systems")
@@ -187,4 +282,5 @@ if __name__ == "__main__":
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, SystemExit):
             print(log.read_text(errors="replace")[-3000:], file=sys.stderr)
             raise
-        print("Desktop launch, single instance, narrow layout, workspace suspension, pause, navigation and exit passed.")
+        print("Desktop launch, single instance, narrow layout, idle retirement, checkpoint, "
+              "resume, pause, navigation and exit passed.")
