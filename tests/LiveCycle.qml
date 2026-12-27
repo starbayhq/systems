@@ -9,6 +9,8 @@ Scope {
     property var panel: null
     readonly property var session: view?.session ?? null
     readonly property int rounds: Number(Quickshell.env("SYSTEMS_CYCLES"))
+    property int hold: Number(Quickshell.env("SYSTEMS_HOLD_STEPS") || "0")
+    property bool holding: false
     // Pause can also yield the writer lock. Exercise close first.
     readonly property bool testPause: !panel || completed > 0
     property int completed: 0
@@ -68,6 +70,18 @@ Scope {
             break
         case 7:
             if (!s.tasks?.rows?.length) return fail("tasks")
+            // Hold the same two views open before cycling. A helper restart
+            // would hide any accumulation in a long-running task list.
+            if (hold > 0) {
+                if (!holding) console.log("LIVE holding")
+                holding = true
+                --hold
+                return
+            }
+            if (holding) {
+                console.log("LIVE held")
+                holding = false
+            }
             s.change({mode:"processes", sort:"memory", asc:false})
             break
         case 10:
