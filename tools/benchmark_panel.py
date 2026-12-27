@@ -5,7 +5,9 @@
 
 Cold means first click in a new shell. Warm follows a full unmap. Reopen
 right-clicks during the fade. Qt's frame swap excludes compositor presentation.
-Use the panel test's synthetic counters and private helper for repeatability.
+The default uses the panel test's synthetic counters for repeatability.
+Use --live to measure the packaged widget with Linux counters and private
+history. Both modes print only frame timings and geometry checks.
 Overview can immediately show the current session's existing readings.
 """
 import argparse
@@ -25,12 +27,16 @@ from check_ui import stage
 from check_window import private_runtime
 
 
-def run(folder, check):
-    stage(folder)
+def run(folder, check, live=False):
+    if live:
+        from check_stability import stage_widget
+        stage_widget(folder)
+    else:
+        stage(folder)
     shutil.copyfile(ROOT / "tests/PanelFrames.qml", folder / "shell.qml")
     env = benchmark.environment(folder)
     env.update({k: os.environ[k] for k in ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")})
-    env.update(OMARCHY_PATH="/usr/share/omarchy", DBUS_SYSTEM_BUS_ADDRESS="disabled:",
+    env.update(OMARCHY_PATH="/usr/share/omarchy", DBUS_SYSTEM_BUS_ADDRESS="disabled:", XDG_SESSION_ID=folder.name,
                QT_QPA_PLATFORM="wayland", QT_QUICK_BACKEND="software", QSG_RENDER_LOOP="basic")
     result = subprocess.run(["/usr/bin/qs", "--no-color", "-p", folder / "shell.qml"], cwd=folder, env=env,
                             timeout=20, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -52,6 +58,7 @@ def run(folder, check):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Require stable geometry without timing thresholds")
+    parser.add_argument("--live", action="store_true", help="Use live Linux counters in the packaged widget")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=private_runtime()) as directory:
-        run(Path(directory), args.check)
+        run(Path(directory), args.check, args.live)

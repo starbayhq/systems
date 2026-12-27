@@ -102,7 +102,9 @@ The bar reserves space for the health summary and six resource rows on first ope
 
 [Workloads](../engine/workloads.py) groups processes using window information and app scopes. AppImage launchers and app scopes can share an identity when there is evidence for the same user and application. Unmatched work goes under Background tasks. Searching returns matching background tasks directly. The full Processes view remains flat.
 
-The [process reader](../engine/process_reader.py) uses Linux `PIDFD_GET_INFO` when available. It keeps one PID descriptor and one procfs directory open per cached process, up to 1,024 processes with 128 descriptors reserved for other work. It reads fresh counters and credentials every time. It can reuse the parsed fields of an identical stat record. Unsupported kernels and tight descriptor limits use ordinary procfs reads. If procfs and the helper cannot be confirmed to use the same PID numbering, the list remains read-only. Leaving live task tracking, pausing or hiding the window releases the handles.
+The [process reader](../engine/process_reader.py) uses Linux `PIDFD_GET_INFO` when available. It keeps one PID descriptor and one procfs directory open per cached process, up to 1,024 processes with 128 descriptors reserved for other work. It reads fresh counters and credentials every time. When the process identity, caller and stat record match exactly, the reader can reuse parsed fields. It checks I/O access again and skips parsing only if the newly read bytes match. A control group path can serve several processes in one scan after the reader verifies its kernel ID.
+
+Unsupported kernels and tight descriptor limits use ordinary procfs reads. If procfs and the helper cannot be confirmed to use the same PID numbering, the list remains read-only. Leaving live task tracking, pausing or hiding the window releases the handles.
 
 End task and Force stop require separate confirmation for a selected process. The helper checks process identity and ownership again before sending a signal through a Linux PID file descriptor. Force stop becomes available only after the helper acknowledges the initial signal and a later sample finds the same selected process. Changing the query or pausing clears that eligibility. An unanswered window close can reveal a single verified window owner for inspection. Systems never escalates to a signal on its own.
 
@@ -156,6 +158,8 @@ omarchy plugin validate .
 ```
 
 The graphical tests use disposable headless sessions. The panel test sends pointer events during a refresh, uses synthetic processes and guards against sending signals. The curve test renders the bar icon at 100%, 125%, 160% and 200% with Mesa OpenGL and checks the edges for intermediate shades.
+
+The [panel benchmark](../tools/benchmark_panel.py) reports the first visible frame, the first frame with a complete footer and the first readings. Add `--live` to test the packaged widget with local counters and disposable history. Both modes report only timings and geometry. The [listing benchmark](../tools/benchmark_listing.py) measures sorting, searching and paging with thousands of synthetic processes, without a display.
 
 The desktop test launches the packaged app twice, checks that a single window remains, resizes it, switches workspaces, navigates with the keyboard and quits. It checks that hidden Tasks stops scanning, starts fresh on return and respects a manual pause. The test shortens the idle delay only in its disposable package. It stalls a background check and verifies that repeated workspace changes cannot extend its deadline. It checks [rapid navigation](../tests/TaskNavigation.qml) as tasks move between pages and groups, services change leaders and startup entries move. The [sort and search checks](../tests/TaskQueries.qml) use the real helper with synthetic processes.
 

@@ -70,9 +70,18 @@ ShellRoot {
 """
 
 
-def stage(folder, env):
+def stage_widget(folder):
+    """Package the live widget with its normal imports on a private display."""
     bundle = folder / desktop.APP
     widget = bundle / package.package(ROOT, bundle)
+    for name, module in desktop.MODULES.items():
+        (folder / name).symlink_to(module, target_is_directory=True)
+    (folder / "plugin").symlink_to(widget.parent, target_is_directory=True)
+    return bundle
+
+
+def stage(folder, env):
+    bundle = stage_widget(folder)
     data = Path(env["XDG_DATA_HOME"])
     subprocess.run([sys.executable, "-IBS", ROOT / "tools/desktop.py", bundle], check=True,
                    env=env, cwd=folder, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
@@ -81,9 +90,6 @@ def stage(folder, env):
     if not shell.endswith("}"):
         raise SystemExit("Unexpected desktop root.")
     app.write_text(shell[:-1] + "    LiveCycle { view: desk }\n}\n")
-    for name, module in desktop.MODULES.items():
-        (folder / name).symlink_to(module, target_is_directory=True)
-    (folder / "plugin").symlink_to(widget.parent, target_is_directory=True)
     bar = folder / "shell.qml"
     bar.write_text(BAR)
     for target in (bar, app):

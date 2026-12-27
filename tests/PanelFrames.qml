@@ -53,8 +53,10 @@ ShellRoot {
         if (desk.page === "tasks")
             return s.tasks?.rows?.length && find(desk, item => item.itemRow?.key === s.tasks.rows[0].key)
         if (desk.page === "insights") {
-            const name = s.insights?.constraints[0]?.name // check_ui's simulated build.slice
-            return name && find(desk, item => item.text === name)
+            // A real machine may have no active limits. Check a visible
+            // memory leader in both the fixture and the packaged widget.
+            const key = s.insights?.busiest?.memory?.[0]?.key
+            return key && find(desk, item => item.task?.key === key && item.width)
         }
         return s.meters.length && find(desk, item => item instanceof Local.Readouts && item.itemAtIndex(0)?.datum)
     }
