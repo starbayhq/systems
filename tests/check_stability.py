@@ -33,7 +33,7 @@ import benchmark
 import check_window
 import desktop
 import package
-from engine.history import _verify
+from engine.history import _DAYS, _MONTHS, _verify
 from engine.trends import Trends
 
 # Keep this host independent of the synthetic panel fixture.
@@ -230,6 +230,22 @@ def check_bytes(previous, current, field, gaps):
                 raise SystemExit("Network bytes were lost or duplicated.")
 
 
+def check_calendar(saved):
+    """The disposable history begins empty, including its boundary notes."""
+    _verify(saved)
+    for field, limit in (("days", _DAYS), ("months", _MONTHS)):
+        periods = saved[field]
+        if len(periods) == limit:
+            continue  # Older periods may have left the retention window.
+        for i, total in enumerate(saved["total"]):
+            assigned = sum(pair[i] for pair in periods.values())
+            # A transfer spanning midnight appears in each adjacent
+            # period's note, but only once in the running total.
+            notes = sum(saved["details"].get(key, {}).get("unassigned", (0, 0))[i] for key in periods)
+            if 2 * (total - assigned) != notes:
+                raise SystemExit(f"Network {field} do not reconcile with the total.")
+
+
 def check(folder, cycles, step_ms, hold_seconds=0):
     env = benchmark.environment(folder)
     env.update({k: os.environ[k] for k in ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")})
@@ -260,9 +276,11 @@ def check(folder, cycles, step_ms, hold_seconds=0):
                 raise SystemExit("Bar did not acquire the history lock.")
         bar.seen.clear()
         saved, first_login = checkpoint(network), checkpoint(login)
-        _verify(saved)
+        check_calendar(saved)
         start = saved["last"]
         completed = 0
+        checkpoints = 1
+        next_report = time.monotonic() + 1800
         with launch("desktop", app_entry, env) as app:
             while True:
                 time.sleep(.4)
@@ -280,15 +298,19 @@ def check(folder, cycles, step_ms, hold_seconds=0):
                 if b"writer" in app.seen and (b"closed" not in bar.seen or b"reader" not in app.seen):
                     raise SystemExit("Desktop took ownership before the bar closed.")
                 current = checkpoint(network)
-                _verify(current)
-                check_bytes(saved, current, "total", current["gaps"])
-                saved = current
+                if current != saved:
+                    check_calendar(current)
+                    check_bytes(saved, current, "total", current["gaps"])
+                    saved = current
+                    checkpoints += 1
                 observed = min(bar.cycles, app.cycles)
-                if observed > completed:
-                    completed = observed
-                    if completed % 5 == 0:
-                        print(f"Both views completed {completed} of {cycles} cycles."
-                              f" Last joint sample (KiB PSS, private dirty KiB, descriptors) {together[-1:]}", flush=True)
+                if now >= next_report or (duration < 3600 and observed > completed and observed % 5 == 0):
+                    phase = "Holding Tasks" if bar.holding and app.holding else f"Completed {observed} of {cycles} cycles"
+                    print(f"{phase}, {checkpoints} checkpoints."
+                          f" Last joint sample (KiB PSS, private dirty KiB, descriptors) "
+                          f"{together[-1] if together else None}", flush=True)
+                    next_report = now + 1800
+                completed = observed
                 if completed == cycles and not (bar_live or app_live):
                     break
                 if time.monotonic() > deadline:
@@ -316,7 +338,8 @@ def check(folder, cycles, step_ms, hold_seconds=0):
         if len(values) >= 4:
             print(label, dict(zip(("pss_kib", "dirty_kib", "fds"), map(quarters, zip(*values)))))
             print(label, "peak PSS (KiB)", max(row[0] for row in values))
-    print(f"Passed {cycles} live cycles per view, writer handoff and private history checks.")
+    print(f"Passed {cycles} live cycles per view, writer handoff and private history checks."
+          f" Reconciled {checkpoints} checkpoints over {len(saved['days'])} calendar day(s).")
 
 
 if __name__ == "__main__":
