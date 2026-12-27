@@ -1,35 +1,93 @@
 # How much work does Systems do?
 
-On this workstation, the standalone window used under 1% of a single logical CPU on the pages tested at the default two-second refresh. These are short local measurements. Other hardware, process counts, refresh settings and themes can change the results.
+At the default two-second refresh, the desktop app and its helper together used about 0.21% of one logical CPU on Overview and 0.56% in the Apps list on this workstation. Process counts, hardware, settings and themes can change the results.
 
 ## Live window and sampler
 
-On 27 December 2026 we alternated `a647fcc` and `f0dd2ec` (build `1390ce1f`) on this workstation. The [window benchmark](../tools/benchmark_window.py) measured the app and helper together in a private Sway session with software rendering. Each run used live Linux counters, two warm-up readings and eight measured intervals. The computer had 678–751 processes at the run boundaries. Other private stability checks ran during parts of the comparison.
+On 27 December 2026 we compared the original performance baseline (`a647fcc`), the previous revision (`b3b947f`) and build `9cb09ef7` (`c24c8a7`). The [window benchmark](../tools/benchmark_window.py) ran each set of pages in all six possible build orders. Each run used live Linux counters, two warm-up readings and eight measured intervals. The workstation had 708–896 processes at the run boundaries. A separate stability test ran throughout.
 
-The table gives medians across four runs per build for Overview, Apps and Insights and two per build for the other views. CPU is a percentage of one logical core. Time is CPU work per refresh. Proportional memory (PSS) divides shared pages among the processes using them.
+The percentages include the window and helper in a private Sway session with software rendering. They exclude the compositor and Hyprland window discovery. The last three columns show CPU time per refresh and proportional memory (PSS) for the current build. PSS divides shared pages among the processes using them. Each column gives the median of six runs per view, or twelve for the eight-second pauses.
 
-| View | CPU before | CPU after | Time before | Time after | PSS after |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Tasks, Apps | 0.719% | 0.500% | 14.48 ms | 10.05 ms | 83.2 MiB |
-| Insights | 0.706% | 0.553% | 14.22 ms | 11.13 ms | 83.5 MiB |
-| Tasks, Services | 0.749% | 0.573% | 15.10 ms | 11.52 ms | 89.6 MiB |
-| Overview | 0.201% | 0.208% | 4.03 ms | 4.16 ms | 78.3 MiB |
-| Memory history | 0.166% | 0.165% | 3.33 ms | 3.30 ms | 81.6 MiB |
-| Tasks, Startup | 0.153% | 0.152% | 3.08 ms | 3.03 ms | 90.5 MiB |
+| View | Baseline | Previous | Current | Window | Helper | PSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tasks, Apps | 0.828% | 0.578% | 0.558% | 1.93 ms | 9.21 ms | 84.0 MiB |
+| Insights | 0.832% | 0.607% | 0.566% | 1.83 ms | 9.50 ms | 85.3 MiB |
+| Tasks, Services | 0.825% | 0.637% | 0.613% | 3.37 ms | 9.03 ms | 92.4 MiB |
+| Overview | 0.200% | 0.202% | 0.212% | 2.39 ms | 1.88 ms | 79.8 MiB |
+| Memory history | 0.179% | 0.166% | 0.169% | 1.61 ms | 1.82 ms | 85.1 MiB |
+| Tasks, Startup | 0.153% | 0.156% | 0.156% | 0.99 ms | 2.11 ms | 93.0 MiB |
+| Paused | 0.002% | 0.002% | 0.002% | — | — | 88.9 MiB |
 
-CPU use fell by 30% in Apps, 22% in Insights and 24% in Services. Apps refreshed every 2.012 seconds and Insights every 2.013 seconds with the two-second setting. The goal of halving CPU use remains open. Overview rose by 0.007 percentage points of one core. The tests show little change in memory while visible. The main memory saving comes from letting the helper exit off screen.
+Compared with the original baseline, CPU use fell by 33% in Apps, 32% in Insights and 26% in Services. The goal of halving CPU use remains open. Against the previous revision, the medians fell by 3.5%, 6.8% and 3.7% respectively. The ranges overlap, so the smaller differences need care. Apps and Insights both refreshed about every 2.012 seconds with the two-second setting.
 
-## Workspace switching and NVIDIA memory
+Overview rose by 0.010 percentage points in the first comparison. In a follow-up we ran just Overview in 16 new pairs of windows, reversing the order each time. The installed build used less CPU in eight pairs. Mean CPU time per refresh was 4.33 ms, compared with 4.32 ms previously. We found no consistent change.
 
-On 27 December 2026 we ran the [workspace test](../tests/check_hyprland.py) on Hyprland 0.57.2 with two virtual displays and synthetic counters. Tiled and floating windows stopped scanning on a hidden workspace. A visible, unfocused window kept refreshing. The launcher returned to the original window. The first fresh replies took 19–41 ms on the three workspace returns with a warm helper. Across 339 frames of the primary output, the test detected no extra blank frames. It detects loss of content and cleared task rows. It cannot rule out every small visual shift on a physical display.
+## Opening the panel and changing pages
+
+The [panel benchmark](../tools/benchmark_panel.py) clicked the packaged widget in a private Sway session with live readings and software rendering. Over 24 paired runs, we alternated which build ran first. The times below are medians from the click to the first Qt frame containing the indicated content. They exclude the compositor and physical display.
+
+| Action | Content | `b3b947f` | `9cb09ef7` build |
+| --- | --- | ---: | ---: |
+| First open | Title and full footer | 34 ms | 31 ms |
+| First open | First readings | 84 ms | 82 ms |
+| Open again after closing | Title and full footer | 25 ms | 23 ms |
+| Open again after closing | First readings | 75 ms | 74 ms |
+| Overview → Tasks | Full footer | 102 ms | 12 ms |
+| Overview → Insights | Full footer | 102 ms | 8 ms |
+| Insights → Tasks | Task rows | 26 ms | 29 ms |
+| Right-click during the closing animation | Task rows | 146 ms | 144 ms |
+
+The biggest change was keeping navigation visible while the panel grew. Previously the footer was clipped for six frames on each move from Overview to a larger page. Across the same 48 transitions we counted zero clipped frames. The fade still took about 130 ms. A faster first frame does not mean rates are available immediately. Speeds need a second reading.
+
+## Large task lists
+
+We ran 4,096 idle processes in a single-CPU Linux guest. Including the test programs and system tasks, Systems read 4,156–4,157 processes. Each build warmed up twice and completed 12 measured rounds in alternating order. The table shows median elapsed time for the helper, including real procfs reads on refresh. Search and sort used the loaded sample.
+
+| Operation | `b3b947f` | `9cb09ef7` build |
+| --- | ---: | ---: |
+| Refresh Processes, workers in one group | 47.8 ms | 33.9 ms |
+| Refresh Processes, workers in 128 groups | 48.5 ms | 34.6 ms |
+| Refresh Processes, one group per worker | 68.9 ms | 58.0 ms |
+| Search Processes, 128 groups | 8.0 ms | 1.8 ms |
+| Sort matches by memory, 128 groups | 8.2 ms | 1.7 ms |
+
+The reader kept at most 1,024 processes open. Additional processes shared verified group information within each scan, one temporary reader at a time. The test checked the last page, cleared the list, reopened it and verified that open file counts returned to baseline.
+
+The [listing benchmark](../tools/benchmark_listing.py) isolates work on a synthetic snapshot. At 5,000 processes, searching Apps on a saved sample fell from 10.36 to 1.58 ms. Expanding a large group fell from 3.99 to 0.28 ms. Keeping two formatted pages reduced peak Python allocations on a six-page traversal from 2,880 to 1,742 KiB. Each request in that traversal took 0.067 ms, up from 0.010 ms.
+
+### Time to see matching rows
+
+The [interface test](../tests/TaskFrames.qml) used a paused list of 20,000 simulated processes in a private window. We alternated which build ran first across four pairs of runs, with three rounds per run. These medians measure time from the click or final keypress to the first Qt frame with the correct row in view. They include the typing delay, helper request and rendering. They exclude process sampling and physical display latency.
+
+| Action | Samples per build | `b3b947f` | `9cb09ef7` build |
+| --- | ---: | ---: | ---: |
+| Sort by clicking a column | 48 | 38.5 ms | 17 ms |
+| Change page | 72 | 17 ms | 17 ms |
+| Type `worker-93`, 25 ms between keys | 12 | 150 ms | 58 ms |
+| Type `worker-93`, 60 ms between keys | 12 | 151 ms | 93 ms |
+| Type `worker-93`, 90 ms between keys | 12 | 151 ms | 104 ms |
+| Type `worker-93`, 125 ms between keys | 12 | 150.5 ms | 57 ms |
+| Clear the search with Escape | 48 | 36 ms | 5 ms |
+
+At 25, 60 and 90 ms between keys, both builds sent one request per search. At 125 ms, both sent one request per character. The shorter delay after a long gap lets the user see each result as they type.
+
+In a separate stress test we changed CPU and memory rankings every second and delayed every fifth refresh by 80 ms in a disposable copy. All 216 actions produced the expected first visible row or page. Sorting took a median of 21 ms and paging took 18 ms. At 90 ms between keys, one search took 215 ms to appear. A refresh already in progress can delay results.
+
+We also replayed 30,000 combinations of sorting, filtering, paging, grouping and selection on synthetic samples. Both versions returned the same results and the same set of visible task keys.
+
+## Workspace switching and GPU readings
+
+On 27 December 2026 we ran the [workspace test](../tests/check_hyprland.py) on Hyprland 0.57.2 with two virtual displays and synthetic counters. Tiled and floating windows stopped scanning on a hidden workspace. A visible, unfocused window kept refreshing. The launcher returned to the original window. First fresh replies on build `9cb09ef7` took 21–39 ms on three returns with a warm helper. Across 293 frames of the primary output the test detected no extra blank frames. It detects loss of content and cleared task rows. It cannot rule out every small visual shift on a physical display.
 
 We repeated the same transitions with the idle delay shortened in a disposable copy to force a helper restart. The first replies took 53–79 ms. The test found no extra blank frames in 342 frames. Both runs verified that the next sample supplied rates and that a manual pause stayed paused.
 
-With real counters on a private Sway display, a 308-second test of `f0dd2ec` released all 754 cached process readers in 604 ms. The helper exited 61 seconds after the switch, freeing 39.7 MiB of proportional memory. The network checkpoint advanced by 301 seconds and resource history gained one reading. There were no hidden task scans. The first fresh Tasks reply took 116 ms on return. In a separate 307-second test with the helper left resident, it took 29 ms. The minute-long delay keeps brief switches fast.
+With real counters in a private Sway session, build `9cb09ef7` released all 825 cached process readers, five GPU handles and the mount watcher within 602 ms of hiding Tasks. After 61 seconds the helper exited, freeing 41.8 MiB of proportional memory. Over five minutes off screen, the network checkpoint advanced by 300 seconds and resource history gained two readings. No task scans ran while hidden. Switching back brought the first fresh reply in 134 ms. Pausing and resuming also released and reopened the handles.
 
 The faster process reader trades file descriptors for CPU time. During a separate 752-process scan it used 1,504 extra descriptors. Reducing the soft limit to 96 during a live run preserved the list and returned the helper to four open descriptors. With an initial limit of 256, it used the fast path for 62 processes. Pausing released those handles.
 
 Loading NVIDIA’s management library here added about 26 MiB of resident memory, including 21 MiB of private dirty pages retained after library shutdown. Letting the helper exit releases that memory. On one awake NVIDIA device with other sensors simulated, eight two-second readings per mode averaged 0.46 ms of CPU time with technical details closed and 3.73 ms with them open. Systems now reads the PCI fan speed only for live technical details. The other graphics readings stay available.
+
+We checked ten samples from each of two awake cards against the NVIDIA and Radeon drivers. Both reported the same utilization as Systems. The NVIDIA fan reading appeared in all five requests for details and none of the other five. We then used a generated six-second video to exercise NVIDIA scaling and encoding. Across 32 samples with the video process present, GPU and encoder utilization matched `nvidia-smi`. We queried the driver before and after each sample. In all 29 cases where the driver returned the same memory use both times, Systems was within 1 MiB. The process disappeared from the GPU list on exit.
 
 ## Both views running together
 
@@ -39,7 +97,14 @@ We compared medians for each quarter of the run. The bar held 47–48 file descr
 
 Build `1390ce1f` passed a further ten cycles per view. Proportional memory rose by about 3 MiB in each UI process as other tests finished. To check whether this reflected private allocations, we repeated 16 cycles over five minutes without the other GUI tests. Between the first and last quarters, median private dirty memory rose by 900 KiB in the bar, 1,088 KiB in the window, 28 KiB in the bar helper and 60 KiB in the window helper. Median open file counts stayed at 19 for both helpers and 41 for the window. The bar ranged from 47 to 49.
 
-For network accounting we compared 50,000 synthetic updates and 10,986 writer changes against independent totals. A second set replayed 8,800 updates in each of Kolkata, New York and London. The running, daily and monthly totals matched through simulated long sleeps, month changes, clock adjustments, adapter resets and reconnects. The tests changed the simulated clocks and counters. The workstation stayed awake and connected.
+## Sleep, storage and transfer history
+
+A disposable Linux guest completed ten suspend and resume cycles, including sleep during a counter read and during a checkpoint. After recreating a network interface and handing recording to the other view, both stores matched the 197,980 verified bytes in each direction. The unobserved interval remained marked partial. The test also crossed New Year, rejected stale confirmations and verified available space through four mount and unmount cycles using a virtual drive.
+
+We compared 250,000 synthetic counter updates and 54,682 writer changes against independent totals. A separate calendar test replayed 8,800 updates in each of Kolkata, New York and London. Running, daily and monthly totals reconciled through long gaps, changes of month, clock adjustments, resets and reconnects. These tests left the host clock, drives and power state alone.
+
+<details>
+<summary>Earlier measurements, including terminal monitor comparisons</summary>
 
 ## Earlier tests of Tasks on another workspace
 
@@ -108,14 +173,20 @@ We compared the process reader in 0.0.17 and 0.0.18 on the same machine with abo
 
 The reader now reuses directory paths from enumeration and parses just the needed identity and I/O fields. Insights still ranks every readable process. It only needs control groups for the current user's limits. Ownership and process identity are checked again before actions.
 
+</details>
+
 ## Repeat the measurements
 
-Measured 26 December 2026 on Omarchy 4.6.3, Linux 7.3.10, Quickshell 0.3.2 and Python 3.14.10. The original whole-window and terminal tables use the 0.2.0 release candidate. From the Systems checkout, with Deck alongside it, run each case separately.
+The original whole-window and terminal tables use the 0.2.0 release candidate, measured on 26 December 2026 on Omarchy 4.6.3, Linux 7.3.10, Quickshell 0.3.2 and Python 3.14.10. From the Systems checkout, with Deck alongside it, run each case separately.
 
 ```sh
 ../deck/tools/run-limited.sh --high 256M --max 512M --swap 0 --capacity
 ../deck/tools/run-limited.sh --high 256M --max 512M --swap 0 -- /usr/bin/timeout --kill-after=3s 110s /usr/bin/python3 -IBS tools/benchmark.py
+../deck/tools/run-limited.sh --high 256M --max 512M --swap 0 -- /usr/bin/python3 -IBS tools/benchmark_listing.py --processes 5000 --samples 9
+../deck/tools/run-limited.sh --high 256M --max 512M --swap 0 -- /usr/bin/python3 -IBS tools/benchmark_listing.py --processes 20000 --samples 5
 ../deck/tools/run-limited.sh --high 768M --max 1G --swap 0 --capacity
+../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 45 -- /usr/bin/python3 -IBS tools/benchmark_listing.py --frames --processes 20000 --samples 3
+../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 30 -- /usr/bin/python3 -IBS tools/benchmark_panel.py --live --check
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 95 -- /usr/bin/python3 -IBS tools/benchmark_window.py
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 95 -- /usr/bin/python3 -IBS tools/benchmark_window.py --extended
 ```
