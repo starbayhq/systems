@@ -94,8 +94,8 @@ workloads.Workloads.app_leaders = app_leaders
 # cache while keeping real network traffic out of the test.
 read_links = network._links
 # Simulate one continuously increasing counter across helper restarts.
-def moving_links(proc, sys):
-    links = read_links(proc, sys)
+def moving_links(lines, sys):
+    links = read_links(lines, sys)
     rx, *tail = links["eth0"]
     links["eth0"] = (rx + monotonic_ns() // 100000, *tail)
     return links

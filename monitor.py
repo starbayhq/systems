@@ -16,11 +16,11 @@ from engine.trends import RANGES, Trends
 def checkpoint(traffic, history):
     # A paused writer still holds both locks. Use its accounting objects
     # without touching any live graph, device or workload baseline.
-    now = time.monotonic()
-    totals = Network().counters()
-    session = traffic.sample(totals, now, checkpoint=True)
+    network = Network()
+    totals = network.counters()
+    session = traffic.sample(totals, network.sampled_at, wall=network.wall, checkpoint=True)
     if history is not None:
-        history.sample(totals, now, time.time(), session, checkpoint=True)
+        history.sample(totals, network.sampled_at, network.wall, session, checkpoint=True)
 
 
 def resource_checkpoint(trends=None):
@@ -173,11 +173,11 @@ class Panel:
             result["gpuReport"] = dict(key=detail, data=report)
         for meter in result["meters"]:
             if meter["kind"] == "network":
-                totals = self.devices.network.totals
-                meter["session"] = self.traffic.sample(totals, now)
+                network = self.devices.network
+                meter["session"] = self.traffic.sample(network.totals, network.sampled_at, wall=network.wall)
                 if self.history:
                     meter["history"] = self.history.sample(
-                        totals, now, wall, meter["session"], recording=recording,
+                        network.totals, network.sampled_at, network.wall, meter["session"], recording=recording,
                         known_day=message.get("historyDay") if recording is None else None)
                     meter["recording"] = self.history.recording
                     meter["historyReadOnly"] = self.history.read_only

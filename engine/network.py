@@ -1,5 +1,6 @@
 """Per-interface traffic and system-wide TCP retransmissions."""
 
+import time
 from pathlib import Path
 
 
@@ -24,9 +25,9 @@ def _retransmits(path):
                 return _counter(fields, names.index("RetransSegs"))
 
 
-def _links(proc, sys):
+def _links(lines, sys):
     physical, links = {}, {}
-    for line in _lines(proc / "net/dev"):
+    for line in lines:
         name, _, data = line.rpartition(":")
         name = name.strip()
         if not name or name == "lo":
@@ -40,10 +41,6 @@ def _links(proc, sys):
         if (sys / "class/net" / name / "device").exists():
             physical[name] = counters
     return physical or links
-
-
-def _totals(links):
-    return {name: counters[:2] for name, counters in links.items()}
 
 
 def _delta(value, previous):
@@ -61,15 +58,26 @@ class Network:
     def __init__(self, proc=Path("/proc"), sys=Path("/sys")):
         self.proc, self.sys = proc, sys
         self.totals = {}
+        self.sampled_at = self.wall = None
         self._previous = {}
         self._last = self._tcp = None
 
+    def _read(self):
+        lines = _lines(self.proc / "net/dev")
+        # Polls in different windows can overlap. Date and order the counters
+        # at the read, before sysfs lookups or other devices can delay them.
+        self.sampled_at, self.wall = time.monotonic(), time.time()
+        links = _links(lines, self.sys)
+        self.totals = {name: counters[:2] for name, counters in links.items()}
+        return links
+
     def counters(self):
         """Read only byte counters, without advancing live rate baselines."""
-        return _totals(_links(self.proc, self.sys))
+        self._read()
+        return self.totals
 
     def sample(self, now):
-        current = _links(self.proc, self.sys)
+        current = self._read()
         tcp = _retransmits(self.proc / "net/snmp")
         seconds = float(now - self._last) if self._last is not None and now > self._last else None
         rows = []
@@ -82,7 +90,6 @@ class Network:
                            errors=_combined(rx_err, tx_err), drops=_combined(rx_drop, tx_drop))
             rows.append(row)
         rows.sort(key=lambda row: (-((row["read"] or 0) + (row["write"] or 0)), row["name"]))
-        self.totals = _totals(current)
         retransmits = _delta(tcp, self._tcp) if seconds else None
         self._last, self._previous, self._tcp = now, current, tcp
         return dict(interfaces=rows[:8], retransmits=retransmits, seconds=seconds)

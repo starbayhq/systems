@@ -1,5 +1,6 @@
 """Exercise the panel protocol without reading devices or signalling real processes."""
 from datetime import datetime
+from functools import partial
 from io import BytesIO, StringIO
 import json
 import os
@@ -72,8 +73,8 @@ class PanelTests(unittest.TestCase):
 
     def test_calendar_is_requested_until_the_view_has_a_complete_snapshot(self):
         history = self.panel.history = Mock()
-        self.devices.read.return_value = [{"kind": "network"}]
-        self.devices.network.totals = {"eth0": (200, 100)}
+        self.private_network()
+        self.counters(200, 100)
         self.panel.reply({"seq": 1})
         self.assertIsNone(history.sample.call_args.kwargs["known_day"])
         self.panel.reply({"seq": 2, "historyDay": "2026-12-26"})
@@ -82,7 +83,7 @@ class PanelTests(unittest.TestCase):
         self.assertIsNone(history.sample.call_args.kwargs["known_day"])
 
     def test_only_explicit_network_action_can_change_saved_history(self):
-        self.devices.read.return_value = [{"kind": "network"}]
+        self.private_network()
         self.panel.history = history = Mock(recording=True)
         for extra in ({"detail": "cpu", "recordHistory": False},
                       {"detail": "network", "recordHistory": 0},
@@ -104,8 +105,16 @@ class PanelTests(unittest.TestCase):
         temp = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, XDG_RUNTIME_DIR=temp, XDG_STATE_HOME=temp,
                                      XDG_SESSION_ID="fixture"))
-        self.devices.read.side_effect = lambda *args, **kw: [{"kind": "network"}]
-        return Path(temp)
+        root = Path(temp)
+        self.adapter = root / "net/dev"
+        self.adapter.parent.mkdir()
+        self.enterContext(patch.object(monitor, "Network", partial(monitor.Network, proc=root, sys=root)))
+        self.devices.network = monitor.Network()
+        self.devices.read.side_effect = lambda now, **kw: [dict(kind="network", **self.devices.network.sample(now))]
+        return root
+
+    def counters(self, rx, tx=0):
+        self.adapter.write_text(f"a: {rx} 0 0 0 0 0 0 0 {tx}\n")
 
     def persistent_panel(self):
         panel = monitor.Panel(persist=True)
@@ -143,10 +152,10 @@ class PanelTests(unittest.TestCase):
     def test_window_and_bar_share_one_network_writer(self):
         self.private_network()
         owner = self.persistent_panel()
-        self.devices.network.totals = {"a": (10, 15)}
+        self.counters(10, 15)
         first = owner.reply(dict(seq=1))["meters"][0]
         reader = self.persistent_panel()
-        self.devices.network.totals = {"a": (20, 35)}
+        self.counters(20, 35)
         result = reader.reply(dict(seq=1, detail="network", recordHistory=False))
         self.assertEqual(result["effect"], "traffic.settingFailed")
         meter = result["meters"][0]
@@ -160,6 +169,81 @@ class PanelTests(unittest.TestCase):
         self.assertIs(next_meter["historyReadOnly"], False)
         self.assertEqual(next_meter["history"]["total"], [10, 20])
         self.assertEqual(next_meter["session"], meter["session"])
+
+    def test_overlapping_polls_handoff_in_adapter_read_order(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        root = self.private_network()
+        owner, reader = self.persistent_panel(), self.persistent_panel()
+        reader.devices = Mock(network=monitor.Network())
+        self.counters(100)
+        owner.reply(dict(seq=1))
+        started, captured = Event(), Event()
+
+        def slow_owner(now, **kw):
+            started.set()
+            self.assertTrue(captured.wait(5))
+            self.counters(120)
+            return [dict(kind="network", **owner.devices.network.sample(now))]
+
+        def delayed_reader(now, **kw):
+            sample = reader.devices.network.sample(now)
+            if not captured.is_set():
+                captured.set()
+                pending.result(timeout=5)
+                owner.close()
+            return [dict(kind="network", **sample)]
+
+        # The owner starts first but reads last. Its final checkpoint is
+        # already on disk by the time the reader processes its older sample.
+        owner.devices.read.side_effect = slow_owner
+        reader.devices.read.side_effect = delayed_reader
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(owner.reply, dict(seq=2))
+            self.assertTrue(started.wait(5))
+            self.counters(110)
+            reader.reply(dict(seq=1))
+        self.counters(130)
+        reader.reply(dict(seq=2))
+        reader.close()
+        login = json.loads((root / "starbay-systems-traffic-fixture.json").read_bytes())
+        history = json.loads(reader.history.path.read_bytes())
+        self.assertEqual((login["bytes"], history["total"]), ([30, 0], [30, 0]))
+
+    def test_network_uses_both_clocks_at_the_read_across_midnight_and_sleep(self):
+        from engine.network import _lines, _links
+
+        midnight = datetime(2026, 2, 1).timestamp()
+        elapsed = self.enterContext(patch.object(monitor.time, "monotonic"))
+        wall = self.enterContext(patch.object(monitor.time, "time"))
+
+        def read(path):
+            lines = _lines(path)
+            if path == self.adapter:
+                elapsed.return_value, wall.return_value = 12, midnight + 1
+            return lines
+
+        def after_sleep(lines, sys):
+            # Wake on a different day before processing the captured bytes.
+            elapsed.return_value, wall.return_value = 13, midnight + 25 * 3600
+            return _links(lines, sys)
+
+        for op in ("tick", "background"):
+            with self.subTest(op=op):
+                root = self.private_network()
+                panel = self.persistent_panel()
+                self.counters(100)
+                elapsed.return_value, wall.return_value = 10, midnight - 1
+                with patch("engine.network._lines", read), patch("engine.network._links", after_sleep):
+                    reply = panel.reply(dict(seq=1, op=op))
+                if op == "tick":
+                    self.assertEqual(reply["at"], 10)
+                login = json.loads((root / "starbay-systems-traffic-fixture.json").read_bytes())
+                history = json.loads(panel.history.path.read_bytes())
+                for state in (login, history):
+                    self.assertEqual((state["last"], state["started"]), (12, midnight + 1))
+                self.assertEqual(history["day"], "2026-02-01")
 
     def test_trends_require_deliberate_current_history_action(self):
         root = self.private_network()
@@ -207,18 +291,20 @@ class PanelTests(unittest.TestCase):
         # A fresh interpreter matches the five-minute bar process. In-process
         # mocks already have the collectors imported before the test begins.
         state = self.private_network()
+        self.counters(12, 34)
         probe = """
 import runpy, sys
 from functools import partial
+from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from engine import network, history
-network.Network.counters = lambda self: {"eth0": (12, 34)}
+network.Network = partial(network.Network, proc=Path(sys.argv[2]), sys=Path(sys.argv[2]))
 history.History = partial(history.History, boot="fixture")
 sys.argv = ["monitor.py", "--baseline"]
 runpy.run_module("monitor", run_name="__main__")
 print(" ".join(sorted(sys.modules)))
 """
-        result = subprocess.run([sys.executable, "-IBS", "-c", probe, str(Path(monitor.__file__).parent)],
+        result = subprocess.run([sys.executable, "-IBS", "-c", probe, str(Path(monitor.__file__).parent), str(state)],
                                 text=True, capture_output=True, check=True, timeout=5)
         self.assertTrue((state / "systems/network-history.json").is_file())
         excluded = {"engine.instruments", "engine.workloads", "engine.health", "engine.profile", "sqlite3"}
@@ -227,7 +313,8 @@ print(" ".join(sorted(sys.modules)))
     def test_checkpoint_leaves_tasks_and_live_rates_untouched(self):
         self.work.poll.return_value = {"detail": dict(key="11:22", visible=True, canEnd=True)}
         self.panel.reply(dict(seq=1, query={"selected": "11:22"}))
-        live = self.devices.network = monitor.Network()
+        self.private_network()
+        live = self.devices.network
         with patch("engine.network._links") as links, patch("engine.network._retransmits") as tcp:
             links.return_value = {"a": (100, 200, 0, 0, 0, 0)}
             tcp.return_value = 0
@@ -295,18 +382,18 @@ print(" ".join(sorted(sys.modules)))
         self.private_network()
         panel = self.persistent_panel()
         self.enterContext(patch.object(monitor.time, "time", return_value=1_800_000_000))
-        with patch.object(monitor.Network, "counters", return_value={"a": (10, 15)}) as counters:
-            panel.reply(dict(seq=1, op="background"))
-            self.devices.history_sample.assert_not_called()
-            self.assertFalse(panel.trends.path.exists())
-            panel.trends.sample([], 1, 1, recording=True, expected_revision="")
-            self.devices.history_sample.return_value = [dict(kind="memory", key="memory", value=43)]
-            counters.return_value = {"a": (20, 35)}
-            self.assertEqual(panel.reply(dict(seq=2, op="background")), {"seq": 2, "checkpoint": True})
-            self.devices.history_sample.assert_called_once()
-            self.assertEqual(json.loads(panel.history.path.read_bytes())["total"], [10, 20])
-            chart = panel.trends.sample([], 2, monitor.time.time(), key="memory", span=3600)["history"]
-            self.assertEqual(chart["rows"][-1]["average"], 43)
+        self.counters(10, 15)
+        panel.reply(dict(seq=1, op="background"))
+        self.devices.history_sample.assert_not_called()
+        self.assertFalse(panel.trends.path.exists())
+        panel.trends.sample([], 1, 1, recording=True, expected_revision="")
+        self.devices.history_sample.return_value = [dict(kind="memory", key="memory", value=43)]
+        self.counters(20, 35)
+        self.assertEqual(panel.reply(dict(seq=2, op="background")), {"seq": 2, "checkpoint": True})
+        self.devices.history_sample.assert_called_once()
+        self.assertEqual(json.loads(panel.history.path.read_bytes())["total"], [10, 20])
+        chart = panel.trends.sample([], 2, monitor.time.time(), key="memory", span=3600)["history"]
+        self.assertEqual(chart["rows"][-1]["average"], 43)
         self.devices.read.assert_not_called()
         self.collector.assert_not_called()
 
@@ -316,18 +403,18 @@ print(" ".join(sorted(sys.modules)))
         clock = self.enterContext(patch.object(monitor.time, "time"))
         clock.return_value = midnight - 10
         owner = self.persistent_panel()
-        self.devices.network.totals = {"a": (100, 200)}
+        self.counters(100, 200)
         owner.reply(dict(seq=1))
         reader = self.persistent_panel()
         clock.return_value = midnight - 1
-        with patch("engine.network._links", return_value={"a": (112, 240, 0, 0, 0, 0)}):
-            owner.reply(dict(seq=2, op="checkpoint"))
-            login = json.loads((root / "starbay-systems-traffic-fixture.json").read_bytes())
-            self.assertEqual(login["bytes"], [12, 40])
-            self.assertEqual(json.loads(owner.history.path.read_bytes())["total"], [12, 40])
-            clock.return_value = midnight + 1
-            owner.reply(dict(seq=3, op="checkpoint"))
-        self.devices.network.totals = {"a": (115, 246)}
+        self.counters(112, 240)
+        owner.reply(dict(seq=2, op="checkpoint"))
+        login = json.loads((root / "starbay-systems-traffic-fixture.json").read_bytes())
+        self.assertEqual(login["bytes"], [12, 40])
+        self.assertEqual(json.loads(owner.history.path.read_bytes())["total"], [12, 40])
+        clock.return_value = midnight + 1
+        owner.reply(dict(seq=3, op="checkpoint"))
+        self.counters(115, 246)
         clock.return_value = midnight + 3
         meter = reader.reply(dict(seq=1))["meters"][0]
         self.assertTrue(meter["historyReadOnly"])
@@ -346,16 +433,16 @@ print(" ".join(sorted(sys.modules)))
     def test_checkpoint_while_recording_off_preserves_only_login_counters(self):
         self.private_network()
         owner = self.persistent_panel()
-        self.devices.network.totals = {"a": (100, 200)}
+        self.counters(100, 200)
         owner.reply(dict(seq=1))
         owner.reply(dict(seq=2, detail="network", recordHistory=False))
         saved = owner.history.path.read_bytes()
-        with patch("engine.network._links", return_value={"a": (120, 240, 0, 0, 0, 0)}):
-            owner.reply(dict(seq=3, op="checkpoint"))
+        self.counters(120, 240)
+        owner.reply(dict(seq=3, op="checkpoint"))
         self.assertEqual(owner.history.path.read_bytes(), saved)
         self.assertFalse(owner.history.recording)
         # A reset before the next live sample must not lose the checkpoint.
-        self.devices.network.totals = {"a": (1, 1)}
+        self.counters(1, 1)
         meter = owner.reply(dict(seq=4, op="restart"))["meters"][0]
         self.assertEqual(meter["session"]["download"], 20)
         self.assertEqual(meter["session"]["upload"], 40)
