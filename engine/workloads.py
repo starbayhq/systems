@@ -47,7 +47,7 @@ def _user(uid):
 def _file(directory, name):
     fd = os.open(name, os.O_RDONLY, dir_fd=directory)
     try:
-        return os.read(fd, 4096 if name in ("stat", "io") else 65536)
+        return os.read(fd, 4096 if name in (b"stat", b"io") else 65536)
     finally:
         os.close(fd)
 
@@ -93,7 +93,7 @@ def _field(data, key):
 
 
 def _status(directory):
-    stat = process_reader.Stat(_file(directory, "stat"))
+    stat = process_reader.Stat(_file(directory, b"stat"))
     # /status can contain many unrelated lines. Parse the identity field
     # without allocating a copy of every subsequent line for each PID.
     status = _file(directory, "status")
@@ -107,62 +107,81 @@ def _io_bytes(data):
     return int(_field(lines, b"\nread_bytes:")) + int(_field(lines, b"\nwrite_bytes:"))
 
 
-def _cgroup(directory, groups=None, group=None):
-    if group and groups is not None and group in groups:
-        return groups[group]
-    path = ""
+def _cgroup(directory):
     try:
         for line in _file(directory, "cgroup").splitlines():
             if line.startswith(b"0::/"):
-                path = os.fsdecode(line[3:])
-        # A process can move between GET_INFO and the cgroup read. Share a
-        # path only within this scan and only after verifying its kernel ID.
-        if group and groups is not None and path and ".." not in path.split("/"):
-            if os.stat(os.fspath(_CGROUP) + path, follow_symlinks=False).st_ino == group:
-                groups[group] = path
+                return os.fsdecode(line[3:])
     except OSError:
         pass
+    return ""
+
+
+def _shared_group(directory, group, groups, candidates):
+    # Many groups have just one member. Wait until a second process needs
+    # the path before checking its kernel ID. Only share a verified path
+    # within this scan, since a group can move or be renamed at any time.
+    if group and (path := candidates.get(group)):
+        try:
+            if os.stat(os.fspath(_CGROUP) + path, follow_symlinks=False).st_ino == group:
+                groups[group] = path
+                return path
+        except OSError:
+            pass
+    path = _cgroup(directory)
+    if group and path and ".." not in path.split("/"):
+        candidates[group] = path
     return path
 
 
-def _read_process(pid, *, counters=True, scope=False, path=None, group_uid=None,
-                  reader=None, groups=None, user=None):
-    # Reading relative to one directory descriptor prevents mixing recycled PIDs.
-    directory = reader.directory if reader else os.open(path or _PROC / str(pid), os.O_RDONLY | os.O_DIRECTORY)
+def _read_pinned(pid, reader, user, group_uid, groups, candidates):
+    directory = reader.directory
+    stat, uid, owned, group = reader.sample(pid, user, _file(directory, b"stat"))
+    last = reader.previous
+    disk, cgroup = None, ""
+    # A denial is never cached. Only skip parsing when the current read
+    # exactly matches the bytes that supplied the previous disk total.
+    if uid == user or os.access("io", os.R_OK, dir_fd=directory, effective_ids=True):
+        try:
+            data = _file(directory, b"io")
+            if last is not None and data == reader.io_data:
+                disk = last.disk
+            else:
+                disk = _io_bytes(data)
+                reader.io_data = data
+        except (OSError, ValueError):
+            pass
+    if disk is None:
+        reader.io_data = None
+    if group_uid is None or uid == group_uid:
+        if not group or (cgroup := groups.get(group)) is None:
+            cgroup = _shared_group(directory, group, groups, candidates)
+    # sample() has already invalidated the record on a stat, identity or
+    # credential change. The ancestor walk needs an unprotected record.
+    if last is not None and disk == last.disk and cgroup == last.cgroup and not last.protected:
+        return last
+    reader.previous = _Process(pid, stat.start, stat.parent, uid, stat.comm, stat.state, stat.threads,
+                               stat.memory, stat.ticks, disk, cgroup, owned)
+    return reader.previous
+
+
+def _read_process(pid, *, counters=True, scope=False, path=None, group_uid=None):
+    # A single directory descriptor prevents mixing recycled PIDs.
+    directory = os.open(path or _PROC / str(pid), os.O_RDONLY | os.O_DIRECTORY)
     try:
-        if reader:
-            stat, uid, owned, group = reader.sample(pid, user, _file(directory, "stat"))
-        else:
-            stat, uid, owned = _status(directory)
-            group = None
+        stat, uid, owned = _status(directory)
         disk, cgroup = None, ""
-        # Most other users' I/O files are private. Check effective access on
-        # each scan to avoid hundreds of failed opens, never cache a denial.
-        if counters and (not reader or uid == user or os.access(
-                "io", os.R_OK, dir_fd=directory, effective_ids=True)):
+        if counters:
             try:
-                disk = _io_bytes(_file(directory, "io"))
+                disk = _io_bytes(_file(directory, b"io"))
             except (OSError, ValueError):
                 pass
-        # GPU and network lookups only use scopes for owned processes.
         if (counters or (scope and owned)) and (group_uid is None or uid == group_uid):
-            cgroup = _cgroup(directory, groups, group)
-        # sample() has already discarded the record if stat changed. Check
-        # all other readings afresh, including ownership. The ancestor walk
-        # below must start with every process unprotected.
-        if reader:
-            last = reader.previous
-            if (last is not None and uid == last.uid and owned == last.owned
-                    and disk == last.disk and cgroup == last.cgroup and not last.protected):
-                return last
-        process = _Process(pid, stat.start, stat.parent, uid, stat.comm, stat.state, stat.threads,
-                           stat.memory, stat.ticks, disk, cgroup, owned)
-        if reader:
-            reader.previous = process
-        return process
+            cgroup = _cgroup(directory)
+        return _Process(pid, stat.start, stat.parent, uid, stat.comm, stat.state, stat.threads,
+                        stat.memory, stat.ticks, disk, cgroup, owned)
     finally:
-        if not reader:
-            os.close(directory)
+        os.close(directory)
 
 
 def _process_pss(process):
@@ -214,7 +233,7 @@ def _close_readers(readers):
 
 
 def _snapshot(group_uid=None, readers=None, limit=0):
-    processes, groups = {}, {}
+    processes, groups, candidates = {}, {}, {}
     user = os.getuid()
     # Pinned readers only need the PID. Build paths for new or uncached
     # tasks and release the enumeration descriptor before opening any files.
@@ -229,7 +248,7 @@ def _snapshot(group_uid=None, readers=None, limit=0):
                 if reader is None and len(readers) < limit:
                     reader = readers[pid] = process_reader.ProcessFiles(pid, root + name)
                 if reader is not None:
-                    process = _read_process(pid, reader=reader, user=user, groups=groups, group_uid=group_uid)
+                    process = _read_pinned(pid, reader, user, group_uid, groups, candidates)
                     processes[process.pid] = process
                     continue
             except (OSError, ValueError, IndexError) as error:
@@ -828,8 +847,15 @@ class Workloads:
         ticks, self._uptime = _host_ticks(), _uptime()
         elapsed = now - self._now if self._now is not None else 0
         capacity = ticks - self._ticks if ticks is not None and self._ticks is not None else 0
+        same_cpu = 0.0 if elapsed > 0 and capacity > 0 else None
+        same_io = 0.0 if elapsed > 0 else None
         for pid, process in processes.items():
             old = self._processes.get(pid)
+            if process is old:
+                # Matching records still need fresh rates and availability.
+                process.cpu = same_cpu
+                process.io = same_io if process.disk is not None else None
+                continue
             # Even identical counters can lose their rate when an interval
             # or the host tick reading is missing.
             process.cpu = process.io = None

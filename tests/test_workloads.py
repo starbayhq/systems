@@ -145,6 +145,83 @@ class WorkloadTests(unittest.TestCase):
                 self.assertEqual(self.jobs.signal("20:1", False), "denied")
         self.send.assert_not_called()
 
+    def test_reader_unchanged_io_needs_fresh_read_and_valid_baseline(self):
+        folder = self.task(20, uid=1234, disk=30)
+        ioctl = self.enable_reader()
+        ioctl.return_value = self.info(20, uids=(1234,) * 4)
+        with (patch.object(os, "access", side_effect=(True, True, False, True, True, True, True)),
+              patch.object(jobs, "_io_bytes", wraps=jobs._io_bytes) as parse):
+            self.jobs.poll(1, {})
+            self.assertEqual(self.jobs.poll(2, {})["rows"][0]["io"], 0)
+            self.assertEqual(parse.call_count, 1)
+            self.assertIsNone(self.jobs.poll(3, {})["rows"][0]["io"])
+            self.assertIsNone(self.jobs.poll(4, {})["rows"][0]["io"])
+            self.assertEqual(self.jobs._processes[20].disk, 60)
+            (folder / "io").write_text("read_bytes: 0\ncancelled_write_bytes: 20\n")
+            self.assertIsNone(self.jobs.poll(5, {})["rows"][0]["io"])
+            self.task(20, uid=1234, disk=30)
+            self.assertIsNone(self.jobs.poll(6, {})["rows"][0]["io"])
+            self.task(20, uid=1234, disk=40)
+            self.assertEqual(self.jobs.poll(8, {})["rows"][0]["io"], 10)
+            self.assertEqual(ioctl.call_count, 7)
+            self.assertEqual(parse.call_count, 5)
+
+    def test_reader_rechecks_caller_and_validated_identity_on_exact_stat_match(self):
+        self.task(20, uid=1001)
+        ioctl = self.enable_reader()
+        ioctl.return_value = self.info(20)
+        self.assertTrue(self.jobs.poll(1, {})["rows"][0]["canEnd"])
+        with patch.object(os, "getuid", return_value=1001):
+            self.assertFalse(self.jobs.poll(2, {})["rows"][0]["canEnd"])
+        self.assertTrue(self.jobs.poll(3, {})["rows"][0]["canEnd"])
+        ioctl.return_value = self.info(20, tgid=21)
+        row, = self.jobs.poll(4, {})["rows"]
+        self.assertEqual((row["uid"], row["canEnd"]), (1001, False))
+        self.assertFalse(self.jobs._readers)
+        self.assertEqual(ioctl.call_count, 4)
+        self.send.assert_not_called()
+
+    def test_reader_validates_group_only_on_first_reuse(self):
+        directory = self.cg / "shared"
+        directory.mkdir(parents=True)
+        ident = directory.stat().st_ino
+        self.task(20, group="/shared")
+        ioctl = self.enable_reader()
+
+        def info(fd, *_):
+            pid = next(pid for pid, reader in self.jobs._readers.items() if reader.pidfd == fd)
+            return self.info(pid, group=ident)
+
+        ioctl.side_effect = info
+        with patch.object(os, "stat", wraps=os.stat) as lookup:
+            self.jobs._sample(1)
+            lookup.assert_not_called()
+            for pid in (21, 22):
+                self.task(pid, group="/shared")
+            lookup.reset_mock()
+            self.jobs._sample(2)
+            lookup.assert_called_once_with(str(directory), follow_symlinks=False)
+            self.assertEqual([p.cgroup for p in self.jobs._processes.values()], ["/shared"] * 3)
+
+        # The path can change after the first lookup, before another
+        # process with the same group ID needs it.
+        original = jobs._cgroup
+
+        def rename_after_read(fd):
+            path = original(fd)
+            if path == "/shared":
+                directory.rename(self.cg / "moved")
+                for pid in (20, 21, 22):
+                    self.task(pid, group="/moved")
+            return path
+
+        with patch.object(jobs, "_cgroup", side_effect=rename_after_read) as read:
+            self.jobs._sample(3)
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual([p.cgroup for p in self.jobs._processes.values()], ["/shared", "/moved", "/moved"])
+        self.jobs._sample(4)
+        self.assertEqual([p.cgroup for p in self.jobs._processes.values()], ["/moved"] * 3)
+
     def test_reader_never_authorizes_a_signal_from_cached_credentials(self):
         folder = self.task(20)
         ioctl = self.enable_reader()
