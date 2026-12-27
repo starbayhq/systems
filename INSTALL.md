@@ -56,6 +56,8 @@ To switch the launcher and icon back, run the following command. Reopen the app 
 /usr/bin/python3 -IBS tools/desktop.py --rollback
 ```
 
+Older builds may show network history as unavailable if you turned off **Save history** in a newer build. The saved totals remain on disk. Use the newer build to view them or to resume recording. Keep the bar and desktop on the same build when possible.
+
 Use `/usr/bin/python3 -IBS tools/desktop.py --dry-run` to preview which desktop builds would be removed. Replace `--dry-run` with `--cleanup` to remove them. Cleanup needs two verified builds and access to running process information. It skips cleanup if it can’t confirm what to keep.
 
 ## Stop using Systems

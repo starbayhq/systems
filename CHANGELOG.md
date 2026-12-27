@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-- Hidden desktop windows suspend live scans. Returning keeps recent readings and shows a gap in the graph for the time away. A manual pause survives workspace changes.
+- Tasks and Insights use less CPU on supported Linux systems. Missing processor readings no longer keep Tasks refreshing faster than your chosen interval.
+- The active view takes over network history when the other view pauses or goes off-screen. Systems preserves observed reconnects and date changes during handoff.
+- You can close the panel or window as soon as you turn off history. Systems finishes saving your choice. An older request to start saving can no longer reverse a newer choice to stop.
+- Hidden desktop windows suspend live scans and free the sampler’s memory after a minute. Returning keeps recent readings and shows a gap in the graph for the time away. A manual pause survives workspace changes.
 - Network history explains bytes counted across midnight. Focus a marked day or month to see the exact amounts.
 - Options shows the running build. Desktop updates keep a [rollback option](INSTALL.md#recover-a-previous-desktop-build) and clean up verified older builds.
 

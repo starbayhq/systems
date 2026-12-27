@@ -94,7 +94,7 @@ Turn off **Save history** to freeze saved totals. You can still browse previous 
 
 If two readings span midnight, Systems counts the transfer once overall and in the month when both readings fall in that month. It leaves those bytes out of individual days. In **Days** or **Months**, point at a date marked with an asterisk or focus it with **Tab** to see the exact amounts. **Partial** means readings may be missing or an older record lacks enough detail to tell why.
 
-The window and bar panel share one history. When both are open, change **Save history** in the one you opened first. The other takes over when you close it. With just the desktop app installed, tracking requires an open window.
+The window and bar panel share one history. If **Save history** is unavailable in one view, use the other. When you pause, hide or close the view that saves readings, the active one takes over. With just the desktop app installed, tracking requires an open window.
 
 Memory and graphics memory use binary units such as GiB. Storage and transfers use decimal units such as GB and MB/s. Network totals include local transfers and start at the time shown. A missing reading is marked unavailable.
 
@@ -123,7 +123,7 @@ Press **Ctrl+F** to search. **Enter** or **↓** selects the first match immedia
 
 Use the menu to sample every 1, 2 or 5 seconds and show 30 seconds, 1 minute or 5 minutes of history. Live graphs and refresh settings last for the open session. Resuming starts a fresh graph. Switching into or out of Tasks or Insights also resumes sampling.
 
-When the desktop stops drawing a hidden window, Systems suspends live scans. Returning starts fresh readings and leaves a gap in the graph for the time away. A window you can still see on another monitor keeps updating. If you pressed **Pause**, it stays paused across workspace changes.
+When the desktop stops drawing a hidden window, Systems suspends live scans. After a minute away it frees the sampler’s memory. Short history checks continue. Returning starts fresh readings and leaves a gap in the graph for the time away. A window you can still see on another monitor keeps updating. If you pressed **Pause**, the frozen view stays available across workspace changes.
 
 ## Development
 
