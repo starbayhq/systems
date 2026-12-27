@@ -454,10 +454,11 @@ class History:
             return self._projection[1]
         tail = self._observations.after(source, saved, saved["total"], saved["day"])
         if self._observations.recovery:
-            _recover(saved, *self._observations.recovery)
+            for (first, last), extra in self._observations.recovery.items():
+                _recover(saved, first, last, extra)
             self._saved = None
-        for stamp, links, day, read_start in tail:
-            _advance(saved, links, self.boot, stamp, None, day, None, generation, read_start)
+        for point in tail:
+            _advance(saved, point.links, self.boot, point.stamp, None, point.day, None, generation, point.read_start)
         self._projection = baseline, saved
         return saved
 

@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -88,6 +89,34 @@ class TrafficTests(unittest.TestCase):
         finally:
             reader.close()
         self.assertEqual(self.path.read_bytes(), saved)
+
+    def test_closing_reader_saves_a_confirmed_recovery_without_a_newer_sample(self):
+        owner = self.persistent()
+        reader = self.enterContext(closing(Traffic(True, self.path, follow=True)))
+        owner.sample({"a": (100, 0)}, 1)
+        reader.sample({"a": (150, 0)}, 2)
+        reader.sample({"a": (120, 0)}, 3)
+        owner.sample({"a": (120, 0)}, 5, checkpoint=True)
+        # The reader's poll completed after the writer had already saved
+        # a newer reading. There is a correction but no tail to adopt.
+        self.assertEqual(reader.sample({"a": (120, 0)}, 4)["download"], 50)
+        owner.close()
+        reader.close()
+        self.assertEqual(json.loads(self.path.read_bytes())["bytes"], [50, 0])
+
+    def test_failed_reopen_after_a_checkpoint_does_not_discard_earlier_evidence(self):
+        owner = self.persistent()
+        reader = self.enterContext(closing(Traffic(True, self.path, follow=True)))
+        owner.sample({"a": (100, 0)}, 1)
+        reader.sample({"a": (150, 0)}, 2)
+        reader.sample({"a": (120, 0)}, 3)
+        owner.sample({"a": (120, 0)}, 4, checkpoint=True)
+        with patch("engine.traffic._state_file", side_effect=OSError):
+            reader.sample({"a": (125, 0)}, 5)
+        owner.close()
+        self.assertEqual(reader.sample({"a": (130, 0)}, 6)["download"], 60)
+        reader.close()
+        self.assertEqual(json.loads(self.path.read_bytes())["bytes"], [60, 0])
 
     def test_reader_keeps_observed_bytes_until_the_writer_publishes_a_reset(self):
         owner = self.persistent()

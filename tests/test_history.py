@@ -662,6 +662,32 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(reader.sample(fresh, 6, NOON + 6)["total"], [60, 0])
             self.assertEqual(second.sample(fresh, 6)["download"], 60)
 
+    def test_independent_reader_corrections_keep_their_dates_until_handoff(self):
+        midnight = datetime(2025, 2, 1).timestamp()
+        with self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader:
+            def read(view, stamp, rx):
+                return view.sample({"a": (rx, 0)}, stamp, midnight + stamp - 6, checkpoint=view is writer)
+
+            read(writer, 1, 100)
+            read(reader, 2, 150)
+            read(reader, 3, 120)
+            read(writer, 4, 120)
+            self.assertEqual(read(reader, 5, 120)["today"], [50, 0])
+            read(writer, 6, 120)  # No bytes spanned the month boundary.
+            read(reader, 7, 175)
+            read(reader, 8, 140)
+            read(writer, 9, 140)
+            report = read(reader, 10, 140)
+            self.assertEqual(report["total"], [105, 0])
+            for field in ("days", "months"):
+                self.assertEqual([r["download"] for r in report[field]], [55, 50])
+                self.assertTrue(all(r["gap"] and "unassigned" not in r for r in report[field]))
+            writer.close()
+        saved = json.loads(self.path.read_bytes())
+        self.assertEqual(saved["total"], [105, 0])
+        self.assertEqual(saved["days"], {"2025-01-31": [50, 0], "2025-02-01": [55, 0]})
+        self.assertEqual(saved["months"], {"2025-01": [50, 0], "2025-02": [55, 0]})
+
     def test_reader_reset_across_month_does_not_guess_the_date(self):
         midnight = datetime(2025, 2, 1).timestamp()
         with self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader:

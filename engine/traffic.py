@@ -1,5 +1,6 @@
 """Count traffic observed since the first sample in this login."""
 
+from collections import namedtuple
 import fcntl
 import json
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 
 
 _LIMIT = 65536
+_Point = namedtuple("_Point", "stamp links day read_start confirmed")
 
 
 def _state_file(path, follow):
@@ -92,10 +94,22 @@ class Observations:
     def reset(self):
         self._source = self._baseline = None
         self._published = None
-        self._unconfirmed = None
-        self.recovery = None
+        self.recovery = {}
         self._points = []
         self._first = False
+
+    def recovered_bytes(self):
+        return [sum(pair[i] for pair in self.recovery.values()) for i in (0, 1)]
+
+    def _combine(self, deductions=(0, 0)):
+        # A different reader can publish a correction without identifying
+        # its dates. Keep any remainder, but don't guess which day it fits.
+        days = [day for dates in self.recovery for day in dates]
+        total = self.recovered_bytes()
+        left = [max(0, count - used) for count, used in zip(total, deductions)]
+        self.recovery.clear()
+        if any(left) or not any(total):
+            self.recovery[min(days), max(days)] = left
 
     def _reconcile(self, state, counts, day, credits):
         # Two samples on opposite sides of a reset can look like ordinary
@@ -109,17 +123,21 @@ class Observations:
         # Another reader may have published the same correction. Ordinary
         # traffic, including bytes before a later reset, cannot retire it.
         if self.recovery and credits != credited:
-            first, last, old = self.recovery
-            left = [max(0, old[i] - max(0, credits[i] - credited[i])) for i in (0, 1)]
-            self.recovery = (first, last, left) if any(left) or not any(old) else None
+            self._combine([max(0, new - old) for new, old in zip(credits, credited)])
         # Only a continuous writer interval can be subdivided this way.
         # A break could put a different adapter under the same name. The
         # final reads can also finish in the opposite order to their starts.
         if (gap or written != direct or not _time(continuous) or continuous > self._baseline
-                or not _time(read_start) or not self._baseline <= read_start <= stamp
-                or (self._unconfirmed is not None and self._unconfirmed > self._baseline)):
+                or not _time(read_start) or not self._baseline <= read_start <= stamp):
             return
-        covered = [point[1] for point in self._points if point[0] <= read_start]
+        covered = []
+        for point in self._points:
+            if point.stamp > read_start:
+                break
+            # Only failures during this interval can invalidate its evidence.
+            if not point.confirmed:
+                return
+            covered.append(point.links)
         if not covered:
             return
         measured = [0, 0]
@@ -130,14 +148,19 @@ class Observations:
             measured[1] += delta[1]
             previous = point
         if any(reset):
-            first, _, old = self.recovery or (start, day, (0, 0))
-            extra = [old[i] + (max(0, measured[i] - written[i]) if reset[i] else 0) for i in (0, 1)]
-            self.recovery = first, day, extra
+            # Separate known corrections from a transfer spanning midnight.
+            # The login counter has no calendar, so it uses a single bucket.
+            extra = self.recovery.setdefault((start, day), [0, 0])
+            for i in (0, 1):
+                if reset[i]:
+                    extra[i] += max(0, measured[i] - written[i])
+            if len(self.recovery) > 16:
+                self._combine()
 
     def matches(self, counts):
         return not self._published or self._published[1] == tuple(counts)
 
-    def after(self, source, state, counts, day=None):
+    def after(self, source, state, counts, day=""):
         # Discard all unpublished evidence on a different login, boot or
         # recording generation. Only replay non-overlapping later readings.
         stamp = state["last"]
@@ -148,31 +171,28 @@ class Observations:
             self._reconcile(state, counts, day, credits)
         self._source, self._baseline = source, stamp
         self._published = state["links"], tuple(counts), day, credits
-        self._points = [point for point in self._points if point[0] > stamp and point[3] >= stamp]
+        self._points = [point for point in self._points if point.stamp > stamp and point.read_start >= stamp]
         if len(self._points) == 1:
             self._first = True
         return self._points
 
-    def remember(self, stamp, links, gap, read_start, day=None, *, confirmed=True):
+    def remember(self, stamp, links, gap, read_start, day="", *, confirmed=True):
         # If the file could not be read, the next writer checkpoint may
         # predate this observation. Keep it for the tail but never use it
         # to revise a newer, confirmed checkpoint.
-        if not confirmed:
-            self._unconfirmed = stamp
         # Within a continuous run the endpoints give the exact same delta.
-        # Keep both sides of date changes and counter resets.
+        # Keep both sides of date changes, counter resets and read failures.
         points = self._points
-        first = not points or gap or points[-1][2] != day
+        first = not points or gap or points[-1].day != day or points[-1].confirmed != confirmed
         if not first and not self._first:
             points.pop()
-        points.append((stamp, links, day, read_start))
+        points.append(_Point(stamp, links, day, read_start, confirmed))
         self._first = first
         if len(points) > 16:
             # Bound memory under extreme adapter churn. An empty baseline
             # marks the missing interval instead of counting across it.
             points.pop(0)
-            when, _, period, start = points[0]
-            points[0] = (when, {}, period, start)
+            points[0] = points[0]._replace(links={}, confirmed=False)
 
 
 class Traffic:
@@ -220,14 +240,14 @@ class Traffic:
                 self._credited = _credits(state, counts)
                 tail = self._observed.after(started, state, counts)
                 if self._observed.recovery:
-                    extra = self._observed.recovery[2]
+                    extra = self._observed.recovered_bytes()
                     self._bytes = [n + add for n, add in zip(counts, extra)]
                     self._credited = tuple(n + add for n, add in zip(self._credited, extra))
                     self._continuous = last
                     if any(extra) and self._file.writable():
                         self._saved = None
-                for stamp, links, _, read_start in tail:
-                    self._advance(links, stamp, read_start)
+                for point in tail:
+                    self._advance(point.links, point.stamp, point.read_start)
                 return True
         except OSError:
             # Do not overwrite an unread checkpoint with a projection.
@@ -337,7 +357,7 @@ class Traffic:
 
     def close(self):
         try:
-            if self._following() and self._last != self._saved:
+            if self._following() and (self._last != self._saved or self._observed.recovery):
                 # A view going to sleep can be the last one left. Preserve
                 # its observations only if the writer has already exited.
                 if self._file is not None:
