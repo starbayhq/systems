@@ -3,8 +3,7 @@
 from ctypes import (CDLL, Structure, byref, c_char_p, c_int, c_uint, c_ulonglong,
                     c_void_p, create_string_buffer, sizeof)
 
-
-from .graphics import extra, utilization
+from .graphics import DeviceLost, checked, extra, utilization
 
 
 class _Memory(Structure):
@@ -44,24 +43,35 @@ class Nvidia:
         handle = c_void_p()
         lookup = getattr(lib, "nvmlDeviceGetHandleByPciBusId_v2", None)
         bus = c_char_p(address.encode("ascii"))
-        if not lookup or lookup(bus, byref(handle)) or not handle.value:
+        if not lookup or checked(lookup(bus, byref(handle))) or not handle.value:
+            # An existing session can retain an obsolete device list across
+            # a driver reload. Reinitialize on the next awake sample.
+            self.close()
             return None
         return handle
 
     def apps(self, address):
         from .gpu_apps import processes
-        handle = self._handle(address)
-        return processes(self.library, handle) if handle else None
+        try:
+            handle = self._handle(address)
+            return processes(self.library, handle) if handle else None
+        except DeviceLost:
+            self.close()
+            return None
 
-    def read(self, address, *, fan=True, history=False):
-        """Return only successful readings. Each sensor can fail independently."""
-        handle = self._handle(address)
-        if not handle:
-            return {}
+    def read(self, address, *, fan=True, history=False, identify=True):
+        """Omit failed sensors. Discard the whole sample if the device is lost."""
+        try:
+            handle = self._handle(address)
+            return self._sensors(handle, fan, history, identify) if handle else {}
+        except DeviceLost:
+            self.close()
+            return None
 
+    def _sensors(self, handle, fan, history, identify):
         def query(suffix, *args):
             method = getattr(self.library, "nvmlDeviceGet" + suffix, None)
-            return method is not None and method(handle, *args) == 0
+            return method is not None and checked(method(handle, *args)) == 0
 
         result = utilization(query) if history else extra(query)
         # NVML sensor type 0 is the GPU die.
@@ -70,9 +80,10 @@ class Nvidia:
             result["temperature"] = temperature.value
         if history:
             return result
-        name = create_string_buffer(128)
-        if query("Name", name, c_uint(len(name))):
-            result["name"] = name.value.decode(errors="replace").strip()
+        if identify:
+            name = create_string_buffer(128)
+            if query("Name", name, c_uint(len(name))):
+                result["name"] = name.value.decode(errors="replace").strip()
         # The version tag packs the ABI byte count and revision. V2 separates
         # firmware and driver reservations from allocations made by applications.
         memory = _MemoryV2(version=(2 << 24) | sizeof(_MemoryV2))
@@ -80,7 +91,7 @@ class Nvidia:
         if not valid:
             memory = _Memory()
             valid = query("MemoryInfo", byref(memory))
-        if valid and memory.total and memory.used <= memory.total:
+        if valid and 0 < memory.total < c_ulonglong(-1).value and memory.used <= memory.total:
             result.update(used=memory.used, total=memory.total)
         # Clock domain 0 is graphics.
         for key, method, args in (
@@ -91,6 +102,6 @@ class Nvidia:
             if key == "fan" and not fan:
                 continue
             reading = c_uint()
-            if query(method, *args, byref(reading)):
+            if query(method, *args, byref(reading)) and reading.value != c_uint(-1).value:
                 result[key] = reading.value / 1000 if key == "power" else reading.value
         return result

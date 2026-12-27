@@ -134,6 +134,9 @@ def _battery(sys):
 
 _VENDORS = {"0x1002": "AMD", "0x10de": "NVIDIA", "0x8086": "Intel"}
 _PCI_ADDRESS = re.compile(r"[0-9a-fA-F]+:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
+_AWAKE = ("active", "unsupported")
+_HISTORY_SENSORS = {"load", "temperature"}
+_LIVE_SENSORS = _HISTORY_SENSORS | {"total", "power", "clock"}
 
 
 def _pci_name(database, vendor, model):
@@ -218,26 +221,49 @@ def _graphics(sys):
     return dict(sorted(devices.items())), by_device
 
 
-def _driver_metrics(device, *, fan=True):
-    metrics = {"load": _percent(_number(device / "gpu_busy_percent")),
-               "used": _number(device / "mem_info_vram_used"),
-               "total": _number(device / "mem_info_vram_total")}
+def _gpu_counter(path, bits=32):
+    value = _number(path)
+    return value if value is not None and 0 <= value < 2**bits - 1 else None
+
+
+def _driver_metrics(device, metrics, *, fan=True, history=False):
+    """Fill gaps from sysfs, limiting background reads to load and temperature."""
+    if "load" not in metrics:
+        metrics["load"] = _percent(_number(device / "gpu_busy_percent"))
+    if history and "temperature" in metrics:
+        return metrics
+    if not history and "total" not in metrics:
+        used = _gpu_counter(device / "mem_info_vram_used", 64)
+        total = _gpu_counter(device / "mem_info_vram_total", 64)
+        if total:
+            metrics["total"] = total
+        if used is not None and (total is None or used <= total):
+            metrics["used"] = used
     for monitor in (device / "hwmon").glob("hwmon*"):
+        if "temperature" not in metrics:
+            value = _number(monitor / "temp1_input", 1000)
+            if value is not None and -50 <= value <= 150:
+                metrics["temperature"] = value
+        if history:
+            if "temperature" in metrics:
+                break
+            continue
         power = "package" if _text(monitor / "power1_label") == "PPT" else "power"
         for key, filename, scale in (
-            ("temperature", "temp1_input", 1000),
             (power, "power1_average", 1_000_000),
             (power, "power1_input", 1_000_000),
             ("clock", "freq1_input", 1_000_000),
             ("rpm", "fan1_input", 1),
         ):
-            if key == "rpm" and not fan:
+            if key == "rpm" and (not fan or "fan" in metrics):
                 continue
-            if key not in metrics and (value := _number(monitor / filename, scale)) is not None:
-                metrics[key] = value
-    if "clock" not in metrics:
+            if key not in metrics and (value := _gpu_counter(monitor / filename)) is not None:
+                metrics[key] = value / scale if scale != 1 else value
+    if not history and "clock" not in metrics:
         for path in device.glob("drm/card[0-9]*/gt_cur_freq_mhz"):
-            metrics["clock"] = _number(path)
+            if (value := _gpu_counter(path)) is not None:
+                metrics["clock"] = value
+                break
     return metrics
 
 
@@ -275,7 +301,7 @@ class Instruments:
         device = self._devices[address]
         if (not _PCI_ADDRESS.fullmatch(address) or _text(device / "vendor") != "0x10de"
                 or _driver(device) != "nvidia"
-                or _text(device / "power/runtime_status") not in ("active", "unsupported")):
+                or _text(device / "power/runtime_status") not in _AWAKE):
             return None
         # A runtime-managed card released at the end of read() must remain
         # free to suspend after the on-demand query as well.
@@ -322,26 +348,45 @@ class Instruments:
             facts.append(["Physical cores", self._physical, ""])
         return _item("cpu", value, facts + _pressure(self.proc, "cpu"), self._name, cores=cores)
 
+    def _gpu_metrics(self, address, device, nvidia, *, fan=False, history=False, identify=False):
+        metrics = {}
+        if nvidia:
+            metrics = self._nvidia.read(address, fan=fan, history=history, identify=identify)
+            if metrics is None:
+                return None
+            required = _HISTORY_SENSORS if history else _LIVE_SENSORS
+            if required.issubset(metrics) and (not fan or "fan" in metrics):
+                return metrics
+            # A failed query may have coincided with runtime suspend.
+            if _text(device / "power/runtime_status") not in _AWAKE:
+                return None
+        return _driver_metrics(device, metrics, fan=fan, history=history)
+
     def _gpu(self, address, device, *, fan):
         vendor = _text(device / "vendor")
         pci = _PCI_ADDRESS.fullmatch(address)
         state = _text(device / "power/runtime_status")
-        sleeping = state in {"suspended", "suspending", "resuming"}
-        metrics = {}
-        can_list_apps = False
-        if sleeping:
+        identify = address not in self._displays
+        metrics = None
+        nvidia = False
+        # Platform devices may have no runtime PM interface. For PCI devices
+        # a missing or unreadable status is not permission to query the card.
+        if state in _AWAKE or (not pci and not state):
+            nvidia = pci and vendor == "0x10de" and _driver(device) == "nvidia"
+            metrics = self._gpu_metrics(address, device, nvidia, fan=fan, identify=identify)
+        if metrics is None:
             self._displays.pop(address, None)
-        else:
-            if address not in self._displays:
-                self._displays[address] = _display_count(self._outputs.get(address))
-            if pci and vendor == "0x10de" and _driver(device) == "nvidia":
-                metrics = self._nvidia.read(address, fan=fan)
-                can_list_apps = bool(metrics) and state in ("active", "unsupported")
-            if not metrics:
-                metrics = _driver_metrics(device, fan=fan)
+            if nvidia:
+                state = _text(device / "power/runtime_status")
+            metrics = {}
+            nvidia = False
+        elif identify:
+            self._displays[address] = _display_count(self._outputs.get(address))
             name = metrics.get("name") or _text(device / "product_name")
             if name:
                 self._names[address] = name
+        sleeping = state in {"suspended", "suspending", "resuming"}
+        can_list_apps = bool(nvidia and self._nvidia.active)
         name = self._names.get(address)
         if not name:
             name = _pci_name(self._pci_ids, vendor, _text(device / "device"))
@@ -371,22 +416,17 @@ class Instruments:
         self._discover()
         result = [_memory(self.proc, history=True)]
         for address, device in self._devices.items():
-            if _text(device / "power/runtime_status") not in ("active", "unsupported"):
+            if _text(device / "power/runtime_status") not in _AWAKE:
                 continue
             # No display, name, power, fan, memory or clock queries here.
-            metrics = {}
-            if (_PCI_ADDRESS.fullmatch(address) and _text(device / "vendor") == "0x10de"
-                    and _driver(device) == "nvidia"):
-                metrics = self._nvidia.read(address, history=True)
-            if not metrics:
-                metrics["load"] = _percent(_number(device / "gpu_busy_percent"))
-                for sensor in (device / "hwmon").glob("hwmon*/temp1_input"):
-                    value = _number(sensor, 1000)
-                    if value is not None:
-                        metrics["temperature"] = value
-                        break
+            nvidia = (_PCI_ADDRESS.fullmatch(address) and _text(device / "vendor") == "0x10de"
+                      and _driver(device) == "nvidia")
+            metrics = self._gpu_metrics(address, device, nvidia, history=True)
+            if metrics is None:
+                continue
             result.append(_item("gpu", metrics.get("load"), [["Temperature", metrics.get("temperature"), "°C"]],
                                 key="gpu:" + address))
+        self._nvidia.close()
         time.sleep(.1)
         result.append(self._cpu(history=True))
         return result
@@ -423,18 +463,23 @@ class Instruments:
         self._disk, self._net = disks, links
         result = [self._cpu(), _memory(self.proc)]
         self._selected_gpu = None
+        nvidia = []
         for address, device in self._devices.items():
-            if device.exists():
-                selected = detail == "gpu:" + address
-                # On non-PCI devices the fan may be the only fact that makes
-                # Technical details available. Keep sampling it on selection.
-                fan = detail is None or (selected and (gpu_fan or not _PCI_ADDRESS.fullmatch(address)))
-                meter = self._gpu(address, device, fan=fan)
-                result.append(meter)
-                if selected and meter["canListApps"]:
+            if not device.exists():
+                self._displays.pop(address, None)
+                self._names.pop(address, None)
+                continue
+            selected = detail == "gpu:" + address
+            # On non-PCI devices the fan may be the only fact that makes
+            # Technical details available. Keep sampling it on selection.
+            fan = detail is None or (selected and (gpu_fan or not _PCI_ADDRESS.fullmatch(address)))
+            meter = self._gpu(address, device, fan=fan)
+            result.append(meter)
+            if meter["canListApps"]:
+                nvidia.append(device)
+                if selected:
                     self._selected_gpu = address
         # Don't hold driver handles across samples on runtime-managed cards.
-        if self._nvidia.active and any(_text(p / "power/control") == "auto"
-                                       for p in self._devices.values() if _text(p / "vendor") == "0x10de"):
+        if self._nvidia.active and (not nvidia or any(_text(p / "power/control") == "auto" for p in nvidia)):
             self._nvidia.close()
         return [*result, disk, network, *_battery(self.sys)]

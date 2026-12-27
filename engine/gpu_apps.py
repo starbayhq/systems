@@ -4,6 +4,8 @@ from ctypes import Structure, byref, c_uint, c_ulonglong
 from dataclasses import dataclass
 import time
 
+from .graphics import checked
+
 
 class _Context(Structure):
     # The v2 and v3 queries share this layout. The unversioned ABI differs.
@@ -30,7 +32,7 @@ class Clients:
 def _records(record, query):
     """Size and fill a bounded NVML array. Allow for new clients mid-read."""
     count = c_uint()
-    status = query(byref(count), None)
+    status = checked(query(byref(count), None))
     if status == 0 and count.value == 0:
         return []
     for _ in range(2):
@@ -38,7 +40,7 @@ def _records(record, query):
             return None
         count.value = min(_MAX_RECORDS, count.value + 8)
         buffer = (record * count.value)()
-        status = query(byref(count), buffer)
+        status = checked(query(byref(count), buffer))
         if status == 0:
             return buffer[:count.value] if count.value <= len(buffer) else None
     return None

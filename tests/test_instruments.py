@@ -202,6 +202,49 @@ class InstrumentsTest(unittest.TestCase):
         self.assertFalse(resumed["sleeping"])
         self.assertEqual(resumed["value"], 21)
 
+    @patch("engine.video.CDLL")
+    def test_unknown_pci_power_state_is_unavailable(self, loader):
+        for index, state in enumerate(("", "error", "unknown", None)):
+            vendor, driver = ("0x10de", "nvidia") if index % 2 else ("0x1002", "amdgpu")
+            card = self.gpu(f"0000:0{index}:00.0", vendor, driver)
+            status = card / "power/runtime_status"
+            if state is None:
+                (self.base / status).unlink()
+            else:
+                self.write(status, state)
+        with patch("engine.instruments._driver_metrics") as sensors, \
+                patch("engine.instruments._display_count") as count:
+            cards = [row for row in self.sample(0).values() if row["kind"] == "gpu"]
+            self.assertEqual(len(cards), 4)
+            for row in cards:
+                self.assertIsNone(row["value"])
+                self.assertFalse(row["sleeping"] or row["canListApps"])
+            sensors.assert_not_called()
+            count.assert_not_called()
+            loader.assert_not_called()
+
+    def test_radeon_rejects_invalid_counters_and_follows_replaced_sensors(self):
+        card = self.gpu("0000:04:00.0", "0x1002", "amdgpu")
+        key = "gpu:" + card.name
+        monitor = card / "hwmon/hwmon2"
+        self.write(card / "mem_info_vram_total", 2000)
+        self.write(card / "mem_info_vram_used", 2001)
+        for name, value in (("power1_average", -1), ("power1_input", 12500000),
+                            ("temp1_input", 255000), ("freq1_input", -1), ("fan1_input", -1)):
+            self.write(monitor / name, value)
+        self.assertEqual(facts(self.sample(0)[key]), {
+            "Power": (12.5, "W"), "VRAM total": (2000, "B"), "PCI address": (card.name, "")})
+        self.write(card / "power/runtime_status", "suspending")
+        self.assertTrue(self.sample(1)[key]["sleeping"])
+        (self.base / monitor).rename(self.base / "old")
+        self.write(card / "hwmon/hwmon5/temp1_input", 41000)
+        self.write(card / "mem_info_vram_used", 0)
+        self.write(card / "power/runtime_status", "active")
+        resumed = facts(self.sample(2)[key])
+        self.assertNotIn("Power", resumed)
+        self.assertEqual(resumed["Temperature"], (41, "°C"))
+        self.assertEqual(resumed["VRAM used"], (0, "B"))
+
     def gpu(self, address, vendor, driver=None):
         path = Path("sys/bus/pci/devices") / address
         self.write(path / "class", "0x030000")
@@ -310,6 +353,107 @@ class InstrumentsTest(unittest.TestCase):
         self.assertIsNone(sleeping["value"])
         self.assertEqual(sleeping["name"], item["name"])
         self.assertEqual(len(driver.calls), 2)
+
+    @patch("engine.instruments.time.sleep")
+    @patch("engine.video.CDLL")
+    def test_partial_nvml_readings_fill_only_missing_fields(self, loader, wait):
+        driver = loader.return_value = Driver()
+        card = self.gpu("0000:05:00.0", "0x10de", "nvidia")
+        self.write(card / "gpu_busy_percent", 23)
+        self.write(card / "hwmon/hwmon0/temp1_input", 49000)
+        with patch.object(driver, "nvmlDeviceGetTemperature", return_value=3):
+            gpu = self.sample(1)["gpu:" + card.name]
+            self.assertEqual(gpu["value"], 0)
+            self.assertEqual(facts(gpu).get("Temperature"), (49, "°C"))
+            self.assertEqual(facts(gpu)["Power"], (88.03, "W"))
+        with patch.object(driver, "nvmlDeviceGetUtilizationRates", return_value=3), \
+                patch("engine.instruments._number", wraps=_number) as reads:
+            gpu, = (row for row in self.monitor.history_sample() if row["kind"] == "gpu")
+            self.assertEqual(gpu["value"], 23)
+            self.assertEqual(facts(gpu)["Temperature"], (46, "°C"))
+            self.assertEqual([c.args[0].name for c in reads.call_args_list], ["gpu_busy_percent"])
+            self.assertFalse(self.monitor._nvidia.active)
+
+    @patch("engine.video.CDLL")
+    def test_suspend_during_nvml_read_skips_sysfs_fallback(self, loader):
+        driver = loader.return_value = Driver()
+        card = self.gpu("0000:05:00.0", "0x10de", "nvidia")
+
+        def suspend(*args):
+            self.write(card / "power/runtime_status", "suspended")
+            return 3
+
+        driver.nvmlDeviceGetFanSpeed = suspend
+        with patch("engine.instruments._driver_metrics") as sensors, \
+                patch("engine.instruments._display_count") as count:
+            gpu = self.sample(1)["gpu:" + card.name]
+            self.assertTrue(gpu["sleeping"])
+            self.assertIsNone(gpu["value"])
+            self.assertFalse(gpu["canListApps"])
+            sensors.assert_not_called()
+            count.assert_not_called()
+
+    @patch("engine.video.CDLL")
+    def test_nvml_unavailable_sentinels_are_not_measurements(self, loader):
+        driver = loader.return_value = Driver()
+        card = self.gpu("0000:05:00.0", "0x10de", "nvidia")
+
+        def invalid(handle, *args):
+            args[-1]._obj.value = -1
+            return 0
+
+        driver.nvmlDeviceGetPowerUsage = driver.nvmlDeviceGetClockInfo = driver.nvmlDeviceGetFanSpeed = invalid
+        data = facts(self.sample(1)["gpu:" + card.name])
+        self.assertTrue({"Power", "Clock", "Fan"}.isdisjoint(data))
+        self.assertEqual(data["Temperature"], (46, "°C"))
+
+    @patch("engine.video.CDLL")
+    def test_lost_gpu_discards_partial_sample_and_recovers_next_tick(self, loader):
+        driver = loader.return_value = Driver()
+        card = self.gpu("0000:05:00.0", "0x10de", "nvidia")
+        key = "gpu:" + card.name
+        self.sample(0, detail=key)
+        with patch.object(driver, "nvmlDeviceGetMemoryInfo_v2", return_value=15), \
+                patch.object(driver, "nvmlDeviceGetMemoryInfo") as legacy, \
+                patch.object(driver, "nvmlDeviceGetPowerUsage") as power, \
+                patch("engine.instruments._driver_metrics") as sensors:
+            lost = self.sample(1, detail=key)[key]
+            self.assertEqual(facts(lost), {"PCI address": (card.name, "")})
+            self.assertIsNone(lost["value"])
+            self.assertFalse(lost["canListApps"])
+            self.assertEqual(driver.closed, 1)
+            for query in (legacy, power, sensors):
+                query.assert_not_called()
+        with patch.object(driver, "nvmlInit_v2", return_value=0) as init:
+            self.assertEqual(self.sample(2, detail=key)[key]["value"], 0)
+            init.assert_called_once_with()
+        driver.nvmlDeviceGetGraphicsRunningProcesses_v3 = lambda *_: 16
+        self.assertIsNone(self.monitor.gpu_apps(key, 2))
+        self.assertEqual(driver.closed, 2)
+        with patch.object(driver, "nvmlDeviceGetHandleByPciBusId_v2", return_value=1):
+            self.assertIsNone(self.sample(3)[key]["value"])
+            self.assertEqual(driver.closed, 3)
+        self.assertEqual(self.sample(4)[key]["value"], 0)
+
+    @patch("engine.video.CDLL")
+    def test_sleeping_peer_does_not_force_nvml_reinitialization(self, loader):
+        driver = loader.return_value = Driver()
+        card = self.gpu("0000:01:00.0", "0x10de", "nvidia")
+        peer = self.gpu("0000:02:00.0", "0x10de", "nvidia")
+        self.write(peer / "power/control", "auto")
+        self.write(peer / "power/runtime_status", "suspended")
+        with patch.object(driver, "nvmlDeviceGetName", wraps=driver.nvmlDeviceGetName) as name:
+            for now in range(3):
+                self.sample(now, detail="")
+            self.assertEqual(driver.calls, [card.name.encode()] * 3)
+            self.assertEqual(driver.closed, 0)
+            self.assertEqual(name.call_count, 1)
+            self.write(card / "power/runtime_status", "suspended")
+            self.sample(3)
+            self.assertEqual(driver.closed, 1)
+            self.write(card / "power/runtime_status", "active")
+            self.sample(4)
+            self.assertEqual(name.call_count, 2)
 
     @patch("engine.video.CDLL")
     def test_gpu_app_reads_require_the_current_visible_device_and_tick(self, loader):

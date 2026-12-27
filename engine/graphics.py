@@ -3,6 +3,17 @@
 from ctypes import Structure, byref, c_uint, c_ulonglong
 
 
+class DeviceLost(Exception):
+    """The driver session is no longer usable, even for other sensors."""
+
+
+def checked(status):
+    # NVML uninitialized, driver unloaded, GPU lost or reset required.
+    if status in (1, 9, 15, 16):
+        raise DeviceLost
+    return status
+
+
 class _Utilization(Structure):
     _fields_ = [("gpu", c_uint), ("memory", c_uint)]
 
