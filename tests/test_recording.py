@@ -142,6 +142,23 @@ class RecordingTests(unittest.TestCase):
             self.assertTrue(after["partial"])
             self.assertEqual(timer.sample({"a": (1001, 901)}, 6, NOON + 5)["total"], [7, 3])
 
+    def test_late_sample_from_before_stop_cannot_become_the_resume_baseline(self):
+        with self.history() as panel:
+            panel.sample({"a": (10, 10)}, 1, NOON)
+            panel.sample({"a": (20, 30)}, 3, NOON + 2)
+            panel.sample({}, 4, NOON + 3, recording=False)
+            with patch("engine.history._save", side_effect=OSError):
+                panel.sample({"a": (600, 700)}, 5, NOON + 4, recording=True)
+                panel.close()
+        with self.history() as timer:
+            # A second process read these counters before the stop request,
+            # but acquired the lock after the interrupted resume.
+            timer.sample({"a": (15, 20)}, 2, NOON + 1)
+            resumed = timer.sample({"a": (800, 900)}, 6, NOON + 5)
+            self.assertEqual(resumed["total"], [10, 20])
+            self.assertTrue(resumed["gapTotal"])
+            self.assertEqual(timer.sample({"a": (801, 902)}, 7, NOON + 6)["total"], [11, 22])
+
     def test_nonboolean_requests_are_ignored_and_a_second_writer_cannot_toggle(self):
         with self.history() as owner, self.history() as second:
             owner.sample({"a": (5, 5)}, 1, NOON, recording=0)

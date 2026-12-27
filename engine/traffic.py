@@ -9,6 +9,9 @@ import time
 from pathlib import Path
 
 
+_LIMIT = 65536
+
+
 def _state_file(path, follow):
     if path is None:
         runtime = os.environ.get("XDG_RUNTIME_DIR")
@@ -78,24 +81,37 @@ class Traffic:
         self._bytes = [0, 0]
         self._previous = {}
         self._path = path
+        self._follow = follow
         self._retry_reader = False
         try:
             self._file = _state_file(path, follow) if persist else None
         except OSError:
             self._file = None
+            self._retry_reader = follow
 
     def _restore(self, now, wall, handoff):
         try:
-            state = json.loads(self._file.read(65536))
+            state = json.loads(self._file.read(_LIMIT))
             started, last, counts, previous = (state[k] for k in ("started", "last", "bytes", "links"))
             # A closing window may have flushed a newer sample after this
             # window read the adapters. Never replace it with older counters.
-            if (_time(started) and 0 < started <= wall and _time(last) and (last <= now or handoff)
+            if (_time(started) and started > 0 and (started <= wall or started == self._started)
+                    and _time(last) and (last <= now or handoff)
                     and _valid(counts) and isinstance(previous, dict)
                     and all(_valid(pair) for pair in previous.values())):
+                # While the same checkpoint is on disk, keep what this
+                # reader observed before a disconnect or reset. Always take
+                # the writer's final baseline when acquiring the lock.
+                if not self._file.writable() and last == self._saved and started == self._started:
+                    return
                 self._started, self._last, self._saved = started, last, last
                 self._bytes, self._previous = counts, previous
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        except OSError:
+            # Do not overwrite an unread checkpoint with a projection.
+            self._file.close()
+            self._file = None
+            self._retry_reader = self._follow
+        except (ValueError, KeyError, TypeError, RecursionError):
             pass
 
     def _flush(self):
@@ -104,14 +120,20 @@ class Traffic:
         state = dict(started=self._started, last=self._last, bytes=self._bytes, links=self._previous)
         data = json.dumps(state, separators=(",", ":")).encode()
         try:
+            # Readers share the locked inode. Cover any old tail with JSON
+            # whitespace in the same write so a reader between write and
+            # truncate can still decode a shorter checkpoint.
+            previous = min(_LIMIT, os.fstat(self._file.fileno()).st_size)
+            payload = data.ljust(previous)
             self._file.seek(0)
-            if self._file.write(data) != len(data):
+            if self._file.write(payload) != len(payload):
                 raise OSError("Incomplete traffic checkpoint")
-            self._file.truncate()
+            self._file.truncate(len(data))
             self._saved = self._last
         except OSError:
-            self._file.close()
-            self._file = None
+            # The previous checkpoint may predate a reset. Keep the lock
+            # and retry from this baseline on the next sample.
+            self._saved = None
 
     def sample(self, totals, now, *, checkpoint=False):
         # Reject duplicates before reloading a reader's older checkpoint.
@@ -144,8 +166,11 @@ class Traffic:
                 # A restart cannot reconstruct a reset from the older baseline.
                 if checkpoint or gap or self._saved is None or now - self._saved >= 30:
                     self._flush()
-        return dict(download=self._bytes[0], upload=self._bytes[1], started=self._started,
-                    persisted=self._file is not None and self._saved is not None)
+        result = dict(download=self._bytes[0], upload=self._bytes[1], started=self._started,
+                      persisted=self._file is not None and self._saved is not None)
+        if result["persisted"] and _time(now) and self._saved > now:
+            result["newerCheckpoint"] = True
+        return result
 
     def close(self):
         self._flush()

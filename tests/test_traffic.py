@@ -89,6 +89,106 @@ class TrafficTests(unittest.TestCase):
             reader.close()
         self.assertEqual(self.path.read_bytes(), saved)
 
+    def test_reader_keeps_observed_bytes_until_the_writer_publishes_a_reset(self):
+        owner = self.persistent()
+        reader = Traffic(True, self.path, follow=True)
+        self.addCleanup(reader.close)
+        owner.sample({"a": (100, 200)}, 1)
+        owner.sample({"a": (120, 230)}, 2)
+        reader.sample({"a": (120, 230)}, 2)
+        saved = self.path.read_bytes()
+        # The reader sees the reset and then the disconnect first. Neither
+        # event should erase what it measured since the last checkpoint.
+        for now, links in [(3, {"a": (2, 240)}), (4, {})]:
+            result = reader.sample(links, now)
+            self.assertEqual((result["download"], result["upload"]), (20, 40))
+            self.assertEqual(self.path.read_bytes(), saved)
+        owner.sample({"a": (125, 235)}, 2.5)
+        owner.sample({"a": (2, 240)}, 3)
+        owner.sample({}, 4)
+        current = reader.sample({"a": (900, 950)}, 5)
+        self.assertEqual((current["download"], current["upload"]), (25, 40))
+
+    def test_clock_correction_during_handoff_cannot_revive_older_counters(self):
+        owner = self.persistent()
+        reader = Traffic(True, self.path, follow=True)
+        self.addCleanup(reader.close)
+        with patch("engine.traffic.time.time", return_value=1500) as clock:
+            owner.sample({"a": (100, 100)}, 1)
+            reader.sample({"a": (110, 110)}, 2)
+            owner.sample({"a": (130, 130)}, 4)
+            owner.close()
+            clock.return_value = 1440
+            self.assertEqual(reader.sample({"a": (105, 105)}, 3)["download"], 30)
+            current = reader.sample({"a": (140, 140)}, 5)
+            self.assertEqual(current["started"], 1500)
+            self.assertEqual(current["download"], 40)
+
+    def test_failed_handoff_read_never_overwrites_the_owners_final_checkpoint(self):
+        owner = self.persistent()
+        reader = Traffic(True, self.path, follow=True)
+        self.addCleanup(reader.close)
+        owner.sample({"a": (100, 100)}, 1)
+        reader.sample({"a": (110, 110)}, 2)
+        owner.sample({"a": (130, 130)}, 4)
+        owner.close()
+        saved = self.path.read_bytes()
+        with patch("engine.traffic.json.loads", side_effect=OSError):
+            stale = reader.sample({"a": (105, 105)}, 3, checkpoint=True)
+        self.assertFalse(stale["persisted"])
+        self.assertEqual(self.path.read_bytes(), saved)
+        current = reader.sample({"a": (140, 140)}, 5)
+        self.assertTrue(current["persisted"])
+        self.assertEqual(current["download"], 40)
+
+    def test_transient_write_failure_retries_the_reset_without_losing_ownership(self):
+        owner = self.persistent()
+        owner.sample({"a": (100, 200)}, 1)
+        owner.sample({"a": (110, 220)}, 2)
+        with patch.object(owner._file, "write", side_effect=OSError):
+            failed = owner.sample({"a": (2, 3)}, 3)
+        self.assertFalse(failed["persisted"])
+        self.assertFalse(self.persistent().sample({"a": (3, 4)}, 3.5)["persisted"])
+        current = owner.sample({"a": (4, 6)}, 4)
+        self.assertTrue(current["persisted"])
+        self.assertEqual(json.loads(self.path.read_bytes())["bytes"], [12, 23])
+
+    def test_reader_opening_during_a_shorter_checkpoint_sees_whole_totals(self):
+        owner = self.persistent()
+        first = owner.sample({"a": (100, 200), "temporary": (123456, 789012)}, 1)
+        previous_size = self.path.stat().st_size
+        reader = Traffic(True, self.path, follow=True)
+        self.addCleanup(reader.close)
+        truncate = owner._file.truncate
+        observed = []
+
+        def during_write(*args):
+            # A second panel can read the new counters before the writer
+            # finishes removing the old interface from the end of the file.
+            observed.append(reader.sample({"a": (140, 225)}, 3))
+            return truncate(*args)
+
+        with patch.object(owner._file, "truncate", side_effect=during_write):
+            owner.sample({"a": (130, 217)}, 2)
+        self.assertLess(self.path.stat().st_size, previous_size)
+        self.assertEqual(observed, [dict(download=40, upload=25, started=first["started"], persisted=True)])
+
+    def test_first_open_or_read_failure_retries_the_previous_login_checkpoint(self):
+        for target in ("engine.traffic._state_file", "engine.traffic.json.loads"):
+            with self.subTest(target=target):
+                path = self.root / target
+                owner = self.persistent(path)
+                owner.sample({"a": (100, 100)}, 1)
+                owner.sample({"a": (110, 120)}, 2)
+                owner.close()
+                with patch(target, side_effect=OSError):
+                    panel = Traffic(True, path, follow=True)
+                    self.addCleanup(panel.close)
+                    self.assertFalse(panel.sample({"a": (120, 130)}, 3)["persisted"])
+                current = panel.sample({"a": (130, 140)}, 4)
+                self.assertTrue(current["persisted"])
+                self.assertEqual((current["download"], current["upload"]), (30, 40))
+
     def test_read_only_retries_after_failed_open_and_ignores_stale_readings(self):
         owner = self.persistent()
         owner.sample({"a": (100, 200)}, 1)

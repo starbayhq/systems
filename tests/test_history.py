@@ -1,4 +1,6 @@
 import json
+import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -9,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from engine.history import History
+from engine.traffic import Traffic
 
 
 # Naive timestamps deliberately follow the machine's local calendar.
@@ -83,11 +86,15 @@ class HistoryTests(unittest.TestCase):
             for sample in (gap, first):
                 self.assertEqual(sample["day"], "2025-02-01")
                 self.assertEqual(sample["total"], [3, 5])
-                self.assertNotIn("days", sample)
-                self.assertNotIn("months", sample)
-            for key in ("today", "month"):
+            for key, rows in (("today", "days"), ("month", "months")):
+                self.assertNotIn(rows, gap)
                 self.assertIsNone(gap[key])
                 self.assertEqual(first[key], [0, 0])
+                # The panel updates existing rows by date. It cannot insert a
+                # new day or month from a compact reply after a reconnect.
+                self.assertEqual(first[rows][0]["date"], "2025-02-01" if rows == "days" else "2025-02")
+            again = history.sample({"a": (1001, 2001)}, 5.5, midnight + 2.5, known_day=morning["day"])
+            self.assertNotIn("days", again)
             full = history.sample({"a": (1002, 2001)}, 6, midnight + 3)
             self.assertEqual(full["days"][0], dict(date="2025-02-01", download=2, upload=1, partial=True, gap=True))
             self.assertEqual(full["months"][0], dict(date="2025-02", download=2, upload=1, partial=True, gap=True))
@@ -403,6 +410,48 @@ class HistoryTests(unittest.TestCase):
             owner.sample({"a": (820, 950)}, 7, NOON + 6)
             self.assertEqual(reader.sample({"a": (830, 960)}, 8, NOON + 7)["total"], [34, 66])
 
+    def test_reader_sees_reset_before_writer_and_never_commits_its_estimate(self):
+        with self.history() as owner, closing(History(self.path, "boot-a", follow=True)) as reader:
+            owner.sample({"a": (100, 200)}, 1, NOON)
+            saved = self.path.read_bytes()
+            reader.sample({"a": (120, 230)}, 2, NOON + 1)
+            reset = reader.sample({"a": (2, 240)}, 3, NOON + 2)
+            disconnected = reader.sample({}, 4, NOON + 3)
+            for result in (reset, disconnected):
+                self.assertTrue(result["gapTotal"])
+                for period in ("today", "month", "total"):
+                    self.assertEqual(result[period], [20, 40])
+            self.assertEqual(self.path.read_bytes(), saved)
+            # The writer saw more bytes before the reset, and published
+            # them after the reader saw the disconnect.
+            owner.sample({"a": (125, 235)}, 2.5, NOON + 1.5)
+            owner.sample({"a": (2, 240)}, 3, NOON + 2)
+            owner.sample({}, 4, NOON + 3)
+            new = reader.sample({"a": (900, 950)}, 5, NOON + 4)
+            self.assertEqual(new["total"], [25, 40])
+            reader.sample({"a": (980, 960)}, 6, NOON + 5)
+            owner.close()
+            adopted = reader.sample({"a": (985, 965)}, 7, NOON + 6)
+            self.assertEqual(adopted["total"], [25, 40])
+            self.assertFalse(reader.read_only)
+        self.assertEqual(json.loads(self.path.read_bytes())["total"], [25, 40])
+
+    def test_reader_reopens_a_checkpoint_replaced_between_open_and_stat(self):
+        with self.history() as owner, closing(History(self.path, "boot-a", follow=True)) as reader:
+            owner.sample({"a": (10, 20)}, 1, NOON)
+            fstat = os.fstat
+
+            def publish(fd):
+                if stat.S_ISREG(fstat(fd).st_mode):
+                    owner.sample({"a": (20, 30)}, 2, NOON + 1, checkpoint=True)
+                return fstat(fd)
+
+            with patch("engine.history.os.fstat", side_effect=publish):
+                result = reader.sample({"a": (30, 40)}, 3, NOON + 2)
+            self.assertTrue(reader.read_only)
+            self.assertEqual(result["total"], [20, 20])
+            self.assertEqual(json.loads(self.path.read_bytes())["total"], [10, 10])
+
     def test_reader_refreshes_previous_month_after_earlier_midnight_projection(self):
         midnight = datetime(2025, 2, 1).timestamp()
         for handoff in (False, True):
@@ -431,6 +480,44 @@ class HistoryTests(unittest.TestCase):
                 self.assertEqual(again["total"], [44, 77])
                 self.assertEqual(again["today"], [11, 11])
                 self.assertNotIn("days", again)
+
+    def test_reader_refreshes_stopped_calendar_after_resume_without_adapters(self):
+        midnight = datetime(2025, 2, 1).timestamp()
+        with self.history() as owner, closing(History(self.path, "boot-a", follow=True)) as reader:
+            owner.sample({"a": (10, 20)}, 1, midnight - 2)
+            owner.sample({}, 2, midnight - 1, recording=False)
+            stopped = reader.sample({}, 3, midnight)
+            self.assertNotIn("gap", stopped["days"][0])
+            owner.sample({}, 4, midnight + 1, recording=True)
+            resumed = reader.sample({}, 5, midnight + 2, known_day=stopped["day"])
+            self.assertTrue(resumed["days"][0]["gap"])
+            self.assertTrue(resumed["months"][0]["gap"])
+            self.assertIsNone(resumed["today"])
+            owner.sample({"a": (400, 500)}, 6, midnight + 3, checkpoint=True)
+            fresh = reader.sample({"a": (410, 520)}, 7, midnight + 4, known_day=stopped["day"])
+            self.assertEqual(fresh["days"][0]["date"], "2025-02-01")
+            self.assertEqual(fresh["months"][0]["date"], "2025-02")
+            self.assertEqual(fresh["total"], [10, 20])
+
+    def test_first_history_seed_waits_for_counters_as_new_as_the_login_handoff(self):
+        path = self.path.with_name("login.json")
+        with (patch("engine.traffic.time.time", return_value=NOON), self.history() as history,
+              closing(Traffic(True, path)) as owner, closing(Traffic(True, path, follow=True)) as reader):
+            owner.sample({"a": (100, 200)}, 1)
+            reader.sample({"a": (110, 210)}, 2)
+            # The login checkpoint is newer than the adapters already read by
+            # the second view. Pairing them would count 15/30 bytes twice.
+            owner.sample({"a": (130, 250)}, 4)
+            owner.close()
+            stale = {"a": (115, 220)}
+            login = reader.sample(stale, 3)
+            self.assertEqual(login["download"], 30)
+            self.assertIsNone(history.sample(stale, 3, NOON, login))
+            self.assertFalse(self.path.exists())
+            current = {"a": (140, 260)}
+            result = history.sample(current, 5, NOON + 1, reader.sample(current, 5))
+            self.assertEqual(result["total"], [40, 60])
+            self.assertEqual(result["today"], [40, 60])
 
     def test_reader_refreshes_a_projected_transfer_when_its_amount_changes(self):
         midnight = datetime(2025, 1, 31).timestamp()

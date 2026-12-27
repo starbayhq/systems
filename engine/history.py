@@ -131,13 +131,17 @@ def _lock(path, follow):
         raise
 
 
-def _load(path, directory):
+def _load(path, directory, *, retry_replaced=False):
     try:
         fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
     except FileNotFoundError:
         return None
     try:
         info = os.fstat(fd)
+        if retry_replaced and info.st_nlink == 0:
+            # A writer replaced the file between open and fstat. Reopen
+            # once and apply the usual privacy checks to the new file.
+            return _load(path, directory)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
                 or info.st_mode & 0o077 or info.st_size > _LIMIT):
             raise PermissionError("Expected a private checkpoint")
@@ -193,10 +197,12 @@ def _advance(data, links, boot, now, wall, day, session, generation):
                 start, delta = session["started"], seed
         data = dict(version=1, started=start, total=[0, 0], days={}, months={}, day=day,
                     partial=False, gaps={}, details={})
+    elif boot == data["boot"] and now <= data["last"]:
+        # Even a new recording generation must not adopt a late reading
+        # from before the stop as its baseline.
+        return data, False
     elif gap or boot != data["boot"]:
         gap = True
-    elif now <= data["last"]:
-        return data, False
     else:
         delta, gap = _changes(data["links"], links)
 
@@ -277,7 +283,8 @@ class History:
         self.read_only = False
         self.recording = None
         self._data = self._saved = self._directory = None
-        self._provisional = None
+        self._projection = None
+        self._calendar = None
 
     def sample(self, totals, now, wall, session=None, *, known_day=None, recording=None, checkpoint=False):
         """Only an explicit boolean changes the preference. Never sample while off."""
@@ -296,6 +303,8 @@ class History:
                         return self._preview(directory, totals, now, wall, known_day)
                     finally:
                         os.close(directory)
+                # The writer always starts from the committed checkpoint.
+                self._projection = None
                 self._directory = directory
             enabled, generation = read_setting(self._directory)
             if type(recording) is bool and recording != enabled:
@@ -329,7 +338,9 @@ class History:
                 return None
             if self._data is None:
                 self._data = _load(self.path, self._directory)
-            if self._data is None and not links:
+            # A login handoff can include bytes newer than these adapters.
+            # Wait for a matching seed rather than counting that tail twice.
+            if self._data is None and (not links or (session and session.get("newerCheckpoint"))):
                 self.close()
                 return None
             old_day = self._data and self._data["day"]
@@ -347,19 +358,18 @@ class History:
             return None
 
     def _report(self, data, day, known_day, provisional=None):
-        # A reader can cross midnight before the writer publishes yesterday's
-        # final counts. Refresh cached days and months once that estimate
-        # changes, including when the reader takes over as writer.
-        if self._provisional is not None and self._provisional != provisional:
+        # Compact replies only update existing rows. Reconnects can insert
+        # today after midnight, and a resumed writer can mark yesterday as
+        # incomplete even when no adapter has returned yet.
+        calendar = (day in data["days"], day[:7] in data["months"], data.get("generation"), provisional)
+        if self._calendar is not None and self._calendar != calendar:
             known_day = None
-        self._provisional = provisional
+        self._calendar = calendar
         return _summary(data, day, known_day)
 
     def _preview(self, directory, totals, now, wall, known_day):
-        # The bar and standalone window can overlap. Project from the latest
-        # atomically published checkpoint, never from a previous projection.
-        # Do not retain the data or descriptor when retrying the lock.
-        saved = _load(self.path, directory)
+        projection, self._projection = self._projection, None
+        saved = _load(self.path, directory, retry_replaced=True)
         enabled, generation = read_setting(directory)
         self.recording = enabled
         if not saved:
@@ -372,6 +382,15 @@ class History:
             if saved["boot"] == self.boot and len(totals) <= 512:
                 previous, last = saved["day"], saved["last"]
                 links = {name: list(pair) for name, pair in totals.items() if _valid(pair)}
+                # A reader can see a reset before the writer publishes it.
+                # Keep observations only for this exact checkpoint and day,
+                # separate from writable state. Across midnight the split
+                # must still be estimated from the last published reading.
+                if previous == day:
+                    stamp = (self.boot, last, generation, day)
+                    if projection and projection[0] == stamp:
+                        saved = projection[1]
+                    self._projection = (stamp, saved)
                 _advance(saved, links, self.boot, now, wall, day, None, generation)
                 if previous != day:
                     # Even with the same checkpoint the projected boundary
@@ -395,4 +414,4 @@ class History:
         finally:
             if self._directory is not None:
                 os.close(self._directory)
-            self._directory = self._data = self._saved = None
+            self._directory = self._data = self._saved = self._projection = None
