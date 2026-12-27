@@ -76,7 +76,9 @@ The open panel or desktop window samples counters with the other readings and ch
 
 When both views are open, one helper writes the history file. The other reads it and calculates a live total. Each retries ownership as needed. Pausing, hiding or closing a view lets the active view take over after the last successful save. The login counter has a separate lock and follows the same rule. A hidden or paused view can still perform a scheduled check if neither view is active.
 
-The reader keeps its running total in memory and remembers up to 16 observations around resets and calendar boundaries. A sleeping writer may miss a reset that the other view saw. The reader can fill in verified missing bytes if its readings fit entirely inside the writer’s uninterrupted interval. Overlapping reads and known disconnects cannot supply a correction. The calendar marks uncertain intervals as partial. Only later observations extend the new baseline.
+The reader keeps its running total in memory and remembers up to 16 observations around resets and calendar boundaries. A sleeping writer may miss a reset that the other view saw. The reader can fill in verified missing bytes if its readings fit entirely inside the writer’s uninterrupted interval. Overlapping reads and known disconnects cannot supply a correction. A subsequent read failure leaves earlier evidence intact. Only later observations extend the new baseline.
+
+The reader keeps corrections separate for up to 16 date ranges. Two independently measured resets on different days can each keep their dates. If the range limit is reached or another reader has published part of the correction without identifying its dates, Systems retains the remaining total and marks uncertain periods as partial.
 
 The checkpoints include the start and end of the latest read and the start of the uninterrupted interval, all on the monotonic clock. If Systems recovers bytes, it saves the cumulative correction in each direction. This lets a third reader recognize bytes another view already recovered. Older files supply a baseline without requiring these fields.
 
@@ -108,7 +110,7 @@ The bar reserves space for the health summary and six resource rows on first ope
 
 The [process reader](../engine/process_reader.py) uses Linux `PIDFD_GET_INFO` when available. It keeps one PID descriptor and one procfs directory open per cached process, up to 1,024 processes with 128 descriptors reserved for other work. It reads fresh counters and credentials every time. When the process identity, caller and stat record match exactly, the reader can reuse parsed fields. It checks I/O access again and skips parsing only if the newly read bytes match. A control group path can serve several processes in one scan after the reader verifies its kernel ID.
 
-Unsupported kernels and tight descriptor limits use ordinary procfs reads. If procfs and the helper cannot be confirmed to use the same PID numbering, the list remains read-only. Leaving live task tracking, pausing or hiding the window releases the handles.
+Beyond the cache limit, Systems opens and closes one extra pair of descriptors at a time to check identity and reuse verified groups. Unsupported kernels and tight descriptor limits use ordinary procfs reads. If the helper runs out of descriptors during a scan, it releases the cache and retries without it. If procfs and the helper cannot be confirmed to use the same PID numbering, the list remains read-only. Leaving live task tracking, pausing or hiding the window releases the handles.
 
 End task and Force stop require separate confirmation for a selected process. The helper checks process identity and ownership again before sending a signal through a Linux PID file descriptor. Force stop becomes available only after the helper acknowledges the initial signal and a later sample finds the same selected process. Changing the query or pausing clears that eligibility. An unanswered window close can reveal a single verified window owner for inspection. Systems never escalates to a signal on its own.
 
@@ -134,7 +136,7 @@ The list follows the selected process by PID and start time. A process that move
 
 While only the selection is changing, arrow keys move immediately through the current rows. The helper receives the latest selection and the controls wait for the matching revision. During a page turn, extra keystrokes update the destination row. Losing focus or changing the filter cancels that move. If the requested page disappears, the session keeps the offset the helper returned and leaves the selection empty.
 
-Typing a nonempty search starts a 95 ms timer. Enter, Down and clearing the field bypass the delay. If a refresh is in flight, its reply can only select a result when it belongs to the current query.
+Search waits 95 ms after the first keystroke. Subsequent edits use a 48–95 ms delay based on the time between keys. Enter, Down, clearing the field and inserting multiple characters at once bypass the delay. If a refresh is in flight, its reply can only select a result when it belongs to the current query.
 
 [The request benchmark](../tools/measure.py) measures time from writing a request to receiving a reply. It includes the helper’s JSON encoding and pipe transfer. It excludes startup, QML layout, rendering and real window discovery. Apps uses synthetic window associations. The [performance report](performance.md) covers the full desktop window, the background cost of a paused view and comparisons with terminal monitors.
 
