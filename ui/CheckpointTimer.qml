@@ -36,14 +36,10 @@ Timer {
         restart()
     }
     function plan(now = wallTime()) {
-        reconnect.stop()
-        retryAt = 0
-        if (!enabled) return stop()
-        // Enabling does not itself sample the new day. Keep the pending
-        // post-midnight reading even if the date has already rolled over.
+        // Remember the first deadline even if we start disabled.
         const after = new Date(now).setHours(0, 0, 0, 250)
         dueAt = after >= now ? after : now + delay(now)
-        arm(now)
+        if (enabled) arm(now)
     }
     function save(now = wallTime(), wake = false) {
         if (!enabled) return
@@ -71,17 +67,16 @@ Timer {
         const age = now - (retryAt - wakeDelay)
         return age >= 0 && age < reconnect.interval
     }
-    // Coalesce a burst of adapter changes and a near-simultaneous unlock.
-    // A calendar deadline still takes precedence over this follow-up.
+    // One adapter can notify before the others return. Fold the whole
+    // burst into the scheduled wake retry without moving its deadline.
     function linkChanged() {
-        if (running && !justWoke(wallTime())) reconnect.restart()
+        if (running && !retryAt) reconnect.restart()
     }
     property Timer reconnect: Timer {
         interval: 250
         onTriggered: {
             const now = timer.wallTime()
             // A link notification queued before sleep can fire first.
-            timer.retryAt = 0
             timer.save(now, now > timer.expected + timer.clockTolerance)
         }
     }
@@ -93,6 +88,18 @@ Timer {
         else save(now, !locked)
     }
     Component.onCompleted: plan()
-    onEnabledChanged: plan()
+    onEnabledChanged: {
+        if (!enabled) {
+            reconnect.stop()
+            retryAt = 0
+            stop()
+        } else if (dueAt) {
+            // Re-enabling takes no sample. Keep an overdue reading across
+            // midnight, but allow a clock correction to bring it forward.
+            const now = wallTime()
+            dueAt = Math.min(dueAt, now + delay(now))
+            arm(now)
+        }
+    }
     onTriggered: elapsed(wallTime())
 }

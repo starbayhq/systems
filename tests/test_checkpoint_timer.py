@@ -27,10 +27,12 @@ QtObject {
     property int transportMedium: 0
 }
 """)
+            # Exercise local midnight at a fixed, non-hour offset from UTC.
             result = subprocess.run(
                 [QML, "-a", "core", "-I", folder, FIXTURE], cwd=folder, timeout=5, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                env=dict(HOME=folder, TMPDIR=folder, XDG_RUNTIME_DIR=folder, LANG="C.UTF-8", QT_FORCE_STDERR_LOGGING="1",
+                env=dict(HOME=folder, TMPDIR=folder, XDG_RUNTIME_DIR=folder, LANG="C.UTF-8",
+                         TZ="Asia/Kathmandu", QT_FORCE_STDERR_LOGGING="1",
                          DBUS_SESSION_BUS_ADDRESS="disabled:", DBUS_SYSTEM_BUS_ADDRESS="disabled:"))
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertIn("CHECKPOINT_PASS", result.stdout)

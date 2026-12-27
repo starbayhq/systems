@@ -27,6 +27,7 @@ Local.CheckpointTimer {
         backend.transportMedium = NetworkInformation.TransportMedium.Unknown
         saves = 0
         now = at
+        plan(now) // Start each scenario with a fresh calendar.
         enabled = true
     }
     function step(at) {
@@ -65,19 +66,50 @@ Local.CheckpointTimer {
         step(expected)
         check(saves === 3, "preserve original deadline")
     }
+    function reenable(at) {
+        enabled = false
+        now = at
+        enabled = true
+    }
+    function disabled() {
+        start(noon)
+        for (let i = 0; i < 10; ++i) reenable(now + 100)
+        check(!saves && interval === 30000 && dueAt === noon + 300000, "ordinary toggles stay quiet")
+
+        start(midnight - 10000)
+        step(expected)
+        reenable(midnight + 251)
+        check(saves === 1 && expected === now + 1, "overdue post-midnight reading")
+        reenable(now + 10)
+        step(expected)
+        check(saves === 2 && interval === 30000, "catch up once after repeated toggles")
+        reenable(now + 10)
+        check(saves === 2 && interval === 30000, "already covered midnight")
+
+        start(midnight - 3600000)
+        reenable(midnight + 500)
+        check(expected === now + 1, "disabled across both midnight readings")
+        step(expected)
+        check(saves === 1 && interval === 30000, "one reading covers the missed boundary")
+
+        start(midnight - 3600000)
+        step(midnight + 100)
+        reenable(midnight + 150)
+        check(saves === 1 && interval === 30000, "wake already sampled the new day")
+    }
     function calendar() {
         start(midnight - 10000)
         step(expected)
         check(saves === 1 && now === midnight - 1000 && dueAt === midnight + 250, "pre-midnight")
-        enabled = false
-        now = midnight + 100
-        enabled = true
+        reenable(midnight + 100)
         check(expected === midnight + 250 && interval === 150, "re-enable across midnight")
         step(expected)
         check(saves === 2 && interval === 30000 && dueAt === midnight + 300250, "post-midnight")
 
         start(midnight - 3600000)
         step(midnight - 500)
+        now += 350
+        backend.reachability = NetworkInformation.Reachability.Local
         check(saves === 1 && expected === midnight + 250, "midnight outranks wake retry")
         step(expected)
         check(saves === 2 && expected > midnight + 1500 && expected < midnight + 5000, "keep late reconnect")
@@ -108,34 +140,46 @@ Local.CheckpointTimer {
     }
     function links() {
         start(noon, true)
-        step(noon + 3600000)
+        const wake = noon + 3600000
+        step(wake)
         now += 50
         locked = false
         backend.reachability = NetworkInformation.Reachability.Local
         check(saves === 1 && !reconnect.running, "wake, unlock and link burst")
-        now += 2000
+        // Only the first adapter notifies. A second returns silently at +2s.
+        now = wake + 350
         backend.transportMedium = NetworkInformation.TransportMedium.WiFi
         backend.reachability = NetworkInformation.Reachability.Online
-        check(reconnect.running && reconnect.interval === 250, "debounce backend changes")
-        now += reconnect.interval
-        reconnect.triggered()
-        check(saves === 2 && !reconnect.running && interval === 30000, "backend replaces retry")
+        if (reconnect.running) {
+            now += reconnect.interval
+            reconnect.triggered()
+        }
+        check(saves === 1 && expected === wake + 3000, "early links share the wake retry")
+        step(expected)
+        check(saves === 2 && dueAt === wake + 300000 && interval === 30000, "one late follow-up")
         backend.reachability = NetworkInformation.Reachability.Disconnected
         backend.transportMedium = NetworkInformation.TransportMedium.Unknown
         check(!reconnect.running, "ignore disconnects")
         backend.reachability = NetworkInformation.Reachability.Online
         check(reconnect.running, "reachability alone")
-        locked = true
-        check(saves === 3 && !reconnect.running, "lock covers pending link")
-        locked = false
-        now += 1000
         backend.transportMedium = NetworkInformation.TransportMedium.Ethernet
+        check(reconnect.running && reconnect.interval === 250, "debounce backend changes")
+        now += reconnect.interval
+        reconnect.triggered()
+        check(saves === 3 && !reconnect.running && interval === 30000, "one reconnect save")
+        backend.transportMedium = NetworkInformation.TransportMedium.WiFi
         check(reconnect.running, "medium alone")
+        locked = true
+        check(saves === 4 && !reconnect.running, "lock covers pending link")
+        locked = false
         enabled = false
         step(now + 3000)
-        check(saves === 4 && !running && !reconnect.running, "cancel pending checks")
+        check(saves === 5 && !running && !reconnect.running, "cancel pending checks")
         enabled = true
         check(interval === 30000, "no stale retry on re-enable")
+        backend.transportMedium = NetworkInformation.TransportMedium.Ethernet
+        reenable(now + 50)
+        check(saves === 5 && !reconnect.running, "disable cancels a pending reconnect")
 
         start(noon)
         backend.transportMedium = NetworkInformation.TransportMedium.WiFi
@@ -147,6 +191,7 @@ Local.CheckpointTimer {
         idle()
         noBackend(false)
         noBackend(true)
+        disabled()
         calendar()
         links()
         if (!failed) console.log("CHECKPOINT_PASS")
