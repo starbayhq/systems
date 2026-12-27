@@ -33,12 +33,11 @@ Flickable {
         if (readings === 1) firstReading = lastReading
         if (followingWarning) positionWarning.restart()
     }
-    readonly property var started: {
+    function bootTime(boot, uptime) {
         // Prefer Linux's timestamp over the rounded uptime. The latter can
         // straddle a minute boundary as the interval between replies changes.
-        const boot = Number(dataNow?.profile?.find(pair => pair[0] === "Boot time")?.[1])
         if (boot > 0 && boot * 1000 <= Date.now()) return new Date(boot * 1000)
-        return Number.isFinite(session.uptime) ? new Date(Date.now() - session.uptime * 1000) : null
+        return Number.isFinite(uptime) ? new Date(Date.now() - uptime * 1000) : null
     }
     readonly property var profile: computerFacts()
     readonly property var findings: {
@@ -141,10 +140,11 @@ Flickable {
         const system = dataNow?.profile || []
         const field = key => system.find(pair => pair[0] === key)?.[1]
         add("systemOS", field("Distribution"))
+        const started = bootTime(Number(field("Boot time")), dataNow?.uptime ?? session.uptime)
         if (started)
             add("computer.boot", started.toLocaleString(Qt.locale(C.I18n.formatLocale), "d MMM yyyy, hh:mm"))
 
-        const meters = session.meters
+        const meters = dataNow?.meters ?? session.meters
         const ram = bytes => Units.memory(bytes).replace(" ", "\u00a0")
         add("Model", field("Model"))
         if (field("Motherboard") !== field("Model")) add("Motherboard", field("Motherboard"))

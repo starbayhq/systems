@@ -253,7 +253,9 @@ Item {
         meters = packet.meters
         const time = Date.now(), start = packet.at - 300
         if (packet.insights && inspecting) {
-            insights = packet.insights
+            // Publish the inventory, uptime and readings together so About
+            // can format the hardware table once for the complete sample.
+            insights = Object.assign({meters, uptime}, packet.insights)
             if (insights.constraints.length || incidents.length) {
                 const active = insights.constraints.map(c => Object.assign({}, c, {at:packet.at, time}))
                 incidents = active.concat(incidents.filter(old => old.at >= start && !active.some(
