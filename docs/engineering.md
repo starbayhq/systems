@@ -18,6 +18,8 @@
 
 [Volumes](../engine/volumes.py) measures local filesystems with `statvfs` and uses `f_bavail` for space available to the current user. Bind mounts and Btrfs subvolumes share a reading. Remote, automounted and FUSE paths are excluded from measurement. An unmounted or locked drive has no current filesystem reading. Sampling never opens a raw device or changes a mount.
 
+One background worker checks capacity. The live sampler waits up to 20 ms for the first result of a scan and can return the other readings while it finishes. A mount change invalidates the scan and its actions. A blocked filesystem call can still hold the worker until Linux returns. The worker checks for changes before starting further probes. Verified drive warnings survive a pending scan, and confirmed removals clear them.
+
 ### Drive controls
 
 Only the Storage page requests action metadata. Each choice identifies one eligible filesystem and binds the operation to the device sequence, partition boundaries, filesystem identity and mount snapshot. Direct ext2/3/4, XFS, F2FS, FAT, exFAT and NTFS data volumes are candidates. Unmount requires a single measured mount under `/run/media/<user>`, `/media` or `/mnt` without nested mounts. Home, system, startup, encrypted, stacked, shared and ambiguous volumes are excluded.
@@ -63,6 +65,8 @@ Storage and Insights check for new reports every two minutes. The in-memory cach
 Counters include local transfers. UDP and QUIC, short-lived connections, kernel traffic and other accounts are outside coverage. Up to 96 busy connections are matched to apps and the busiest eight apps are returned. Ambiguous owners are skipped. Cached ownership is rechecked on each active reading and refreshed at least every ten seconds during activity. A newly shared connection can be attributed to its previous owner until then. **Some app traffic couldn’t be measured** indicates a limit, missing access, changing counters or incomplete attribution.
 
 ## Network history
+
+Linux boottime advances during suspend. Comparing it with the monotonic clock lets the [sampler](../monitor.py) distinguish sleep from a sampling delay. If a live scan spans sleep or stalls for over 20 seconds, Systems takes a fresh snapshot and marks a gap. It sends a task signal at most once and never repeats a recording edit on a retry. A second interruption fails the request. [Network](../engine/network.py) also timestamps the adapter read itself. If that read spans midnight or a clock jump, the helper retries it once before updating the totals.
 
 [History](../engine/history.py) stores a private checkpoint in `$XDG_STATE_HOME/systems/network-history.json`, normally `~/.local/state/systems/network-history.json`. The file contains the latest per-interface counters, a boot identifier, timestamps, total bytes received and sent, and aggregate counts for up to 90 recorded days and 24 recorded months. Only the current user can read it. A single writer owns the checkpoint, and each save replaces the file atomically.
 
@@ -116,7 +120,7 @@ The NVIDIA app view queries the selected awake card on demand. Where available i
 
 QML lets the widget share Omarchy’s keyboard handling, theme and panel placement. Small JavaScript functions format readings. The helper runs in a separate Python process so that reading devices and grouping processes stay off the UI thread. The standard library handles procfs, sysfs, local filesystems and the optional NVIDIA driver interface without a package installer.
 
-Only the visible page of tasks crosses the pipe, along with details for the selection. Within a filtered sample the helper remembers which window owns each process and defers formatting collapsed children until they are needed. A fresh sample or a change to the window list, scope, search, grouping, expansion or sort invalidates the ordered listing. The selected process must still be visible to become actionable.
+Only the visible page of tasks crosses the pipe, along with details for the selection. The helper groups a sample once per mode, window list and scope. Search, expansion and sorting reuse those groups. It formats rows on demand and retains up to two pages and two sets of process relationships. A fresh sample drops those caches. The selected process must still be visible to become actionable.
 
 The list follows the selected process by PID and start time. A process that moves can supply a destination page or a matching collapsed group. Scrolling or sorting stops automatic following until the next explicit selection. The session remembers that choice when Tasks is reopened. Sorting starts on page one and preserves the selection and expanded group.
 
@@ -147,6 +151,8 @@ omarchy plugin validate .
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 40 -- /usr/bin/python3 -IBS tests/check_ui.py
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 40 -- /usr/bin/python3 -IBS tests/check_ui.py --curve
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 40 -- /usr/bin/python3 -IBS tests/check_window.py
+../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 40 -- /usr/bin/python3 -IBS tests/check_insights.py
+../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 30 -- /usr/bin/python3 -IBS tools/benchmark_panel.py --check
 ```
 
 The graphical tests use disposable headless sessions. The panel test sends pointer events during a refresh, uses synthetic processes and guards against sending signals. The curve test renders the bar icon at 100%, 125%, 160% and 200% with Mesa OpenGL and checks the edges for intermediate shades.
@@ -168,7 +174,7 @@ The optional [stability check](../tests/check_stability.py) runs the packaged ba
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 750 -- /usr/bin/python3 -IBS tests/check_stability.py --cycles 12 --step-ms 1000
 ```
 
-Process termination and physical sleep transitions still need separate testing. The current interface is in English.
+Add `--hold-seconds 900` to keep both task lists open for 15 minutes before cycling. Increase the GUI runner deadline by at least the same amount and allow for timer drift. The report includes combined memory for simultaneous samples and reconciles day and month totals with the running counter. Process termination and physical sleep transitions need separate testing.
 
 ## Screenshot tour
 
