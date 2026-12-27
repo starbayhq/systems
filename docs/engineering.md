@@ -143,7 +143,16 @@ omarchy plugin validate .
 
 The graphical tests use disposable headless sessions. The panel test sends pointer events during a refresh, uses synthetic processes and guards against sending signals. The curve test renders the bar icon at 100%, 125%, 160% and 200% with Mesa OpenGL and checks the edges for intermediate shades.
 
-The desktop test launches the packaged app twice, checks that a single window remains, resizes it, switches workspaces, navigates with the keyboard and quits. It checks that hidden Tasks stops scanning, starts fresh on return and respects a manual pause. It checks [rapid navigation](../tests/TaskNavigation.qml) as tasks move between pages and groups, services change leaders and startup entries move. The [sort and search checks](../tests/TaskQueries.qml) use the real helper with synthetic processes. Real Hyprland window activation, process termination and hardware sleep transitions still need separate testing. The current interface is in English.
+The desktop test launches the packaged app twice, checks that a single window remains, resizes it, switches workspaces, navigates with the keyboard and quits. It checks that hidden Tasks stops scanning, starts fresh on return and respects a manual pause. It checks [rapid navigation](../tests/TaskNavigation.qml) as tasks move between pages and groups, services change leaders and startup entries move. The [sort and search checks](../tests/TaskQueries.qml) use the real helper with synthetic processes.
+
+The optional [native Hyprland test](../tests/check_hyprland.py) runs a separate compositor and two virtual outputs in Bubblewrap. It needs a Mesa PCI render node, the wlroots 0.20 development files, a C compiler, pkg-config, gtk-launch and wtype. The [headless host](../tests/hyprland_host.c) counts text edges in each primary frame to catch unexpected blank frames. It saves no images. The test moves a tiled and floating window between workspaces, checks off-screen polling and verifies that launching Systems again refocuses the same window on the second display.
+
+```sh
+../deck/tools/run-limited.sh --capacity --high 768M --max 1G --swap 0
+../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 48 -- /usr/bin/python3 -IBS tests/check_hyprland.py
+```
+
+Process termination and physical sleep transitions still need separate testing. The current interface is in English.
 
 ## Screenshot tour
 
