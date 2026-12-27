@@ -61,7 +61,13 @@ def _valid(pair):
     return isinstance(pair, (tuple, list)) and len(pair) == 2 and all(map(_counter, pair))
 
 
-def _changes(previous, current):
+def _credits(state, counts):
+    # Checkpoints written before reset reconciliation carry no corrections.
+    pair = state.get("recovered")
+    return tuple(pair) if _valid(pair) and all(a <= b for a, b in zip(pair, counts)) else (0, 0)
+
+
+def _changes(previous, current, *, resets=None):
     """Count only comparable counters, flagging gaps in either direction."""
     delta = [0, 0]
     gap = previous.keys() != current.keys()
@@ -70,6 +76,8 @@ def _changes(previous, current):
             change = value - previous[name][i]
             if change < 0:
                 gap = True
+                if resets is not None:
+                    resets[i] = True
             else:
                 delta[i] += change
     return delta, gap
@@ -83,21 +91,74 @@ class Observations:
 
     def reset(self):
         self._source = self._baseline = None
+        self._published = None
+        self._unconfirmed = None
+        self.recovery = None
         self._points = []
         self._first = False
 
-    def after(self, source, stamp):
-        # A writer's last flush can arrive late. Discard only observations
-        # it already covers, or all of them if the source changed.
+    def _reconcile(self, state, counts, day, credits):
+        # Two samples on opposite sides of a reset can look like ordinary
+        # growth to a slower writer. Compare both paths over *the same*
+        # interval before dropping the reader's intermediate observations.
+        previous, initial, start, credited = self._published
+        stamp, links = state["last"], state["links"]
+        continuous, read_start = state.get("continuousSince"), state.get("readStart")
+        direct, gap = _changes(previous, links)
+        written = [counts[i] - initial[i] for i in (0, 1)]
+        # Another reader may have published the same correction. Ordinary
+        # traffic, including bytes before a later reset, cannot retire it.
+        if self.recovery and credits != credited:
+            first, last, old = self.recovery
+            left = [max(0, old[i] - max(0, credits[i] - credited[i])) for i in (0, 1)]
+            self.recovery = (first, last, left) if any(left) or not any(old) else None
+        # Only a continuous writer interval can be subdivided this way.
+        # A break could put a different adapter under the same name. The
+        # final reads can also finish in the opposite order to their starts.
+        if (gap or written != direct or not _time(continuous) or continuous > self._baseline
+                or not _time(read_start) or not self._baseline <= read_start <= stamp
+                or (self._unconfirmed is not None and self._unconfirmed > self._baseline)):
+            return
+        covered = [point[1] for point in self._points if point[0] <= read_start]
+        if not covered:
+            return
+        measured = [0, 0]
+        reset = [False, False]
+        for point in (*covered, links):
+            delta, _ = _changes(previous, point, resets=reset)
+            measured[0] += delta[0]
+            measured[1] += delta[1]
+            previous = point
+        if any(reset):
+            first, _, old = self.recovery or (start, day, (0, 0))
+            extra = [old[i] + (max(0, measured[i] - written[i]) if reset[i] else 0) for i in (0, 1)]
+            self.recovery = first, day, extra
+
+    def matches(self, counts):
+        return not self._published or self._published[1] == tuple(counts)
+
+    def after(self, source, state, counts, day=None):
+        # Discard all unpublished evidence on a different login, boot or
+        # recording generation. Only replay non-overlapping later readings.
+        stamp = state["last"]
+        credits = _credits(state, counts)
         if self._baseline is not None and (self._source != source or stamp < self._baseline):
             self.reset()
+        if self._published and (stamp > self._baseline or not self.matches(counts)):
+            self._reconcile(state, counts, day, credits)
         self._source, self._baseline = source, stamp
+        self._published = state["links"], tuple(counts), day, credits
         self._points = [point for point in self._points if point[0] > stamp and point[3] >= stamp]
         if len(self._points) == 1:
             self._first = True
         return self._points
 
-    def remember(self, stamp, links, gap, read_start, day=None):
+    def remember(self, stamp, links, gap, read_start, day=None, *, confirmed=True):
+        # If the file could not be read, the next writer checkpoint may
+        # predate this observation. Keep it for the tail but never use it
+        # to revise a newer, confirmed checkpoint.
+        if not confirmed:
+            self._unconfirmed = stamp
         # Within a continuous run the endpoints give the exact same delta.
         # Keep both sides of date changes and counter resets.
         points = self._points
@@ -117,6 +178,8 @@ class Observations:
 class Traffic:
     def __init__(self, persist=False, path=None, *, follow=False):
         self._started = self._last = self._saved = None
+        self._continuous = self._read_start = None
+        self._credited = (0, 0)
         self._bytes = [0, 0]
         self._previous = {}
         self._observed = Observations()
@@ -144,15 +207,27 @@ class Traffic:
                     and _time(last) and (last <= now or handoff)
                     and _valid(counts) and isinstance(previous, dict)
                     and all(_valid(pair) for pair in previous.values())):
-                # If the writer remained paused, the reader may have the
-                # only evidence of a disconnect. Keep it through handoff
-                # only when the last published baseline is unchanged.
-                if last == self._saved and started == self._started:
+                # Reuse the projection if no new checkpoint arrived.
+                if last == self._saved and started == self._started and self._observed.matches(counts):
+                    if self._file.writable() and self._observed.recovery:
+                        self._saved = None
                     return True
                 self._started, self._last, self._saved = started, last, last
                 self._bytes, self._previous = counts, previous
-                for stamp, links, _, _ in self._observed.after(started, last):
-                    self._advance(links, stamp)
+                since = state.get("continuousSince")
+                self._continuous = since if _time(since) and since <= last else last
+                self._read_start = state.get("readStart")
+                self._credited = _credits(state, counts)
+                tail = self._observed.after(started, state, counts)
+                if self._observed.recovery:
+                    extra = self._observed.recovery[2]
+                    self._bytes = [n + add for n, add in zip(counts, extra)]
+                    self._credited = tuple(n + add for n, add in zip(self._credited, extra))
+                    self._continuous = last
+                    if any(extra) and self._file.writable():
+                        self._saved = None
+                for stamp, links, _, read_start in tail:
+                    self._advance(links, stamp, read_start)
                 return True
         except OSError:
             # Do not overwrite an unread checkpoint with a projection.
@@ -163,18 +238,26 @@ class Traffic:
             pass
         return False
 
-    def _advance(self, current, now):
+    def _advance(self, current, now, read_start):
         delta, gap = _changes(self._previous, current)
+        if gap or self._continuous is None:
+            self._continuous = now
         self._bytes[0] += delta[0]
         self._bytes[1] += delta[1]
-        self._last, self._previous = now, current
+        self._last, self._previous, self._read_start = now, current, read_start
         return gap
+
+    def _checkpoint(self):
+        state = dict(started=self._started, last=self._last, bytes=self._bytes, links=self._previous,
+                     continuousSince=self._continuous, readStart=self._read_start)
+        if any(self._credited):
+            state["recovered"] = self._credited
+        return state
 
     def _flush(self):
         if self._file is None or not self._file.writable() or self._started is None or self._last == self._saved:
             return
-        state = dict(started=self._started, last=self._last, bytes=self._bytes, links=self._previous)
-        data = json.dumps(state, separators=(",", ":")).encode()
+        data = json.dumps(self._checkpoint(), separators=(",", ":")).encode()
         try:
             # Readers share the locked inode. Cover any old tail with JSON
             # whitespace in the same write so a reader between write and
@@ -221,11 +304,11 @@ class Traffic:
                 current = {name: tuple(pair) for name, pair in totals.items() if _valid(pair)}
                 if current and self._started is None:
                     self._started = wall
-                gap = self._advance(current, now)
+                gap = self._advance(current, now, read_start)
                 # A temporary open or read error does not invalidate the
                 # adapter counters. Keep them for the next successful read.
                 if self._following():
-                    self._observed.remember(now, current, gap, read_start)
+                    self._observed.remember(now, current, gap, read_start, confirmed=self._file is not None)
                 elif following and self._file is not None:
                     self._observed.reset()
                 # A restart cannot reconstruct a reset from the older baseline.
@@ -245,8 +328,9 @@ class Traffic:
             self._flush()
             if self._started is not None and self._saved is None:
                 return  # Keep the only copy until the next save attempt.
+            self._observed.reset()
             if self._saved is not None:
-                self._observed.after(self._started, self._saved)
+                self._observed.after(self._started, self._checkpoint(), self._bytes)
             self._file.close()
             self._file = None
             self._retry_reader = True

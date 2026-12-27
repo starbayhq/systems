@@ -8,7 +8,7 @@ from pathlib import Path
 import stat
 
 from .recording import finish_resume, read_setting, replace_private, write_setting
-from .traffic import Observations, _changes, _time, _valid
+from .traffic import Observations, _changes, _credits, _time, _valid
 
 _LIMIT = 131072
 _DAYS, _MONTHS = 90, 24
@@ -184,7 +184,26 @@ def _mark(data, period, gap, unassigned=None):
         _add(note.setdefault("unassigned", [0, 0]), unassigned)
 
 
-def _advance(data, links, boot, now, wall, day, session, generation):
+def _recover(data, first, last, extra):
+    """Preserve a reader's evidence of a reset missed between two saves."""
+    if any(extra):
+        data["recovered"] = [n + add for n, add in zip(_credits(data, data["total"]), extra)]
+    _add(data["total"], extra)
+    _mark(data, "total", True)
+    data["partial"] = True
+    data["continuousSince"] = data["last"]
+    for field, length in (("days", 10), ("months", 7)):
+        start, end = first[:length], last[:length]
+        rows = data[field]
+        if start == end and start in rows:
+            _add(rows[start], extra)
+        # Never guess which side of midnight the additional bytes belong to.
+        uncertain = extra if start != end and any(extra) else None
+        for key in {start, end} & rows.keys():
+            _mark(data, key, True, uncertain)
+
+
+def _advance(data, links, boot, now, wall, day, session, generation, read_start):
     month = day[:7]
     delta = [0, 0]
     existing = data is not None
@@ -206,7 +225,9 @@ def _advance(data, links, boot, now, wall, day, session, generation):
     else:
         delta, gap = _changes(data["links"], links)
 
-    data.update(boot=boot, last=now, links=links)
+    if gap or not _time(data.get("continuousSince")):
+        data["continuousSince"] = now
+    data.update(boot=boot, last=now, links=links, readStart=read_start)
     if generation is not None:
         data["generation"] = generation
     gaps = data["gaps"]
@@ -372,7 +393,8 @@ class History:
             if self._data and self._data["boot"] == boot and read_start < self._data["last"]:
                 gap = False
             else:
-                self._data, gap = _advance(self._data, links, self.boot, now, wall, day, session, generation)
+                self._data, gap = _advance(self._data, links, self.boot, now, wall, day, session, generation,
+                                           read_start)
             if resume and generation == self._data.get("generation"):
                 self._flush(durable=True)
                 finish_resume(self._directory, generation)
@@ -397,7 +419,7 @@ class History:
                 # baseline. Publish the gap only if consent is unchanged.
                 last = self._projection[1]
                 if not totals and last["links"] and now > last["last"] and read_start >= last["last"]:
-                    _advance(last, {}, self.boot, now, None, last["day"], None, last.get("generation"))
+                    _advance(last, {}, self.boot, now, None, last["day"], None, last.get("generation"), read_start)
                     self._observations.remember(now, {}, True, read_start, last["day"])
             elif self._data is None or self.recording is None:
                 self.close()
@@ -425,10 +447,17 @@ class History:
         # A paused writer can leave the same file in place indefinitely.
         # Carry the complete running totals forward. Only a newly published
         # baseline needs the bounded list of later observations.
-        if self._projection and self._projection[0] == baseline:
+        if (self._projection and self._projection[0] == baseline
+                and self._observations.matches(saved["total"])):
+            if self._observations.recovery:
+                self._saved = None
             return self._projection[1]
-        for stamp, links, day, _ in self._observations.after(*baseline):
-            _advance(saved, links, self.boot, stamp, None, day, None, generation)
+        tail = self._observations.after(source, saved, saved["total"], saved["day"])
+        if self._observations.recovery:
+            _recover(saved, *self._observations.recovery)
+            self._saved = None
+        for stamp, links, day, read_start in tail:
+            _advance(saved, links, self.boot, stamp, None, day, None, generation, read_start)
         self._projection = baseline, saved
         return saved
 
@@ -449,7 +478,7 @@ class History:
                 links = {name: list(pair) for name, pair in totals.items() if _valid(pair)}
                 saved = self._replay(saved, generation)
                 if now > saved["last"] and read_start >= saved["last"]:
-                    _, gap = _advance(saved, links, self.boot, now, wall, day, None, generation)
+                    _, gap = _advance(saved, links, self.boot, now, wall, day, None, generation, read_start)
                     self._observations.remember(now, links, gap, read_start, day)
         else:
             self._clear_preview()

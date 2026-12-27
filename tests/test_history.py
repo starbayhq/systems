@@ -618,6 +618,148 @@ class HistoryTests(unittest.TestCase):
             self.assertFalse(reader.read_only)
         self.assertEqual(json.loads(self.path.read_bytes())["total"], [110, 55])
 
+    def test_recovered_reset_survives_later_publications_and_reader_exit(self):
+        login = self.path.with_name("login")
+        with (self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader,
+              closing(Traffic(True, login)) as first, closing(Traffic(True, login, follow=True)) as second):
+            def read(history, traffic, stamp, count):
+                links = {"a": (count, 100 + stamp)}
+                session = traffic.sample(links, stamp, checkpoint=True)
+                report = history.sample(links, stamp, NOON + stamp)
+                self.assertEqual(report["total"], [session["download"], session["upload"]])
+                return report
+
+            read(writer, first, 1, 100)
+            read(reader, second, 2, 150)
+            read(reader, second, 3, 120)
+            for stamp, count in ((4, 125), (6, 140)):
+                read(writer, first, stamp, count)
+                writer._flush()
+                preview = read(reader, second, stamp + 1, count + 5)
+                self.assertTrue(reader.read_only)
+                self.assertEqual(preview["today"], [count - 65, stamp])
+                self.assertTrue(preview["gapTotal"])
+            writer.close()
+            first.close()
+            # No further sample. The last reader must commit its own tail.
+        self.assertEqual(json.loads(self.path.read_bytes())["total"], [75, 6])
+        self.assertEqual(json.loads(login.read_bytes())["bytes"], [75, 6])
+
+    def test_reset_reconciliation_never_bridges_another_adapters_disconnect(self):
+        login = self.path.with_name("login")
+        with (self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader,
+              closing(Traffic(True, login)) as first, closing(Traffic(True, login, follow=True)) as second):
+            start = {"a": (100, 0), "b": (100, 0)}
+            peak = {"a": (110, 0), "b": (150, 0)}
+            fresh = {"a": (145, 0), "b": (90, 0)}
+            for stamp, links in enumerate((start, peak, peak, {}, fresh), 1):
+                history, traffic = (reader, second) if stamp == 3 else (writer, first)
+                history.sample(links, stamp, NOON + stamp)
+                traffic.sample(links, stamp)
+            writer.close()
+            first.close()
+            # b fell, but a's extra 35 arrived on a new interface.
+            self.assertEqual(reader.sample(fresh, 6, NOON + 6)["total"], [60, 0])
+            self.assertEqual(second.sample(fresh, 6)["download"], 60)
+
+    def test_reader_reset_across_month_does_not_guess_the_date(self):
+        midnight = datetime(2025, 2, 1).timestamp()
+        with self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader:
+            writer.sample({"a": (100, 0)}, 1, midnight - 2)
+            reader.sample({"a": (150, 0)}, 2, midnight - 1)
+            reader.sample({"a": (120, 0)}, 3, midnight)
+            writer.sample({"a": (120, 0)}, 4, midnight + 1)
+            writer.close()
+            report = reader.sample({"a": (125, 0)}, 5, midnight + 2)
+            self.assertEqual(report["total"], [55, 0])
+            self.assertEqual(report["month"], [5, 0])
+            self.assertTrue(report["gapTotal"])
+            for key in ("days", "months"):
+                self.assertEqual([r["unassigned"] for r in report[key]], [[50, 0], [50, 0]])
+
+    def test_two_readers_cannot_publish_the_same_correction_twice(self):
+        login = self.path.with_name("login")
+        views = [(self.enterContext(closing(History(self.path, "boot-a", follow=True))),
+                  self.enterContext(closing(Traffic(True, login, follow=True)))) for _ in range(3)]
+
+        def read(index, stamp, count, checkpoint=False):
+            history, traffic = views[index]
+            links = {"a": (count, 0)}
+            session = traffic.sample(links, stamp, checkpoint=checkpoint)
+            report = history.sample(links, stamp, NOON + stamp, checkpoint=checkpoint)
+            if report:
+                self.assertEqual(report["total"][0], session["download"])
+                return session["download"]
+
+        read(0, 1, 100)
+        read(1, 2, 135)
+        read(2, 3, 150)
+        read(1, 4, 120)
+        read(2, 5, 120)
+        read(0, 6, 120, checkpoint=True)
+        self.assertEqual(read(1, 7, 120), 35)
+        self.assertEqual(read(2, 8, 120), 50)
+        for current in views[0]:
+            current.close()
+        self.assertEqual(read(1, 9, 125), 40)
+        with patch("engine.traffic._state_file", side_effect=OSError):
+            views[2][1].sample({"a": (125, 0)}, 9.25)
+        for current in views[1]:
+            current.close()
+        # The second reader can supply the missing 15, not the whole 50.
+        self.assertEqual(read(2, 10, 130), 60)
+
+    def test_faster_reader_overlapping_writer_cannot_invent_a_reset(self):
+        login = self.path.with_name("login")
+        with (self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader,
+              closing(Traffic(True, login)) as first, closing(Traffic(True, login, follow=True)) as second):
+            # Writer captures 110 first, but its read finishes last.
+            for h, t, start, end, count in ((writer, first, 1, 1, 100), (reader, second, 3, 3.001, 120),
+                                          (writer, first, 2.999, 3.002, 110)):
+                h.sample({"a": (count, 0)}, end, NOON + end, read_start=start)
+                t.sample({"a": (count, 0)}, end, read_start=start)
+            writer.close()
+            first.close()
+            result = reader.sample({"a": (125, 0)}, 4, NOON + 4)
+            self.assertEqual(result["total"], [25, 0])
+            self.assertFalse(result["partialTotal"])
+            self.assertEqual(second.sample({"a": (125, 0)}, 4)["download"], 25)
+
+    def test_later_traffic_before_a_second_reset_is_not_an_earlier_correction(self):
+        login = self.path.with_name("login")
+        with (self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader,
+              closing(Traffic(True, login)) as first, closing(Traffic(True, login, follow=True)) as second):
+            # The reader saw the first 50. Only the writer saw the next 55.
+            for stamp, count in enumerate((100, 150, 120, 120, 120, 175, 100), 1):
+                h, t = (reader, second) if stamp in (2, 3, 5) else (writer, first)
+                h.sample({"a": (count, 0)}, stamp, NOON + stamp, checkpoint=h is writer)
+                t.sample({"a": (count, 0)}, stamp, checkpoint=t is first)
+            writer.close()
+            first.close()
+            self.assertEqual(reader.sample({"a": (105, 0)}, 8, NOON + 8)["total"], [110, 0])
+            self.assertEqual(second.sample({"a": (105, 0)}, 8)["download"], 110)
+
+    def test_unpublished_disconnect_prevents_cross_adapter_repair(self):
+        login = self.path.with_name("login")
+        with (self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader,
+              closing(Traffic(True, login)) as first, closing(Traffic(True, login, follow=True)) as second):
+            start = {"a": (100, 0), "b": (100, 0)}
+            fresh = {"a": (5000, 0), "b": (90, 0)}
+            writer.sample(start, 1, NOON)
+            first.sample(start, 1)
+            # The disconnect is captured first but reaches the writer after
+            # the reader has compared the new devices to the old checkpoint.
+            reader.sample(fresh, 3, NOON + 3)
+            second.sample(fresh, 3)
+            writer.sample({}, 2, NOON + 2)
+            first.sample({}, 2)
+            writer.sample(fresh, 4, NOON + 4)
+            first.sample(fresh, 4)
+            writer.close()
+            first.close()
+            self.assertEqual(reader.sample(fresh, 5, NOON + 5)["total"], [0, 0])
+            self.assertEqual(second.sample(fresh, 5)["download"], 0)
+
     def test_reader_reopens_a_checkpoint_replaced_between_open_and_stat(self):
         with self.history() as owner, closing(History(self.path, "boot-a", follow=True)) as reader:
             owner.sample({"a": (10, 20)}, 1, NOON)

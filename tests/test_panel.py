@@ -519,6 +519,63 @@ print(" ".join(sorted(sys.modules)))
                 self.assertEqual(login["bytes"], [50, 0])
                 self.assertEqual(json.loads(reader.history.path.read_bytes())["total"], [50, 0])
 
+    def panels_after_counter_reset(self, writer_saw_reset=False):
+        self.private_network()
+        owner, reader = self.persistent_panel(), self.persistent_panel()
+        network = monitor.Network()
+        reader.devices = Mock(network=network)
+        reader.devices.read.side_effect = lambda now, **kw: [dict(kind="network", **network.sample())]
+        clocks = self.enterContext(patch.object(monitor, "_clocks", return_value=(10, 10)))
+        self.counters(100)
+        owner.reply(dict(seq=1))
+        self.counters(150)
+        reader.reply(dict(seq=1))
+        if writer_saw_reset:
+            self.counters(160)
+            owner.reply(dict(seq=2))
+
+        clocks.return_value = (12, 3612)
+        self.counters(120)
+        preview = reader.reply(dict(seq=2))["meters"][0]
+        self.assertTrue(preview["historyReadOnly"])
+        if not writer_saw_reset:
+            self.assertEqual(preview["session"]["download"], 50)
+            self.assertEqual(preview["history"]["total"], [50, 0])
+            self.assertTrue(preview["history"]["partialTotal"])
+        current = owner.reply(dict(seq=3))["meters"][0]
+        return owner, reader, current["recordingRevision"]
+
+    def test_reader_reset_survives_writer_handoff_once(self):
+        for writer_saw_reset in (False, True):
+            with self.subTest(writer_saw_reset=writer_saw_reset):
+                owner, reader, _ = self.panels_after_counter_reset(writer_saw_reset)
+                owner.reply(dict(seq=4, op="suspend"))
+                adopted = reader.reply(dict(seq=3))["meters"][0]
+                self.assertFalse(adopted["historyReadOnly"])
+                reader.close()
+                owner.close()
+                self.counters(125)
+                reopened = self.persistent_panel().reply(dict(seq=1))["meters"][0]
+                expected = 60 if writer_saw_reset else 50
+                for meter, count in ((adopted, expected), (reopened, expected + 5)):
+                    with self.subTest(expected=count):
+                        history = meter["history"]
+                        self.assertEqual((meter["session"]["download"], history["total"], history["partialTotal"]),
+                                         (count, [count, 0], True))
+
+    def test_handoff_after_recording_resumes_ignores_old_reader_totals(self):
+        owner, reader, revision = self.panels_after_counter_reset()
+        stopped = owner.reply(dict(seq=4, detail="network", recordHistory=False, recordingRevision=revision))
+        self.counters(140)
+        owner.reply(dict(seq=5, detail="network", recordHistory=True,
+                         recordingRevision=stopped["meters"][0]["recordingRevision"]))
+        owner.reply(dict(seq=6, op="suspend"))
+        self.counters(145)
+        adopted = reader.reply(dict(seq=3))["meters"][0]
+        self.assertTrue(adopted["recording"])
+        # Only the 20 saved before stopping and 5 since resuming belong here.
+        self.assertEqual(adopted["history"]["total"], [25, 0])
+
     def test_delayed_enable_cannot_override_a_newer_stop_from_the_other_view(self):
         root = self.private_network()
         self.counters(100)
