@@ -98,6 +98,7 @@ Item {
 
     signal dismiss()
     signal deferredNotice(string key)
+    signal settingFailed()
     // Fired only after the returned snapshot has replaced the previous one.
     // A confirmation can now recheck its exact target before sending a request.
     signal replyProcessed(string effect)
@@ -167,10 +168,11 @@ Item {
     function announce(key) {
         // Keep the outgoing panel frozen. Only a recording error belongs
         // to the next session, never a task result or a reading.
-        if (draining) {
-            if (["traffic.settingFailed", "trends.failed", "trends.changed"].includes(key)) deferredNotice(key)
-            return
+        if (["traffic.settingFailed", "trends.failed", "trends.changed"].includes(key)) {
+            if (draining) deferredNotice(key)
+            else settingFailed()
         }
+        if (draining) return
         notice = key
         clearNotice.restart()
     }

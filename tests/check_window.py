@@ -2,12 +2,14 @@
 
 Sway can test duplicate prevention. Refocusing across workspaces is Hyprland-specific.
 """
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -55,6 +57,59 @@ PROBE = """
                 schedule.due()
             }
         }
+"""
+
+# Issue the change and close in the same event so the helper cannot reply
+# between them. Exercise both the in-app button and Qt's native close event.
+CLOSE_PROBE = """
+    function control(name, item = desk) {
+        if (!item.visible) return null
+        if (item.objectName === name) return item
+        for (const child of item.children) {
+            const found = control(name, child)
+            if (found) return found
+        }
+        return null
+    }
+    Shortcut {
+        sequence: "Ctrl+N"
+        onActivated: {
+            desk.inspect("network")
+            desk.session.dispatch("tick")
+            desk.session.saveHistory(false)
+            if (desk.session.historyChange?.ticket !== 0) return
+            desk.session.historyChange.recordingRevision = "stale"
+            desk.dismiss()
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+H"
+        onActivated: {
+            desk.inspect("memory")
+            desk.session.trendSpan = 3600
+            desk.session.setTrends({recordTrends:true})
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+D"
+        onActivated: {
+            window.control("trend-save")?.activate()
+            if (desk.session.trendChange) desk.Window.window.close()
+        }
+    }
+    Connections {
+        target: desk.session
+        function onReplyProcessed() {
+            const s = desk.session
+            if (!desk.enabled || !s.ready || s.waiting) return
+            if (s.page === "overview" && s.meters.some(m => m.kind === "network" && m.recording && !m.historyReadOnly))
+                console.log("NETWORK_READY")
+            if (s.notice && window.control("status-notice")?.text === words.t(s.notice))
+                console.log("HISTORY_NOTICE", s.notice)
+            const save = s.trendSpan && window.control("trend-save")
+            if (save?.enabled && save.checked && !save.busy) console.log("HISTORY_READY")
+        }
+    }
 """
 
 
@@ -117,6 +172,41 @@ def check(folder, log):
         # arrives and process its release before the keyboard disconnects.
         modifiers = [] if key == "Escape" else ["-M", "ctrl"]
         run("wtype", "-s", "120", *modifiers, "-k", key, "-s", "80")
+
+    def check_history_close():
+        entry = monitor.with_name("shell.qml")
+        entry.write_text(entry.read_text().replace("id: window", "id: window\n" + CLOSE_PROBE))
+        events = Path(log.name)
+        offset = events.stat().st_size
+        run("gtk-launch", APP_ID)
+        original = wait_for(lambda: current("Systems"), "Could not open the history test window.")
+
+        def expect(message):
+            wait_for(lambda: message in events.read_bytes()[offset:], f"Missing {message!r} after history change.")
+            same = current("Systems")
+            if not same or (same["id"], same["pid"]) != (original["id"], original["pid"]):
+                raise SystemExit("A failed history change closed or replaced the window.")
+
+        expect(b"NETWORK_READY")
+        keypress("n")
+        expect(b"HISTORY_NOTICE traffic.settingFailed")
+        keypress("h")
+        expect(b"HISTORY_READY")
+        with closing(sqlite3.connect(history.parent / "trends/history.sqlite3")) as db:
+            db.execute("BEGIN IMMEDIATE")
+            offset = events.stat().st_size
+            keypress("d")
+            expect(b"HISTORY_NOTICE trends.failed")
+            if db.execute("SELECT enabled FROM settings").fetchone() != (1,):
+                raise SystemExit("Blocked recording change did not preserve the previous setting.")
+            offset = events.stat().st_size
+            db.rollback()
+            expect(b"HISTORY_READY")
+            keypress("d")
+            wait_for(lambda: not windows() and not Path(f"/proc/{original['pid']}").exists(),
+                     "Successful history change did not finish closing the window.")
+            if db.execute("SELECT enabled FROM settings").fetchone() != (0,):
+                raise SystemExit("Retry did not stop resource history.")
 
     def check_exposure(scans):
         private_runtime()
@@ -257,6 +347,7 @@ if sys.argv[1] == "--baseline" and not (data / "stalled").exists():
             check_exposure(scans)
     keypress("q")
     wait_for(lambda: not windows() and not Path(f"/proc/{first['pid']}").exists(), "Ctrl+Q did not exit.")
+    check_history_close()
 
     # Give Qt a keyboard seat on this private display. The test injects
     # events into its own window while rearranging synthetic process rows.
@@ -289,4 +380,4 @@ if __name__ == "__main__":
             print(log.read_text(errors="replace")[-3000:], file=sys.stderr)
             raise
         print("Desktop launch, single instance, narrow layout, idle retirement, checkpoint, "
-              "resume, pause, navigation and exit passed.")
+              "resume, pause, navigation, recording failure, retry and exit passed.")

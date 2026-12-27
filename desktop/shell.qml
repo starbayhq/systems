@@ -16,21 +16,43 @@ ShellRoot {
         minimumSize: Qt.size(C.Style.space(440), C.Style.space(380))
         color: C.Color.menu.background
         visible: true
+        readonly property bool saving: !!desk.session.historyChange || !!desk.session.trendChange
+        property bool quitPending: false
         function quit() {
+            // Keep the live session and its window until the writer confirms
+            // the change. A rejection can then use the usual notice and controls.
+            if (saving) {
+                quitPending = true
+                return
+            }
             desk.session.retire()
-            if (desk.session.draining) visible = false
-            else Qt.quit()
+            Qt.quit()
+        }
+        // A queued change can be rejected just after its ticket is cleared.
+        onSavingChanged: if (!saving && quitPending) Qt.callLater(() => {
+            if (window.quitPending) window.quit()
+        })
+        Connections {
+            target: desk.Window.window
+            function onClosing(event) {
+                if (window.saving) {
+                    event.accepted = false
+                    window.quit()
+                }
+            }
         }
         onClosed: quit()
-        Shortcut { sequence: "Ctrl+Q"; onActivated: window.quit() }
+        Shortcut { sequence: "Ctrl+Q"; autoRepeat: false; onActivated: window.quit() }
         Local.WindowExposure { session: desk.session }
         Local.Desk {
             id: desk
             standalone: true
+            enabled: !window.quitPending
             anchors.fill: parent
             strings: words
             onDismiss: window.quit()
-            session.onDrainingChanged: if (!session.draining) Qt.quit()
+            session.onSettingFailed: window.quitPending = false
+            session.onFailedChanged: if (session.failed) window.quitPending = false
         }
     }
 }
