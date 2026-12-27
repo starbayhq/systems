@@ -4,6 +4,7 @@ import QtTest as Testing
 import Quickshell
 import qs.Commons as C
 import "plugin/ui" as Local
+import "plugin/ui/Units.js" as Units
 
 ShellRoot {
     id: test
@@ -79,6 +80,25 @@ ShellRoot {
         const row = list.itemAtIndex(index)
         return row && row.y >= list.contentY && row.y + row.height <= list.contentY + list.height
     }
+    function checkReadings() {
+        // The same delegate can receive fresh counters and a different task
+        // without a change to the list length. Unknown and zero must differ.
+        const rows = model.tasks.rows.slice()
+        for (const row of [Object.assign(task(102), {cpu:null, memory:0, io:null}),
+                           Object.assign(task(102), {cpu:0, memory:0, io:0}),
+                           Object.assign(task(819), {cpu:0.25, memory:3 * 1024 ** 3, io:1300})]) {
+            rows[1] = row
+            model.publish(Object.assign({}, model.tasks, {rows:rows.slice()}))
+            const item = table.itemAtIndex(1)
+            const readings = [Units.pretty(row.cpu, "%"), Units.memory(row.memory), Units.friendly(row.io, "B/s")]
+            if (!item || item.Accessible.name !== row.name
+                || !item.Accessible.description.includes(words.t("work.pid") + " " + row.pid)
+                || !readings.every(value => item.Accessible.description.includes(value)
+                    && find(item, child => child.text === value))) return false
+        }
+        sample(0)
+        return true
+    }
     function checkBurst() {
         const rows = model.tasks.rows
         const stride = Math.max(1, Math.floor(table.height / work.rowHeight) - 1)
@@ -144,6 +164,7 @@ ShellRoot {
                 test.table = test.find(work, item => item instanceof ListView && item.count === 50)
                 test.inspector = test.find(work, item => item instanceof Local.WorkInspector)
                 if (!test.table?.activeFocus || !test.inspector) return test.fail("focus")
+                if (!test.checkReadings()) return test.fail("refreshed task readings")
                 events.mouseWheel(test.table, 80, 75, 0, 0, 0, -720, 0)
                 break
             case 2:

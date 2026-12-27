@@ -61,6 +61,10 @@ FocusScope {
     readonly property int margin: Style.space(compact ? 4 : 8)
     readonly property int gutter: apps ? Style.space(compact ? 16 : 20) : 0
     readonly property int nameInset: margin + gutter
+    readonly property string cpuLabel: strings.t("usage.cpu")
+    readonly property string memoryLabel: strings.t("usage.memory")
+    readonly property string ioLabel: strings.t("usage.io")
+    readonly property string pidLabel: strings.t("work.pid")
     readonly property int rowHeight: Style.space(height < Style.space(380) ? 24 : 28)
     readonly property color ink: Commons.Color.menu.text
     readonly property color accent: Tone.accent(ink, Commons.Color.menu.background, Commons.Color.accent)
@@ -532,23 +536,32 @@ FocusScope {
             id: lineItem
             required property int index
             readonly property var itemRow: root.rows[index] || ({})
+            // A new snapshot replaces each row object. Keep unchanged values
+            // from reformatting the cells and their screen reader description.
+            readonly property real cpu: itemRow.cpu ?? NaN
+            readonly property real memory: itemRow.memory ?? NaN
+            readonly property real io: itemRow.io ?? NaN
+            readonly property int pid: itemRow.pid || 0
+            readonly property bool grouped: !!itemRow.group
+            readonly property int members: itemRow.members || 0
+            readonly property string label: inspector.displayName(itemRow)
             readonly property bool chosen: itemRow.key === root.query.selected
             width: table.width
             height: root.rowHeight
             radius: Style.cornerRadius
             color: chosen ? root.selectedFill : hover.containsMouse ? Util.alpha(root.ink, .04) : "transparent"
             Accessible.role: Accessible.ListItem
-            Accessible.name: inspector.displayName(itemRow)
+            Accessible.name: label
             Accessible.selected: chosen
             Accessible.selectable: true
-            Accessible.expandable: !!itemRow.group
-            Accessible.expanded: !!itemRow.group && root.query.expanded === itemRow.key
+            Accessible.expandable: grouped
+            Accessible.expanded: grouped && root.query.expanded === itemRow.key
             Accessible.description: [
-                itemRow.group ? inspector.processCount(itemRow.members) : itemRow.pid ? root.strings.t("work.pid") + " " + itemRow.pid : "",
-                root.strings.t("usage.cpu") + " " + cpuCell.text,
-                root.strings.t("usage.memory") + " " + memoryCell.text,
-                root.strings.t("usage.io") + " " + ioCell.text,
-                itemRow.group ? root.strings.t("work.toggle") : ""
+                grouped ? inspector.processCount(members) : pid ? root.pidLabel + " " + pid : "",
+                root.cpuLabel + " " + cpuCell.text,
+                root.memoryLabel + " " + memoryCell.text,
+                root.ioLabel + " " + ioCell.text,
+                grouped ? root.strings.t("work.toggle") : ""
             ].filter(value => !!value).join(". ")
             Accessible.onPressAction: root.pick(index, true)
             Row {
@@ -557,12 +570,9 @@ FocusScope {
                     leftPadding: root.nameInset + (lineItem.itemRow.child ? root.gutter : 0)
                     rightPadding: root.margin + (ownerLabel.visible ? ownerLabel.width + root.gap * 2 : 0)
                     horizontalAlignment: Text.AlignLeft
-                    font.bold: lineItem.chosen || lineItem.itemRow.group === true
-                    text: {
-                        const r = lineItem.itemRow
-                        if (!r.group) return r.name || ""
-                        return inspector.displayName(r) + " (" + Commons.I18n.formatNumber(r.members) + ")"
-                    }
+                    font.bold: lineItem.chosen || lineItem.grouped
+                    text: lineItem.grouped ? lineItem.label + " (" + Commons.I18n.formatNumber(lineItem.members) + ")"
+                                           : lineItem.itemRow.name || ""
                     Ink {
                         id: ownerLabel
                         anchors { right: parent.right; rightMargin: root.margin; verticalCenter: parent.verticalCenter }
@@ -574,12 +584,12 @@ FocusScope {
                         opacity: .8
                     }
                     Item {
-                        visible: root.apps && (!!lineItem.itemRow.group || !!lineItem.itemRow.child)
+                        visible: root.apps && (lineItem.grouped || !!lineItem.itemRow.child)
                         anchors { left: parent.left; leftMargin: root.margin }
                         width: root.gutter
                         height: root.rowHeight
                         Ink {
-                            visible: !!lineItem.itemRow.group
+                            visible: lineItem.grouped
                             anchors.centerIn: parent
                             text: "›"
                             rotation: root.query.expanded === lineItem.itemRow.key ? 90
@@ -612,22 +622,22 @@ FocusScope {
                 Cell {
                     visible: width > 0
                     width: root.pidWidth
-                    text: visible && lineItem.itemRow.pid ? Commons.I18n.formatNumber(lineItem.itemRow.pid) : "–"
+                    text: visible && lineItem.pid ? Commons.I18n.formatNumber(lineItem.pid) : "–"
                 }
                 Cell {
                     id: cpuCell
                     width: root.cpuWidth
-                    text: Units.pretty(lineItem.itemRow.cpu, "%", root.compact && lineItem.itemRow.cpu >= 100 ? 0 : 1)
+                    text: Units.pretty(lineItem.cpu, "%", root.compact && lineItem.cpu >= 100 ? 0 : 1)
                 }
                 Cell {
                     id: memoryCell
                     width: root.memoryWidth
-                    text: Units.memory(lineItem.itemRow.memory)
+                    text: Units.memory(lineItem.memory)
                 }
                 Cell {
                     id: ioCell
                     width: root.ioWidth
-                    text: Units.friendly(lineItem.itemRow.io, "B/s")
+                    text: Units.friendly(lineItem.io, "B/s")
                 }
             }
             Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Util.alpha(root.ink, 0.07) }
@@ -645,7 +655,7 @@ FocusScope {
                 property var pressedWindow
                 property bool pressedArrow
                 function overArrow(x) {
-                    return !!lineItem.itemRow.group && (Commons.I18n.rightToLeft ? width - x : x) < root.nameInset
+                    return lineItem.grouped && (Commons.I18n.rightToLeft ? width - x : x) < root.nameInset
                 }
                 anchors.fill: parent
                 hoverEnabled: true
