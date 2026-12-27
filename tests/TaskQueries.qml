@@ -146,6 +146,18 @@ ShellRoot {
             }
             case 15:
                 if (!test.sent("") || s.query.selected || s.tasks.count !== 2) return test.fail("cancel pending search")
+                // Send the same edit as a pasted phrase, with no clipboard access.
+                work.refine({search:"731"})
+                if (!test.sent("731")) return test.fail("multi-character input")
+                break
+            case 16:
+                if (s.tasks.count !== 1 || s.tasks.rows[0].pid !== 731) return test.fail("pasted result")
+                work.focusSearch()
+                test.typeDigits("732")
+                if (s.sentRevision === s.revision) return test.fail("replacing search")
+                break
+            case 17:
+                if (s.tasks.count !== 1 || s.tasks.rows[0].pid !== 732) return test.fail("typed replacement")
                 console.log("QUERY_PASS")
                 Qt.quit()
                 break

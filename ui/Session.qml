@@ -176,7 +176,18 @@ Item {
         notice = key
         clearNotice.restart()
     }
+    property double lastEdit: 0
+    function filterDelay(first) {
+        // Leave the first key time to become a word. Once typing has a
+        // rhythm, wait just beyond it, up to the original burst delay.
+        const now = Date.now(), gap = now - lastEdit
+        lastEdit = now
+        if (first || gap < 0) return 95
+        if (gap > 120) return 48
+        return Math.min(95, Math.max(48, gap + 24))
+    }
     function change(patch) {
+        const before = query.search
         const sourceChanged = patch.mode && (patch.mode === "startup") !== (query.mode === "startup")
         if ("selected" in patch && patch.selected !== query.selected) patch.pss = ""
         query = Object.assign({}, query, patch)
@@ -190,8 +201,9 @@ Item {
                 return
             }
             const filtering = "search" in patch && !patch.mode && !patch.selected
-            if (filtering && !patch.search) return flushQuery()
-            edit.interval = filtering ? 95 : 0
+            // A cleared field or a pasted phrase needs no typing delay.
+            if (filtering && (!patch.search || patch.search.length > before.length + 1)) return flushQuery()
+            edit.interval = filtering ? filterDelay(!before) : 0
             edit.restart()
         }
     }
