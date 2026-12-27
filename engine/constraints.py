@@ -15,6 +15,7 @@ _THROTTLED = re.compile(rb"^[ \t]*nr_throttled[ \t]+([0-9]{1,20})[ \t]*$", re.M)
 _AVERAGE = re.compile(rb"^some[ \t]+avg10=(\d{1,3}(?:\.\d+)?)(?=\s|$)", re.M)
 _PRIORITY = {"oomKill": 4, "max": 3, "high": 2, "throttled": 1, "pressure": 0}
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_COUNTER = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
 def _tree(paths):
@@ -46,7 +47,8 @@ def _walk(parent, tree, path=""):
             continue
         try:
             group = path + "/" + part
-            yield from _walk(fd, children, group)
+            if children:
+                yield from _walk(fd, children, group)
             yield group, fd
         finally:
             os.close(fd)
@@ -54,7 +56,7 @@ def _walk(parent, tree, path=""):
 
 def _read(fd, name):
     try:
-        file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        file = os.open(name, _COUNTER, dir_fd=fd)
         try:
             return os.read(file, 4096)
         finally:
@@ -79,9 +81,10 @@ def _memory_events(data):
     return {key: fields.get(field) for key, field in _MEMORY.items()}
 
 
-def _pressure(fd, resource):
-    file = "io" if resource == "disk" else resource
-    data = _read(fd, file + ".pressure") or b""
+def _pressure(fd, name):
+    data = _read(fd, name) or b""
+    if data.startswith(b"some avg10=0.00 "):
+        return 0.0
     match = _AVERAGE.search(data)
     if match and (value := float(match[1])) <= 100:
         return value
@@ -148,8 +151,24 @@ class Constraints:
                 values = _memory_events(mem if local else _read(fd, "memory.events")).copy()
                 count = _THROTTLED.search(_read(fd, "cpu.stat") or b"")
                 values["throttled"] = int(count[1]) if count else None
-                fresh[identity] = (local, values)
-                was_local, previous = self._previous.get(identity, (local, {}))
+                counters = (local, values)
+                fresh[identity] = counters
+                prior = self._previous.get(identity)
+                memory = _pressure(fd, "memory.pressure")
+                cpu = _pressure(fd, "cpu.pressure")
+                disk = _pressure(fd, "io.pressure")
+                if (memory is not None or cpu is not None or disk is not None
+                        or any(v is not None for v in values.values())):
+                    self.observed += 1
+
+                # Quiet groups still need a fresh baseline and must pass any
+                # descendant events up to ancestors with hierarchical counters.
+                children = inherited.pop(path, {})
+                if (not children and (not elapsed or prior is None or prior == counters)
+                        and max(memory or 0, cpu or 0, disk or 0) < _MIN_PRESSURE):
+                    continue
+
+                was_local, previous = prior or (local, {})
                 deltas = {}
                 for key, current in values.items():
                     old = previous.get(key)
@@ -159,7 +178,6 @@ class Constraints:
 
                 # memory.events includes descendants. Subtract the measured subtree
                 # on older kernels without local counters, never sum it twice.
-                children = inherited.pop(path, {})
                 parent = inherited.setdefault(path.rpartition("/")[0], {})
                 for key in _MEMORY:
                     below = children.get(key, 0)
@@ -169,11 +187,8 @@ class Constraints:
 
                 seconds = elapsed if any(v is not None for v in deltas.values()) else None
                 limits = None
-                measured = any(v is not None for v in values.values())
-                for resource, keys in (("memory", ("oomKill", "max", "high")),
-                                       ("cpu", ("throttled",)), ("disk", ())):
-                    pressure = _pressure(fd, resource)
-                    measured |= pressure is not None
+                for resource, pressure, keys in (("memory", memory, ("oomKill", "max", "high")),
+                                                 ("cpu", cpu, ("throttled",)), ("disk", disk, ())):
                     reason = next((k for k in keys if deltas[k]), "pressure")
                     if reason == "pressure" and (pressure is None or pressure < _MIN_PRESSURE):
                         continue
@@ -181,7 +196,6 @@ class Constraints:
                         limits = _limits(fd)
                     rows.append(dict(path=path, name=_label(path), resource=resource, pressure=pressure,
                                      events=deltas, seconds=seconds, reason=reason, **limits))
-                self.observed += int(measured)
         finally:
             os.close(root)
         self._previous, self._time = fresh, now

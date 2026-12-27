@@ -109,6 +109,38 @@ class ConstraintsTest(unittest.TestCase):
         self.assertEqual([(row["path"], row["reason"]) for row in rows],
                          [("/u/a", "max"), ("/u", "pressure")])
 
+    def test_pressure_changes_with_unchanged_sparse_counters(self):
+        self.write("/job", **{"memory.events.local": "high 7\nmax bad\n",
+                              "io.pressure": "some avg10=0.00 avg60=1.50"})
+        for now in (0, 2):
+            self.assertFalse(self.sample(now, "/job"))
+            self.assertEqual((self.monitor.observed, self.monitor.partial), (1, False))
+        self.write("/job", **{"io.pressure": "some avg10=5.00 avg60=1.50"})
+        row, = self.sample(4, "/job")
+        self.assertEqual((row["resource"], row["pressure"], row["seconds"]), ("disk", 5, 2))
+        self.assertEqual(row["events"], dict(high=0, max=None, oomKill=None, throttled=None))
+        self.write("/job", **{"io.pressure": "some avg10=0.00 avg60=1.50"})
+        self.assertFalse(self.sample(6, "/job"))
+        self.write("/job", **{"memory.events.local": "high 8\nmax bad\n",
+                              "memory.pressure": "some avg10=0.00 avg60=0.00"})
+        row, = self.sample(8, "/job")
+        self.assertEqual((row["reason"], row["events"]["high"], row["pressure"]), ("high", 1, 0.0))
+
+    def test_pressure_only_group_loses_and_recovers_coverage(self):
+        group = self.write("/job", **{"cpu.pressure": "some avg10=0.00 avg60=0.00"})
+        self.assertFalse(self.sample(0, "/job"))
+        self.assertEqual((self.monitor.observed, self.monitor.partial), (1, False))
+        self.write("/job", **{"cpu.pressure": "some avg10=0.00x avg60=0.00"})
+        self.assertFalse(self.sample(2, "/job"))
+        self.assertEqual((self.monitor.observed, self.monitor.partial), (0, True))
+        (group / "cpu.pressure").unlink()
+        self.assertFalse(self.sample(4, "/job"))
+        self.assertEqual((self.monitor.observed, self.monitor.partial), (0, True))
+        self.write("/job", **{"cpu.pressure": "some avg10=8.00 avg60=0.00"})
+        row, = self.sample(6, "/job")
+        self.assertEqual((self.monitor.observed, self.monitor.partial), (1, False))
+        self.assertEqual((row["pressure"], row["seconds"]), (8, None))
+
     def test_material_stalls_ranked_and_bounded(self):
         for n in range(12):
             self.write(f"/task{n}", **{"io.pressure": f"some avg10={n}.00 avg60=33\nfull avg10=80"})
