@@ -20,10 +20,8 @@ Item {
     onTrendSpanChanged: {
         trendData = null
         trendReadAt = 0
-        if (trendSpan) {
-            showGpuApps = false
-            if (ready && !paused && !pausePending) dispatch("tick")
-        }
+        if (trendSpan) showGpuApps = false
+        if ((trendSpan || gpuTechnical) && ready && !paused && !pausePending) dispatch("tick")
     }
     property bool trackApps: false
     property bool networkAppsEnabled: false
@@ -38,9 +36,12 @@ Item {
         if (ready && !failed && !paused && !pausePending)
             dispatch("tick")
     }
+    property bool gpuTechnical: false
+    onGpuTechnicalChanged: if (gpuTechnical && !pausePending) dispatch("tick")
     property bool showGpuApps: false
     property var gpuReport: null
     onDetailKeyChanged: {
+        gpuTechnical = false
         trendSpan = 0
         networkAppsEnabled = false
         showGpuApps = false
@@ -302,6 +303,7 @@ Item {
             fresh = false
         }
         const payload = Object.assign({seq:++serial, op, insights:inspecting, detail:detailKey}, extra)
+        if (gpuTechnical && !trendSpan && detailKey.startsWith("gpu:")) payload.gpuFan = true
         // Keep full history out of the live JSON stream between chart updates.
         if (trendSpan && !listing && !inspecting && (trendChange || !trendData || op === "restart"
                 || Math.floor(Date.now() / 60000) !== Math.floor(trendReadAt / 60000)))

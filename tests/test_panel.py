@@ -56,8 +56,17 @@ class PanelTests(unittest.TestCase):
     def test_only_request_extra_sensors_for_the_open_device(self):
         self.panel.reply({"seq": 1})
         self.assertEqual(self.devices.read.call_args.kwargs["detail"], "")
-        self.panel.reply({"seq": 2, "detail": "gpu:0000:01:00.0"})
-        self.assertEqual(self.devices.read.call_args.kwargs["detail"], "gpu:0000:01:00.0")
+        card = "gpu:0000:01:00.0"
+        request = dict(seq=2, detail=card)
+        self.panel.reply(request)
+        self.assertEqual(self.devices.read.call_args.kwargs["detail"], card)
+        self.assertFalse(self.devices.read.call_args.kwargs["gpu_fan"])
+        for change in (dict(gpuFan=1), dict(gpuFan=True, detail="cpu"), dict(gpuFan=True, query={})):
+            with self.subTest(change=change):
+                self.panel.reply(request | change)
+                self.assertFalse(self.devices.read.call_args.kwargs["gpu_fan"])
+        self.panel.reply(request | dict(gpuFan=True))
+        self.assertTrue(self.devices.read.call_args.kwargs["gpu_fan"])
         self.panel.reply({"seq": 3, "detail": None})
         self.assertEqual(self.devices.read.call_args.kwargs["detail"], "")
 

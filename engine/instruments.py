@@ -391,8 +391,8 @@ class Instruments:
         result.append(self._cpu(history=True))
         return result
 
-    def read(self, now: float, *, detail=None, refresh_storage=False):
-        """Read fans only for the selected GPU. None retains all standalone readings."""
+    def read(self, now: float, *, detail=None, refresh_storage=False, gpu_fan=True):
+        """The panel requests fans for expanded GPU details. Standalone reads keep all sensors."""
         elapsed = now - self._last if self._last is not None else 0
         self._last = now
         if self._refresh is None or now >= self._refresh:
@@ -426,7 +426,10 @@ class Instruments:
         for address, device in self._devices.items():
             if device.exists():
                 selected = detail == "gpu:" + address
-                meter = self._gpu(address, device, fan=detail is None or selected)
+                # On non-PCI devices the fan may be the only fact that makes
+                # Technical details available. Keep sampling it on selection.
+                fan = detail is None or (selected and (gpu_fan or not _PCI_ADDRESS.fullmatch(address)))
+                meter = self._gpu(address, device, fan=fan)
                 result.append(meter)
                 if selected and meter["canListApps"]:
                     self._selected_gpu = address

@@ -150,11 +150,12 @@ class Panel:
             recording = None
         track = (message.get("trackApps") is True and detail in ("cpu", "memory", "disk")
                  and query is None and not inspect)
+        gpu = isinstance(detail, str) and detail.startswith("gpu:") and query is None and not inspect
         page = "insights" if inspect else detail if isinstance(detail, str) else ""
         result["meters"] = self.devices.read(now, detail=page,
+                                             gpu_fan=gpu and message.get("gpuFan") is True,
                                              refresh_storage=message.get("refreshStorage") is True)
-        if (message.get("gpuApps") is True and isinstance(detail, str) and detail.startswith("gpu:")
-                and query is None and not inspect):
+        if gpu and message.get("gpuApps") is True:
             clients = self.devices.gpu_apps(detail, now)
             report = None
             if clients is not None:

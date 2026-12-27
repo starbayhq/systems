@@ -108,18 +108,21 @@ ShellRoot {
 
     function checkGraphics(desk) {
         const session = desk.session
+        const serial = session.serial
         session.meters = session.meters.concat([
             {kind: "gpu", key: "gpu:a", name: "Example A", value: 45, displays: 2, canListApps:true,
-                facts: [["VRAM used", 12 * 1024 ** 3, "B"], ["VRAM total", 16 * 1024 ** 3, "B"]]},
+                facts: [["VRAM used", 12 * 1024 ** 3, "B"], ["VRAM total", 16 * 1024 ** 3, "B"], ["Fan", 47, "%"]]},
             {kind: "gpu", key: "gpu:b", name: "Example B", value: 0, displays: 0,
                 facts: [["VRAM used", 0, "B"]]}
         ])
         desk.inspect("gpu:a")
         const expected = desk.strings.tn("gpu.driving", 2).arg("2")
         const memory = desk.strings.t("gpu.memoryUse").arg("12 GiB").arg("16 GiB")
-        if (!test.findVisible(desk, item => item.text === expected)
+        // Revealing a captured fan speed while paused must not start a live reading.
+        if (!session.paused || session.gpuTechnical || !test.findVisible(desk, item => item.text === expected)
             || !test.findVisible(desk, item => item.text === memory)
             || !test.label(desk, "gpu.apps") || !test.label(desk, "gpu.memory") || !test.press(desk, "technicalDetails")
+            || !session.gpuTechnical || session.serial !== serial || !test.label(desk, "Fan")
             || test.label(desk, "gpu.memory") || !test.label(desk, "VRAM total")) return false
         session.showGpuApps = true
         session.gpuReport = {key:"gpu:a", data:{partial:false, total:12, otherUsers:true, queryFailed:true,
@@ -132,7 +135,7 @@ ShellRoot {
             || !report.summary().includes(desk.strings.t("gpu.queryFailed"))
             || report.summary().includes(desk.strings.t("gpu.partial"))) return false
         desk.inspect("gpu:b")
-        return !session.showGpuApps && !session.gpuReport && !!test.label(desk, "gpu.secondary")
+        return !session.gpuTechnical && !session.showGpuApps && !session.gpuReport && !!test.label(desk, "gpu.secondary")
             && !test.label(desk, "gpu.memory") && !test.label(desk, "gpu.peak") && !test.label(desk, "gpu.apps")
     }
 

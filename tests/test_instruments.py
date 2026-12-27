@@ -369,23 +369,35 @@ class InstrumentsTest(unittest.TestCase):
         self.write(other / "hwmon/hwmon0/temp1_input", 51000)
         first, second = "gpu:" + nvidia.name, "gpu:" + other.name
         with patch.object(driver, "nvmlDeviceGetFanSpeed", wraps=driver.nvmlDeviceGetFanSpeed) as fan, \
+                patch.object(driver, "nvmlInit_v2", wraps=driver.nvmlInit_v2) as init, \
                 patch("engine.instruments._number", wraps=_number) as sensor:
-            for now, detail in enumerate(("", first, second, "cpu")):
-                with self.subTest(detail=detail):
+            cases = (("", True), (first, False), (first, True), (second, False), (second, True), ("cpu", True))
+            for now, (detail, expanded) in enumerate(cases):
+                with self.subTest(detail=detail, expanded=expanded):
                     fan.reset_mock()
                     sensor.reset_mock()
-                    readings = self.sample(now, detail=detail)
-                    self.assertEqual(fan.call_count, int(detail == first))
+                    readings = self.sample(now, detail=detail, gpu_fan=expanded)
+                    requested = detail if expanded else ""
+                    self.assertEqual(fan.call_count, int(requested == first))
                     rpm_reads = [call for call in sensor.call_args_list if call.args[0].name == "fan1_input"]
-                    self.assertEqual(len(rpm_reads), int(detail == second))
-                    self.assertEqual(facts(readings[first]).get("Fan"), (47, "%") if detail == first else None)
-                    self.assertEqual(facts(readings[second]).get("Fan"), (1250, "RPM") if detail == second else None)
+                    self.assertEqual(len(rpm_reads), int(requested == second))
+                    self.assertEqual(facts(readings[first]).get("Fan"), (47, "%") if requested == first else None)
+                    self.assertEqual(facts(readings[second]).get("Fan"), (1250, "RPM") if requested == second else None)
                     self.assertEqual(facts(readings[first])["Power"], (88.03, "W"))
                     self.assertEqual(facts(readings[first])["Clock"], (1090, "MHz"))
                     self.assertEqual(facts(readings[second])["Temperature"], (51, "°C"))
             self.write(nvidia / "power/runtime_status", "suspended")
-            self.assertTrue(self.sample(4, detail=first)[first]["sleeping"])
+            self.assertTrue(self.sample(len(cases), detail=first)[first]["sleeping"])
             fan.assert_not_called()
+            init.assert_called_once_with()
+
+    def test_fan_can_be_the_only_detail_on_a_platform_gpu(self):
+        device = Path("sys/devices/platform/gpu")
+        self.write(device / "hwmon/hwmon0/fan1_input", 1200)
+        self.drm_card("card0", device)
+        key = "gpu:gpu"
+        self.assertNotIn("Fan", facts(self.sample(0, detail="", gpu_fan=False)[key]))
+        self.assertEqual(facts(self.sample(1, detail=key, gpu_fan=False)[key]), {"Fan": (1200, "RPM")})
 
     @patch("engine.video.CDLL", side_effect=OSError)
     def test_multiple_devices(self, loader):

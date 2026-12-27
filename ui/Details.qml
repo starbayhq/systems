@@ -15,7 +15,10 @@ Flickable {
     property var summaryIssue: null
     signal inspectJobs(string field)
     signal engaged()
-    onTechnicalChanged: if (technical) engaged()
+    onTechnicalChanged: {
+        if (technical) engaged()
+        if (channel.startsWith("gpu:")) session.gpuTechnical = technical
+    }
     readonly property var words: session.strings
     readonly property color accent: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
     readonly property var item: session.meters.find(m => m.key === channel)
