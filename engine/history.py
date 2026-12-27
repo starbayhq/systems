@@ -295,13 +295,16 @@ class History:
         return self.boot
 
     def sample(self, totals, now, wall, session=None, *, known_day=None, recording=None,
-               expected_revision=None, checkpoint=False, read_start=None):
+               expected_revision=None, checkpoint=False, read_start=None, still_current=None):
         """Only an explicit boolean changes the preference. Never sample while off."""
         self.recording = self.revision = None
         self.read_only = False
         if read_start is None:
             read_start = now
-        if not self.path.is_absolute() or not _time(now) or not _time(read_start) or read_start > now:
+        # A failed counter read cannot start or advance history. An explicit
+        # stop still has the owner's lock and revision to validate it.
+        timed = _time(now) and _time(read_start) and read_start <= now
+        if not self.path.is_absolute() or (not timed and recording is not False):
             return None
         try:
             if self._directory is None:
@@ -309,6 +312,8 @@ class History:
                 directory, self.read_only = _lock(self.path, self.follow)
                 if self.read_only:
                     try:
+                        if not timed:
+                            return None
                         return self._preview(directory, totals, now, wall, known_day, checkpoint, read_start)
                     finally:
                         os.close(directory)
@@ -326,20 +331,23 @@ class History:
                     except _ERRORS:
                         pass
                 boot = self._boot_id() if recording else None
-                enabled, generation, resume = write_setting(self._directory, recording, boot, now)
-                known_day = None
+                if not recording or still_current is None or still_current():
+                    enabled, generation, resume = write_setting(self._directory, recording, boot, now)
+                    known_day = None
             self.recording = enabled
             self.revision = generation or "initial"
             if not enabled:
                 # Re-read the committed checkpoint in case the final flush
                 # failed. Ignore live counters and release the lock promptly.
                 try:
-                    if checkpoint:
+                    if checkpoint or not timed:
                         return None
                     saved = _load(self.path, self._directory)
                     return self._report(saved, _day(wall), known_day) if saved else None
                 finally:
                     self.close()
+            if not timed:
+                return None
             day = _day(wall)
             boot = self._boot_id()
             if resume and resume[0] == boot and read_start < resume[1] and current == self.revision:

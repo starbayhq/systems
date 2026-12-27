@@ -99,21 +99,32 @@ class Panel:
         self.health.clear()
         self.listing = self.inspecting = self.tracking = False
 
-    def resources(self, message, result, visible, now, wall):
+    def _still_current(self):
+        return not _interrupted(self._last_poll, _clocks())
+
+    def resources(self, message, result, visible, now, wall, gap):
         key, span = message.get("detail"), message.get("trendSpan")
-        if not (visible and isinstance(key, str) and type(span) is int and span in RANGES
-                and any(m.get("key") == key and m["kind"] in ("cpu", "memory", "gpu")
-                        for m in result["meters"])):
+        requested = (visible and isinstance(key, str) and type(span) is int and span in RANGES
+                     and (key in ("cpu", "memory") or key.startswith("gpu:")))
+        interrupted = not self._still_current()
+        meters = [] if interrupted else result["meters"]
+        if not requested or not any(m.get("key") == key and m["kind"] in ("cpu", "memory", "gpu")
+                                    for m in meters):
             key, span = "", 0
         recording, clear, revision = None, False, None
         expected = message.get("trendRevision")
-        if span and message.get("op") == "tick" and isinstance(expected, str):
+        if requested and message.get("op") == "tick" and isinstance(expected, str):
             if "clearTrends" not in message and type(message.get("recordTrends")) is bool:
                 recording, revision = message["recordTrends"], expected
             elif message.get("clearTrends") is True and "recordTrends" not in message:
                 clear, revision = True, expected
-        data = self.trends.sample(result["meters"], now, wall, key=key, span=span,
-                                  recording=recording, clear=clear, expected_revision=revision)
+            # Stop is global and revision checked, even if a GPU disappeared.
+            # Enabling or erasing requires a current, visible resource.
+            if (clear or recording) and (gap or not span):
+                recording, clear = None, False
+                result["effect"] = "trends.failed"
+        data = self.trends.sample(meters, now, wall, key=key, span=span, recording=recording, clear=clear,
+                                  expected_revision=revision, still_current=self._still_current)
         if data["history"] is not None:
             data["history"]["sampledAt"] = wall
         result["trends"] = data
@@ -183,23 +194,19 @@ class Panel:
             now, uptime = start
             wall = time.time()
             result = self._collect(message, query, inspect, now)
-            # If the computer slept during a device or process read, discard
-            # the mixed snapshot before it can enter any history or graph.
+            self._record(message, result, not inspect and query is None, now, wall, gap)
             end = _clocks()
             if not _interrupted(start, end):
-                self._record(message, result, not inspect and query is None, now, wall)
-                end = _clocks()
-                if not _interrupted(start, end):
-                    result.update(seq=seq, at=uptime, uptime=int(uptime))
-                    if gap:
-                        result["afterGap"] = True
-                    if effect is not None:
-                        result["effect"] = effect
-                    return result
-                # A history write can itself block across suspend. Retain
-                # its outcome and refresh without replaying a settings edit.
-                effect = result.get("effect", effect)
-                message = message | {"op": "restart"}
+                result.update(seq=seq, at=uptime, uptime=int(uptime))
+                if gap:
+                    result["afterGap"] = True
+                if effect is not None:
+                    result["effect"] = effect
+                return result
+            # Refresh the mixed snapshot without repeating an action or
+            # assuming the UI received calendar rows from this attempt.
+            effect = result.get("effect", effect)
+            message = message | {"op": "restart", "historyDay": None}
             start, gap = end, True
         self.reset_live()
         raise ValueError("interrupted readings")
@@ -256,13 +263,17 @@ class Panel:
         self.listing = query is not None
         return result
 
-    def _record(self, message, result, visible, now, wall):
-        # An in-flight sample must not cross a change of recording consent.
+    def _record(self, message, result, visible, now, wall, gap):
+        # Preserve independently timestamped adapter observations even
+        # when a later process scan spans sleep. The next read might reset.
         recording = message.get("recordHistory")
         revision = message.get("recordingRevision")
         if not (visible and message.get("op", "tick") == "tick" and message.get("detail") == "network"
                 and type(recording) is bool):
             recording = None
+        if recording and (gap or not self._still_current()):
+            recording = None
+            result["effect"] = "traffic.settingFailed"
         for meter in result["meters"]:
             if meter["kind"] == "network":
                 network = self.devices.network
@@ -272,6 +283,7 @@ class Panel:
                     meter["history"] = self.history.sample(
                         network.totals, network.sampled_at, network.wall, meter["session"], recording=recording,
                         expected_revision=revision if isinstance(revision, str) else "",
+                        still_current=self._still_current,
                         read_start=network.read_start,
                         known_day=message.get("historyDay") if recording is None else None)
                     meter["recording"] = self.history.recording
@@ -280,7 +292,7 @@ class Panel:
                     if recording is not None and self.history.recording is not recording:
                         result["effect"] = "traffic.settingFailed"
         if self.trends:
-            self.resources(message, result, visible, now, wall)
+            self.resources(message, result, visible, now, wall, gap)
 
     def close(self):
         self.app_network = None

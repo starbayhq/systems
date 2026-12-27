@@ -275,7 +275,8 @@ class Trends:
             readings = pending.setdefault((minute, meter, thermal), {})
             readings.setdefault(second, value)
 
-    def sample(self, meters, now, wall, *, key="", span=0, recording=None, clear=False, expected_revision=None):
+    def sample(self, meters, now, wall, *, key="", span=0, recording=None, clear=False,
+               expected_revision=None, still_current=None):
         """Only an explicit True starts recording. Clearing always switches it off."""
         clear = clear is True
         if type(recording) is not bool:
@@ -308,6 +309,10 @@ class Trends:
                                     cleared=False, conflict=True,
                                     history=_history(db, self._pending, key, span, minute, self._chart))
                     pending = self._pending
+                    # The system could have slept while we waited for the
+                    # transaction. A request to stop remains valid on wake.
+                    if (clear or recording) and still_current is not None and not still_current():
+                        raise ValueError("Expired resource history request")
                     if clear or (recording is not None and recording != enabled):
                         if clear:
                             db.execute("DELETE FROM readings")

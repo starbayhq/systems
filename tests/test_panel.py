@@ -610,38 +610,150 @@ print(" ".join(sorted(sys.modules)))
         self.assertEqual(next_tick["meters"][0]["interfaces"][0]["read"], 20)
         self.devices.reset.assert_called_once()
 
-    def test_sleep_during_collection_restarts_all_live_rates_before_recording(self):
+    def test_sleep_during_task_scan_preserves_counters_before_an_adapter_reset(self):
         self.private_network()
         self.devices.reset.side_effect = lambda: setattr(self.devices, "network", monitor.Network())
         panel = self.persistent_panel()
         clocks = self.enterContext(patch.object(monitor, "_clocks", return_value=(10, 10)))
         self.counters(100)
         panel.reply(dict(seq=1, query={}))
-        self.counters(140)
+        self.counters(150)
         clocks.return_value = (12, 12)
 
         def scan(now, query):
             if now == 12:
                 clocks.return_value = (13, 3613)
-                self.counters(180)
+                self.counters(120)
                 return {"rows": [{"cpu": 90}]}
             return {"rows": [{"cpu": None}]}
 
         self.work.poll.side_effect = scan
-        with patch.object(panel.history, "sample", wraps=panel.history.sample) as sample:
-            result = panel.reply(dict(seq=2, query={}))
-            sample.assert_called_once()
+        result = panel.reply(dict(seq=2, query={}))
         self.assertTrue(result["afterGap"])
         self.assertEqual((result["at"], result["uptime"]), (3613, 3613))
         self.assertIsNone(result["jobs"]["rows"][0]["cpu"])
         meter = result["meters"][0]
         self.assertIsNone(meter["seconds"])
-        self.assertEqual(meter["session"]["download"], 80)
-        self.assertEqual(meter["history"]["total"], [80, 0])
+        self.assertEqual(meter["session"]["download"], 50)
+        self.assertEqual(meter["history"]["total"], [50, 0])
+        self.assertTrue(meter["history"]["partialTotal"])
         self.devices.reset.assert_called_once()
         self.work.clear.assert_called_once()
         clocks.return_value = (15, 3615)
         self.assertNotIn("afterGap", panel.reply(dict(seq=3, query={})))
+
+    def test_sleep_prevents_stale_clear_and_start_but_allows_stop(self):
+        self.private_network()
+        panel = self.persistent_panel()
+        self.devices.read.side_effect = lambda *a, **kw: [dict(kind="cpu", key="cpu", value=21, facts=[])]
+        clocks = self.enterContext(patch.object(monitor, "_clocks", return_value=(10, 10)))
+        request = dict(seq=1, op="tick", detail="cpu", trendSpan=3600, trendRevision="")
+        enabled = panel.reply(request | dict(recordTrends=True))["trends"]
+        request["trendRevision"] = enabled["revision"]
+        clocks.return_value = (11, 111)
+        refused = panel.reply(request | dict(clearTrends=True))
+        self.assertEqual(refused["effect"], "trends.failed")
+        self.assertTrue(refused["trends"]["recording"])
+        self.assertFalse(refused["trends"]["cleared"])
+        self.assertTrue(any(row["count"] for row in refused["trends"]["history"]["rows"]))
+        clocks.return_value = (12, 212)
+        stopped = panel.reply(request | dict(recordTrends=False))["trends"]
+        self.assertFalse(stopped["recording"])
+        clocks.return_value = (13, 313)
+        refused = panel.reply(request | dict(trendRevision=stopped["revision"], recordTrends=True))
+        self.assertEqual(refused["effect"], "trends.failed")
+        self.assertFalse(refused["trends"]["recording"])
+
+    def test_sleep_while_opening_the_transaction_cannot_erase_readings(self):
+        from engine import trends
+        self.private_network()
+        panel = self.persistent_panel()
+        self.devices.read.side_effect = lambda *a, **kw: [dict(kind="memory", key="memory", value=62)]
+        clocks = self.enterContext(patch.object(monitor, "_clocks", return_value=(10, 10)))
+        request = dict(seq=1, op="tick", detail="memory", trendSpan=3600, trendRevision="")
+        enabled = panel.reply(request | dict(recordTrends=True))["trends"]
+        read = trends._setting
+
+        def wake(db):
+            clocks.return_value = (11, 111)
+            return read(db)
+
+        with patch.object(trends, "_setting", side_effect=wake):
+            result = panel.reply(request | dict(clearTrends=True, trendRevision=enabled["revision"]))
+        self.assertEqual(result["effect"], "trends.failed")
+        self.assertTrue(result["afterGap"])
+        self.assertEqual(result["trends"]["revision"], enabled["revision"])
+        self.assertTrue(result["trends"]["recording"])
+        self.assertTrue(any(row["count"] for row in result["trends"]["history"]["rows"]))
+
+    def test_stop_survives_gpu_removal_during_an_interrupted_scan(self):
+        self.private_network()
+        panel = self.persistent_panel()
+        card = "gpu:0000:01:00.0"
+        request = dict(seq=1, op="tick", detail=card, trendSpan=3600, trendRevision="")
+        clocks = self.enterContext(patch.object(monitor, "_clocks", return_value=(10, 10)))
+        self.devices.read.side_effect = lambda *a, **kw: [dict(kind="gpu", key=card, value=7, facts=[])]
+        enabled = panel.reply(request | dict(recordTrends=True))["trends"]
+
+        def disappeared(*args, **kwargs):
+            clocks.return_value = (11, 111)
+            return []
+
+        self.devices.read.side_effect = disappeared
+        result = panel.reply(request | dict(recordTrends=False, trendRevision=enabled["revision"]))
+        self.assertTrue(result["afterGap"])
+        self.assertNotIn("effect", result)
+        self.assertFalse(result["trends"]["recording"])
+        panel.close()
+        self.assertFalse(self.persistent_panel().trends.enabled())
+
+    def test_network_start_expires_across_sleep_and_stop_still_works(self):
+        self.private_network()
+        panel = self.persistent_panel()
+        clocks = self.enterContext(patch.object(monitor, "_clocks", return_value=(10, 10)))
+        self.counters(100)
+        request = dict(seq=1, op="tick", detail="network")
+        original = panel.reply(request)["meters"][0]
+        clocks.return_value = (11, 111)
+        stopped = panel.reply(request | dict(recordHistory=False, recordingRevision=original["recordingRevision"]))
+        self.assertFalse(stopped["meters"][0]["recording"])
+        start = request | dict(recordHistory=True, recordingRevision=stopped["meters"][0]["recordingRevision"])
+        clocks.return_value = (12, 212)
+        refused = panel.reply(start)
+        self.assertEqual(refused["effect"], "traffic.settingFailed")
+        self.assertFalse(refused["meters"][0]["recording"])
+        from engine import history
+        read = history.read_setting
+
+        def wake(directory):
+            clocks.return_value = (13, 313)
+            return read(directory)
+
+        with patch.object(history, "read_setting", side_effect=wake):
+            expired = panel.reply(start)
+        self.assertTrue(expired["afterGap"])
+        self.assertEqual(expired["effect"], "traffic.settingFailed")
+        self.assertFalse(expired["meters"][0]["recording"])
+        self.assertTrue(panel.reply(start)["meters"][0]["recording"])
+
+    def test_counter_read_failure_cannot_prevent_stopping_network_history(self):
+        root = self.private_network()
+        self.counters(100)
+        panel = self.persistent_panel()
+        request = dict(seq=1, detail="network")
+        revision = panel.reply(request)["meters"][0]["recordingRevision"]
+        self.counters(150)
+        panel.reply(request)
+        self.devices.network = monitor.Network()
+        self.devices.read.side_effect = lambda *a, **kw: [dict(kind="network")]
+        stopped = panel.reply(request | dict(recordHistory=False, recordingRevision=revision))
+        self.assertIs(stopped["meters"][0]["recording"], False)
+        self.assertNotIn("effect", stopped)
+        panel.close()
+        state = json.loads((root / "systems/network-history.json").read_bytes())
+        self.assertEqual(state["total"], [50, 0])
+        self.assertFalse(state["partial"])
+        self.assertTrue((root / "systems/network-recording").read_bytes().startswith(b"off "))
 
     def test_sleep_during_history_write_does_not_repeat_a_setting(self):
         self.private_network()
