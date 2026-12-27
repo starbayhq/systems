@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import dataclass
+import errno
 from functools import lru_cache
 from heapq import nlargest
 import os
@@ -11,14 +12,15 @@ import re
 import signal
 import time
 
+from . import process_reader
 from .constraints import Constraints
 from .task_context import relationships, services, visible_processes
 
-_PROC = Path("/proc")
+_LINUX_PROC = _PROC = Path("/proc")
 _CGROUP = Path("/sys/fs/cgroup")
 _BACKGROUND = "background"
 _HZ = os.sysconf("SC_CLK_TCK")
-_PAGE = os.sysconf("SC_PAGE_SIZE")
+_PAGE = process_reader.PAGE_SIZE
 _PSS_LIMIT = 128
 _PSS_SECONDS = 0.075
 _GPU_CLIENTS = 96
@@ -45,7 +47,7 @@ def _user(uid):
 def _file(directory, name):
     fd = os.open(name, os.O_RDONLY, dir_fd=directory)
     try:
-        return os.read(fd, 65536)
+        return os.read(fd, 4096 if name in ("stat", "io") else 65536)
     finally:
         os.close(fd)
 
@@ -70,7 +72,6 @@ class _Process:
     owned: bool
     cpu: float | None = None
     io: float | None = None
-    age: float | None = None
     protected: bool = False
 
     @property
@@ -92,17 +93,12 @@ def _field(data, key):
 
 
 def _status(directory):
-    before, _, after = _file(directory, "stat").rpartition(b")")
-    comm = before.split(b"(", 1)[1]
-    # RSS is the last field we consume. Keep the rest of stat unsplit.
-    fields = after.split(None, 22)
+    stat = process_reader.Stat(_file(directory, "stat"))
     # /status can contain many unrelated lines. Parse the identity field
     # without allocating a copy of every subsequent line for each PID.
     status = _file(directory, "status")
     ids = list(map(int, _field(status, b"\nUid:").split()))
-    kernel_thread = int(fields[6]) & 0x200000  # PF_KTHREAD
-    owned = ids[0] != 0 and not kernel_thread and ids == [os.getuid()] * 4
-    return comm, fields, ids[0], owned
+    return stat, ids[0], stat.owned(ids[0], ids == [ids[0]] * 4, os.getuid())
 
 
 def _io_bytes(data):
@@ -111,37 +107,58 @@ def _io_bytes(data):
     return int(_field(lines, b"\nread_bytes:")) + int(_field(lines, b"\nwrite_bytes:"))
 
 
-def _read_process(pid, *, counters=True, scope=False, path=None, group_uid=None):
-    # Reading relative to one directory descriptor prevents mixing recycled PIDs.
-    directory = os.open(path or _PROC / str(pid), os.O_RDONLY | os.O_DIRECTORY)
+def _cgroup(directory, groups=None, group=None):
+    if group and groups is not None and group in groups:
+        return groups[group]
+    path = ""
     try:
-        comm, fields, uid, owned = _status(directory)
+        for line in _file(directory, "cgroup").splitlines():
+            if line.startswith(b"0::/"):
+                path = os.fsdecode(line[3:])
+        # A process can move between GET_INFO and the cgroup read. Share a
+        # path only within this scan and only after verifying its kernel ID.
+        if group and groups is not None and path and ".." not in path.split("/"):
+            if os.stat(os.fspath(_CGROUP) + path, follow_symlinks=False).st_ino == group:
+                groups[group] = path
+    except OSError:
+        pass
+    return path
+
+
+def _read_process(pid, *, counters=True, scope=False, path=None, group_uid=None,
+                  reader=None, groups=None, user=None):
+    # Reading relative to one directory descriptor prevents mixing recycled PIDs.
+    directory = reader.directory if reader else os.open(path or _PROC / str(pid), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if reader:
+            stat, uid, owned, group = reader.sample(pid, user, _file(directory, "stat"))
+        else:
+            stat, uid, owned = _status(directory)
+            group = None
         disk, cgroup = None, ""
-        if counters:
+        # Most other users' I/O files are private. Check effective access on
+        # each scan to avoid hundreds of failed opens, never cache a denial.
+        if counters and (not reader or uid == user or os.access(
+                "io", os.R_OK, dir_fd=directory, effective_ids=True)):
             try:
                 disk = _io_bytes(_file(directory, "io"))
             except (OSError, ValueError):
                 pass
         if (counters or scope) and (group_uid is None or uid == group_uid):
-            try:
-                for line in _file(directory, "cgroup").splitlines():
-                    if line.startswith(b"0::/"):
-                        cgroup = os.fsdecode(line[3:])
-            except OSError:
-                pass
-        return _Process(pid, int(fields[19]), int(fields[1]), uid, comm,
-                        fields[0].decode(), int(fields[17]), int(fields[21]) * _PAGE,
-                        int(fields[11]) + int(fields[12]), disk, cgroup, owned)
+            cgroup = _cgroup(directory, groups, group)
+        return _Process(pid, stat.start, stat.parent, uid, stat.comm, stat.state, stat.threads,
+                        stat.memory, stat.ticks, disk, cgroup, owned)
     finally:
-        os.close(directory)
+        if not reader:
+            os.close(directory)
 
 
 def _process_pss(process):
     """Count only a verified process's proportional resident bytes."""
     def matches(directory):
-        comm, fields, uid, owned = _status(directory)
-        return (owned and uid == process.uid and int(fields[19]) == process.start
-                and comm == process.comm and fields[0] not in (b"X", b"x", b"Z"))
+        stat, uid, owned = _status(directory)
+        return (owned and uid == process.uid and stat.start == process.start
+                and stat.comm == process.comm and stat.state not in ("X", "x", "Z"))
 
     try:
         directory = os.open(_PROC / str(process.pid), os.O_RDONLY | os.O_DIRECTORY)
@@ -178,16 +195,45 @@ def _app_pss(processes):
     return dict(bytes=total if measured else None, measured=measured, total=len(processes))
 
 
-def _snapshot(group_uid=None):
-    processes = {}
+def _close_readers(readers):
+    for reader in readers.values():
+        reader.close()
+    readers.clear()
+
+
+def _snapshot(group_uid=None, readers=None, limit=0):
+    processes, groups = {}, {}
+    user = os.getuid()
     with os.scandir(_PROC) as entries:
         for entry in entries:
-            if entry.name.isdecimal():
-                pid = int(entry.name)
+            if not entry.name.isdecimal():
+                continue
+            pid = int(entry.name)
+            if limit:
                 try:
-                    processes[pid] = _read_process(pid, path=entry.path, group_uid=group_uid)
-                except (OSError, ValueError, IndexError):
-                    continue
+                    reader = readers.get(pid)
+                    if reader is None and len(readers) < limit:
+                        reader = readers[pid] = process_reader.ProcessFiles(pid, entry.path)
+                    if reader is not None:
+                        processes[pid] = _read_process(pid, reader=reader, user=user,
+                                                       groups=groups, group_uid=group_uid)
+                        continue
+                except (OSError, ValueError, IndexError) as error:
+                    if isinstance(error, OSError) and error.errno == errno.EMFILE:
+                        raise
+                    # The old process may have exited and the number may
+                    # already be back in use. Retry from a fresh directory.
+                    if failed := readers.pop(pid, None):
+                        failed.close()
+            try:
+                processes[pid] = _read_process(pid, path=entry.path, group_uid=group_uid)
+            except (OSError, ValueError, IndexError) as error:
+                if limit and isinstance(error, OSError) and error.errno == errno.EMFILE:
+                    raise
+    if readers:
+        for pid in tuple(readers):
+            if pid not in processes:
+                readers.pop(pid).close()
     # The monitor and its launcher still belong in this user's readings.
     # Protect them from actions without changing who owns them.
     pid, seen = os.getpid(), set()
@@ -319,13 +365,6 @@ def _app_context(process, processes, windows, scopes):
     return owner, desktop or name or leaders.get(key, leader).name, identity
 
 
-def _total(rows, field):
-    known = [row[field] for row in rows if row[field] is not None]
-    if not known:
-        return None
-    return min(100, sum(known)) if field == "cpu" else sum(known)
-
-
 def _app_label(name):
     """A readable label for the Apps list. Never use it as a grouping key."""
     label = re.sub(r"\.desktop$", "", name, flags=re.I) or name
@@ -445,18 +484,51 @@ def gpu_groups(readings, windows):
     return report
 
 
+@dataclass(slots=True)
+class _Member:
+    process: _Process
+    owner: int | None
+    app: str
+    caption: tuple
+
+    def row(self, child, search=False):
+        # The ordering pass needs only sortable fields and the stable key.
+        # Add the remaining fields for searches, displayed rows and selections.
+        p = self.process
+        row = dict(cpu=p.cpu, memory=p.memory, io=p.io, key=p.key, pid=p.pid, name=p.name,
+                   child=child, member=self)
+        if search:
+            self.describe(row)
+        return row
+
+    def describe(self, row):
+        del row["member"]
+        workspace, title = self.caption
+        row.update(threads=self.process.threads, windowPid=self.owner, app=self.app, uid=self.process.uid,
+                   user=_user(self.process.uid), group=False, members=1, workspace=workspace, title=title,
+                   background=row["child"] and not (self.owner or self.app))
+
+
 def _group(key, members, label=None):
     # A change in procfs scan order must not switch an app's title or window.
-    row = members[0]
-    if key != _BACKGROUND and len(members) > 1:
-        for item in members:
-            owner = item["windowPid"]
-            if owner and (not row["windowPid"] or owner < row["windowPid"]):
-                row = item
-    group = dict(row, key=key, pid=None, group=True, child=False, members=len(members),
-                 name=row["app"] if row["windowPid"] else label or row["app"],
-                 canEnd=False, state="", age=None,
-                 **{field: _total(members, field) for field in ("cpu", "memory", "io", "threads")})
+    leader = members[0]
+    memory = threads = 0
+    cpu, io = [], []
+    for member in members:
+        if member.owner and (not leader.owner or member.owner < leader.owner):
+            leader = member
+        p = member.process
+        memory += p.memory
+        threads += p.threads
+        if p.cpu is not None:
+            cpu.append(p.cpu)
+        if p.io is not None:
+            io.append(p.io)
+    workspace, title = leader.caption
+    group = dict(key=key, pid=None, group=True, child=False, members=len(members), background=key == _BACKGROUND,
+                 app=leader.app, windowPid=leader.owner, workspace=workspace, title=title, uid=leader.process.uid,
+                 name=leader.app if leader.owner else label or leader.app, canEnd=False, state="", age=None,
+                 memory=memory, threads=threads, cpu=min(100, sum(cpu)) if cpu else None, io=sum(io) if io else None)
     if key == _BACKGROUND:
         group.update(name="Background tasks", user="", uid=None, windowPid=None)
     else:
@@ -464,9 +536,9 @@ def _group(key, members, label=None):
     return group
 
 
-def _window_owners(members, windows, app, processes):
+def _window_owners(members, windows, app):
     """Identify actual window owners, never descendants or scope aliases."""
-    owners = {row["windowPid"] for row in members if row["windowPid"] is not None}
+    owners = {m.owner for m in members if m.owner is not None}
     if not owners or not app or not isinstance(windows, list):
         return []
     for window in windows:
@@ -478,8 +550,8 @@ def _window_owners(members, windows, app, processes):
                 return []
         elif _text(window.get("app")).casefold() == app.casefold():
             return []  # Another process also owns a window with this app ID.
-    result = [dict(pid=row["pid"], key=row["key"], app=app) for row in members
-              if row["pid"] in owners and processes[row["pid"]].actionable()]
+    result = [dict(pid=m.process.pid, key=m.process.key, app=app) for m in members
+              if m.process.pid in owners and m.process.actionable()]
     # One protected, missing or ambiguous owner disables the entire request.
     return sorted(result, key=lambda owner: owner["pid"]) if len(result) == len(owners) else []
 
@@ -522,16 +594,23 @@ def _number(value, default):
 class Workloads:
     def __init__(self):
         self.constraints = Constraints(_CGROUP)
+        self._readers = {}
         self.clear()
 
+    def release_readers(self):
+        """Release live handles while keeping the last sample available for browsing."""
+        _close_readers(self._readers)
+        self._capacity = None
+
     def clear(self):
+        self.release_readers()
         self._startup = self._login_items = None
         self._processes = {}
         self._listing = None
         self._visible = {}
         self._facts = {}
         self._pss = {}
-        self._now = self._ticks = None
+        self._now = self._ticks = self._uptime = None
         self.constraints.clear()
 
     def poll(self, now, query):
@@ -545,7 +624,6 @@ class Workloads:
                 self._startup = Startup()
             self._login_items = self._startup.sample(now)
             return self.view(query)
-        self._startup = self._login_items = None
         self._sample(now)
         return self.view(query)
 
@@ -581,20 +659,43 @@ class Workloads:
         return dict(leaders=leaders, busiest=busiest, constraints=constraints, count=len(items),
                     observed=self.constraints.observed, partial=self.constraints.partial)
 
+    def _scan(self, group_uid):
+        # A missing GET_INFO or a small descriptor budget still allows actions
+        # on a local mount. An unverified PID must never identify an action target.
+        if not process_reader.local_pids(_PROC):
+            self.release_readers()
+            processes = _snapshot(group_uid)
+            for process in processes.values():
+                process.protected = True
+            return processes
+        if self._capacity is None:
+            self._capacity = process_reader.capacity() if _PROC == _LINUX_PROC else 0
+        if self._capacity:
+            try:
+                return _snapshot(group_uid, self._readers, self._capacity)
+            except OSError as error:
+                if error.errno != errno.EMFILE:
+                    raise
+                # Even an uncached task can run out of descriptors while we
+                # hold other tasks open. Retry once without the stale budget.
+                self.release_readers()
+        return _snapshot(group_uid)
+
     def _sample(self, now, group_uid=None):
-        processes, ticks, uptime = _snapshot(group_uid), _host_ticks(), _uptime()
+        self._startup = self._login_items = None
+        processes = self._scan(group_uid)
+        ticks, self._uptime = _host_ticks(), _uptime()
         elapsed = now - self._now if self._now is not None else 0
         capacity = ticks - self._ticks if ticks is not None and self._ticks is not None else 0
         for pid, process in processes.items():
-            if uptime is not None:
-                process.age = max(0, uptime - process.start / _HZ)
             old = self._processes.get(pid)
             if old is None or old.start != process.start or elapsed <= 0:
                 continue
             if capacity > 0 and process.ticks >= old.ticks:
-                process.cpu = min(100, (process.ticks - old.ticks) * 100 / capacity)
+                delta = process.ticks - old.ticks
+                process.cpu = min(100, delta * 100 / capacity) if delta else 0.0
             if process.disk is not None and old.disk is not None and process.disk >= old.disk:
-                process.io = (process.disk - old.disk) / elapsed
+                process.io = 0.0 if process.disk == old.disk else (process.disk - old.disk) / elapsed
         self._processes, self._now, self._ticks = processes, now, ticks
         self._listing = None
         self._visible = {}
@@ -609,38 +710,21 @@ class Workloads:
             pid: (_text(window.get("workspace")), _text(window.get("title"))) for pid, window in windows.items()
         }
         search = bool(_text(query.get("search")))
-        expanded = query.get("expanded")
         processes = visible_processes(self._processes, mine=query.get("mine"), scope=query.get("scope"))
         roots, groups, labels = [], {}, {}
         scopes = _scope_apps(processes, windows)
         for process in processes.values():
             owner, app, identity = _app_context(process, processes, windows, scopes)
-            background = apps and not (owner or app)
-            key = None
-            if apps:
-                key = _BACKGROUND if background else f"app:{process.uid}:{identity}"
-            if leaders_only:
-                # A blank process name falls back to its PID in the task list.
-                if background or (owner is not None and app == str(owner)):
-                    continue
-                row = dict(cpu=process.cpu, memory=process.memory, io=process.io, threads=process.threads,
-                           windowPid=owner, app=app)
-            else:
-                # Sorting needs a name, but only for processes that can appear
-                # in this listing. A search can match any collapsed child.
-                workspace, title = captions.get(owner, ("", ""))
-                row = dict(cpu=process.cpu, memory=process.memory, io=process.io, threads=process.threads,
-                           windowPid=owner, app=app, key=process.key, pid=process.pid, uid=process.uid,
-                           group=False, child=apps, members=1, background=background, workspace=workspace,
-                           title=title)
-                if not apps or search or expanded == key:
-                    row["name"] = process.name
-                if search:
-                    row["user"] = _user(process.uid)
-            if not apps:
-                roots.append(row)
+            background = not (owner or app)
+            # A blank process name falls back to its PID in the task list.
+            if leaders_only and (background or (owner is not None and app == str(owner))):
                 continue
-            groups.setdefault(key, []).append(row)
+            member = _Member(process, owner, app, captions.get(owner, ("", "")))
+            if not apps:
+                roots.append(member.row(False, search))
+                continue
+            key = _BACKGROUND if background else f"app:{process.uid}:{identity}"
+            groups.setdefault(key, []).append(member)
             if background:
                 continue
             # An AppImage launcher and its actual app can occupy separate
@@ -686,10 +770,13 @@ class Workloads:
         if _BACKGROUND in groups:
             roots.sort(key=lambda row: row["background"])
         for row in roots:
-            children = groups.get(row["key"], ())
-            by_key[row["key"]] = row
-            for child in children:
-                by_key[child["key"]] = child
+            key = row["key"]
+            by_key[key] = row
+            children = ()
+            if key in groups and (search or query.get("expanded") == key):
+                children = [member.row(True, search) for member in groups[key]]
+                for child in children:
+                    by_key[child["key"]] = child
             if search and row["background"]:
                 # A search presents only matching tasks, without a second
                 # expansion state or the combined totals for unrelated work.
@@ -708,11 +795,10 @@ class Workloads:
         # Fill in a process once per listing, when a page or selection needs
         # it. Visibility and signal authorization are still checked per view.
         process = self._processes[row["pid"]]
-        if "name" not in row:
-            row["name"] = process.name
-        if "user" not in row:
-            row["user"] = _user(process.uid)
-        row.update(state=process.state, age=process.age, canEnd=process.actionable())
+        if "member" in row:
+            row["member"].describe(row)
+        age = max(0, self._uptime - process.start / _HZ) if self._uptime is not None else None
+        row.update(state=process.state, age=age, canEnd=process.actionable())
 
     def view(self, query):
         """Reuse one ordered listing while moving through the latest sample."""
@@ -749,6 +835,16 @@ class Workloads:
             result["parent"] = by_key[query["expanded"]].copy()
             result["parentOffset"] = positions[query["expanded"]] // limit * limit
         key = query.get("selected")
+        # A collapsed child need not have a display row or even a formatted
+        # key until selected. Match the full identity in the filtered groups.
+        if groups and isinstance(key, str) and key not in by_key:
+            process = processes.get(_number(key.partition(":")[0], None))
+            if process and process.key == key:
+                for members in groups.values():
+                    match = next((m for m in members if m.process is process), None)
+                    if match:
+                        by_key[key] = match.row(True)
+                        break
         if isinstance(key, str) and key in by_key:
             selected = by_key[key]
             if "canEnd" not in selected:
@@ -762,7 +858,7 @@ class Workloads:
                     # Only search for its parent on this uncommon path, and never
                     # direct the UI to a group excluded by the current filter.
                     for parent, members in groups.items():
-                        if parent in positions and any(member is selected for member in members):
+                        if parent in positions and any(m.process.pid == selected["pid"] for m in members):
                             result["selectedParent"] = parent
                             break
         return result
@@ -779,15 +875,14 @@ class Workloads:
             paths = set()
         elif selected["group"]:
             members = groups[selected["key"]]
-            paths = {self._processes[r["pid"]].cgroup for r in members}
+            paths = {m.process.cgroup for m in members}
             if visible and selected["uid"] == os.getuid() != 0:
                 if not frozen and not query.get("scope"):
-                    detail["windowOwners"] = _window_owners(members, query.get("windows"), selected["app"],
-                                                            self._processes)
+                    detail["windowOwners"] = _window_owners(members, query.get("windows"), selected["app"])
                 detail["canMeasureMemory"] = True
                 if query.get("pss") == selected["key"]:
                     # Window metadata can regroup processes within one snapshot.
-                    pids = tuple(row["pid"] for row in members)
+                    pids = tuple(m.process.pid for m in members)
                     if pids not in self._pss and not frozen:
                         self._pss[pids] = _app_pss([self._processes[pid] for pid in pids])
                     if pids in self._pss:
@@ -796,8 +891,8 @@ class Workloads:
             process = self._processes[selected["pid"]]
             paths = {process.cgroup}
             facts.insert(0, ["State", process.state, ""])
-            if process.age is not None:
-                facts.append(["Age", process.age, "s"])
+            if selected["age"] is not None:
+                facts.append(["Age", selected["age"], "s"])
             if visible:
                 detail["relations"] = relationships(self._processes, selected["key"],
                                                      mine=query.get("mine"), scope=query.get("scope"))
@@ -815,7 +910,8 @@ class Workloads:
         if not isinstance(key, str) or key not in self._visible:
             return "missing"
         process = self._visible[key]
-        if not process or not process.actionable() or not isinstance(force, bool):
+        if (not process or not process.actionable() or not isinstance(force, bool)
+                or not process_reader.local_pids(_PROC)):
             return "denied"
         try:
             # Pin the PID before rechecking its identity. Never fall back to kill(pid).

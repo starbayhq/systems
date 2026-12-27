@@ -1,12 +1,15 @@
 """Synthetic Linux procfs and cgroup files, with all signalling mocked."""
 
+import errno
 import os
 from pathlib import Path
+import resource
 import signal
+import struct
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from engine import workloads as jobs
@@ -22,6 +25,9 @@ class WorkloadTests(unittest.TestCase):
         self.proc = root / "proc"
         self.cg = root / "cgroup"
         self.proc.mkdir()
+        self.self_status = self.proc / "self/status"
+        self.self_status.parent.mkdir()
+        self.self_status.write_text("NSpid:\t999\n")
         self.enterContext(patch.multiple(jobs, _PROC=self.proc, _CGROUP=self.cg, _HAS_PIDFD=True,
                                          _user=lambda uid: f"user{uid}"))
         self.enterContext(patch.object(os, "getuid", return_value=1000))
@@ -50,6 +56,275 @@ class WorkloadTests(unittest.TestCase):
         if disk is not None:
             (folder / "io").write_text(f"read_bytes: {disk}\nwrite_bytes: {disk}\n")
         return folder
+
+    def enable_reader(self, *, limit=8):
+        # Stand in for a pidfd with an ordinary disposable descriptor. Never
+        # open a real pidfd or send a signal in these tests.
+        self.open_pid.side_effect = lambda pid: os.open(self.proc / str(pid), os.O_DIRECTORY)
+        self.jobs._capacity = limit
+        self.addCleanup(self.jobs.clear)
+        return self.enterContext(patch.object(jobs.process_reader.fcntl, "ioctl"))
+
+    @staticmethod
+    def info(pid, *, mask=7, group=0, uids=(1000,) * 4, tgid=None):
+        # The UAPI interleaves user and group IDs. Make every GID distinct.
+        real, effective, saved, fs = uids
+        return struct.pack("=QQ11Ii", mask, group, pid, pid if tgid is None else tgid, 1,
+                           real, 10, effective, 11, saved, 12, fs, 13, 0)
+
+    def test_reader_rechecks_credentials_io_and_stat_when_task_is_idle(self):
+        folder = self.task(20, "a ) task", start=10)
+        ioctl = self.enable_reader()
+        ioctl.return_value = self.info(20)
+        with patch.object(jobs.process_reader, "Stat", wraps=jobs.process_reader.Stat) as parse:
+            first, = self.jobs.poll(1, {})["rows"]
+            self.assertTrue(first["canEnd"])
+            self.assertEqual(first["name"], "a ) task")
+            # The stat bytes stay identical across a credential and disk change.
+            ioctl.return_value = self.info(20, uids=(1000, 1000, 1000, 0))
+            (folder / "io").write_text("read_bytes: 30\nwrite_bytes: 40\n")
+            self.host(1200)
+            second, = self.jobs.poll(3, {})["rows"]
+            self.assertEqual((second["io"], second["cpu"]), (25, 0))
+            self.assertFalse(second["canEnd"])
+            self.assertEqual(self.jobs.view(dict(mine=True))["count"], 0)
+            self.assertEqual((parse.call_count, ioctl.call_count, self.open_pid.call_count), (1, 2, 1))
+            ioctl.return_value = self.info(20, mask=3)
+            self.task(20, "renamed", start=10, ticks=150, flags=0x200000)
+            self.host(1400)
+            changed, = self.jobs.poll(5, {})["rows"]
+            self.assertEqual((changed["name"], changed["cpu"], changed["canEnd"]), ("renamed", 25, False))
+            self.assertEqual(parse.call_count, 2)
+
+    def test_reader_never_authorizes_a_signal_from_cached_credentials(self):
+        folder = self.task(20)
+        ioctl = self.enable_reader()
+        ioctl.return_value = self.info(20)
+        row, = self.jobs.poll(1, {})["rows"]
+        self.assertTrue(row["canEnd"])
+        (folder / "status").write_text("Pid: 20\nUid: 1000 1000 0 1000\n")
+        self.assertEqual(self.jobs.signal(row["key"], False), "denied")
+        self.assertEqual(self.open_pid.call_count, 2)
+        ioctl.assert_called_once()
+        self.send.assert_not_called()
+
+    def test_reader_retries_recycled_pid_and_releases_departed_handles(self):
+        folder = self.task(20, start=1)
+        ioctl = self.enable_reader()
+        ioctl.return_value = self.info(20)
+        row, = self.jobs.poll(1, {})["rows"]
+        old = self.jobs._readers[20]
+        folder.rename(self.proc / "departed")
+        folder = self.task(20, "new", start=2, ticks=400)
+        self.host(1500)
+        ioctl.side_effect = ProcessLookupError
+        report = self.jobs.poll(3, {"selected": row["key"]})
+        self.assertNotIn("detail", report)
+        new, = report["rows"]
+        self.assertEqual((new["key"], new["name"], new["cpu"], new["io"]), ("20:2", "new", None, None))
+        self.assertEqual((old.directory, old.pidfd), (None, None))
+        self.assertEqual(self.jobs.signal(row["key"], False), "missing")
+        ioctl.side_effect = None
+        self.jobs.poll(4, {})
+        pinned = self.jobs._readers[20]
+        folder.rename(self.proc / "gone")
+        self.assertEqual(self.jobs.poll(5, {})["count"], 0)
+        self.assertEqual((pinned.directory, pinned.pidfd), (None, None))
+        self.send.assert_not_called()
+
+    def test_reader_falls_back_for_incomplete_or_wrong_identity(self):
+        self.task(20, uid=1001)
+        ioctl = self.enable_reader()
+        for data in (self.info(20, mask=1), self.info(20, mask=2), self.info(21), self.info(20, tgid=21)):
+            ioctl.return_value = data
+            row, = self.jobs.poll(1, {})["rows"]
+            self.assertEqual((row["uid"], row["canEnd"]), (1001, False))
+            self.assertFalse(self.jobs._readers)
+        self.send.assert_not_called()
+
+    def test_reader_only_reuses_verified_group_paths_for_one_sample(self):
+        group = self.cg / "same"
+        group.mkdir(parents=True)
+        for pid in (20, 21):
+            self.task(pid, group="/same")
+        ioctl = self.enable_reader()
+        # Supply the matching identity for each file descriptor.
+        ident = group.stat().st_ino
+
+        def info(fd, *_):
+            pid = next(pid for pid, reader in self.jobs._readers.items() if reader.pidfd == fd)
+            return self.info(pid, group=ident)
+
+        ioctl.side_effect = info
+        with patch.object(jobs, "_file", wraps=jobs._file) as read:
+            self.jobs.inspect(1)
+            self.assertEqual([call.args[1] for call in read.call_args_list].count("cgroup"), 1)
+            self.assertEqual([p.cgroup for p in self.jobs._processes.values()], ["/same", "/same"])
+            # The underlying cgroup can be renamed while its kernel ID is stable.
+            group.rename(self.cg / "renamed")
+            for pid in (20, 21):
+                self.task(pid, group="/renamed")
+            self.jobs.inspect(3)
+            self.assertEqual([p.cgroup for p in self.jobs._processes.values()], ["/renamed", "/renamed"])
+            read.reset_mock()
+            # A move between reads must not seed a path for the wrong ID.
+            ident += 99999
+            self.jobs.inspect(5)
+            self.assertEqual([call.args[1] for call in read.call_args_list].count("cgroup"), 2)
+
+    def test_reader_rechecks_foreign_io_and_drops_every_handle_on_clear(self):
+        self.task(20, uid=1234, disk=30)
+        ioctl = self.enable_reader()
+        ioctl.return_value = self.info(20, uids=(1234,) * 4)
+        with patch.object(os, "access", side_effect=(False, True, True)) as access:
+            self.assertEqual(self.jobs.inspect(1)["count"], 1)
+            pinned = self.jobs._readers[20]
+            self.assertIsNone(self.jobs._processes[20].disk)
+            self.assertEqual(self.jobs.inspect(3)["busiest"]["io"], [])
+            self.assertEqual(self.jobs._processes[20].disk, 60)
+            self.task(20, uid=1234, disk=40)
+            self.assertEqual(self.jobs.inspect(5)["leaders"]["io"]["value"], 10)
+            access.assert_called_with("io", os.R_OK, dir_fd=pinned.directory, effective_ids=True)
+        self.jobs.clear()
+        self.assertEqual((pinned.directory, pinned.pidfd), (None, None))
+        self.assertFalse(self.jobs._readers)
+
+    def test_release_readers_keeps_frozen_rows_selection_and_rates(self):
+        self.task(20, "writer", start=10)
+        self.task(21, "helper", parent=20, start=11)
+        ioctl = self.enable_reader()
+
+        def info(fd, *_):
+            pid = next(pid for pid, reader in self.jobs._readers.items() if reader.pidfd == fd)
+            return self.info(pid)
+
+        ioctl.side_effect = info
+        query = dict(mode="processes", selected="21:11", frozen=True)
+        self.jobs.poll(1, query)
+        self.task(21, "helper", parent=20, start=11, ticks=160, disk=30)
+        self.host(1200)
+        frozen = self.jobs.poll(3, query)
+        self.assertEqual((frozen["detail"]["cpu"], frozen["detail"]["io"]), (30, 20))
+        handles = list(self.jobs._readers.values())
+        self.jobs.release_readers()
+        self.jobs.release_readers()
+        self.assertTrue(all(item.pidfd is item.directory is None for item in handles))
+        self.assertFalse(self.jobs._readers)
+        self.task(21, "replacement", parent=20, start=12)
+        with (patch.object(jobs, "_file", side_effect=AssertionError),
+              patch.object(jobs, "_snapshot", side_effect=AssertionError)):
+            self.assertEqual(self.jobs.view(query), frozen)
+            filtered = self.jobs.view(dict(query, search="helper"))
+            self.assertEqual(filtered["count"], 1)
+            self.assertEqual(filtered["detail"]["key"], "21:11")
+        self.assertNotIn("detail", self.jobs.poll(5, query))
+        self.send.assert_not_called()
+
+    def test_reader_budget_and_exhaustion_do_not_limit_coverage(self):
+        for pid in (20, 21, 22):
+            self.task(pid)
+        ioctl = self.enable_reader(limit=1)
+        ioctl.side_effect = lambda fd, *_: self.info(next(iter(self.jobs._readers)))
+        self.assertEqual(self.jobs.poll(1, {})["count"], 3)
+        self.assertEqual(len(self.jobs._readers), 1)
+        pinned, = self.jobs._readers.values()
+        self.jobs._capacity = 3
+        self.open_pid.side_effect = OSError(errno.EMFILE, "limit")
+        self.assertEqual(self.jobs.inspect(3)["count"], 3)
+        self.assertFalse(self.jobs._readers)
+        self.assertIsNone(self.jobs._capacity)
+        self.assertEqual((pinned.directory, pinned.pidfd), (None, None))
+        self.assertEqual(self.jobs.signal("20:100", False), "missing")
+
+    def test_uncached_read_at_real_fd_limit_releases_readers_and_retries(self):
+        self.task(20)
+        ioctl = self.enable_reader(limit=1)
+        ioctl.return_value = self.info(20)
+        self.jobs.inspect(1)
+        pinned = self.jobs._readers[20]
+        self.task(21)
+        self.host(1200)
+        self.task(20, ticks=150, disk=30)
+
+        # Leave two slots for scandir and one counter. An uncached task
+        # needs a third slot for its directory until the cache is dropped.
+        with (self.proc / "stat").open() as scan, (self.proc / "uptime").open() as counter:
+            limit = max(scan.fileno(), counter.fileno()) + 1
+        with (patch.object(jobs, "_LINUX_PROC", self.proc),
+              patch.object(jobs.process_reader, "capacity", return_value=0) as capacity):
+            original = resource.getrlimit(resource.RLIMIT_NOFILE)
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (limit, original[1]))
+                report = self.jobs.poll(3, dict(sort="pid"))
+                again = self.jobs.inspect(5)
+            finally:
+                resource.setrlimit(resource.RLIMIT_NOFILE, original)
+            capacity.assert_called_once_with()
+        self.assertEqual([row["pid"] for row in report["rows"]], [20, 21])
+        self.assertEqual((report["rows"][0]["cpu"], report["rows"][0]["io"]), (25, 20))
+        self.assertEqual(again["count"], 2)
+        self.assertEqual((pinned.directory, pinned.pidfd), (None, None))
+        self.assertFalse(self.jobs._readers)
+        self.open_pid.assert_called_once_with(20)
+
+    def test_unverified_proc_pid_numbering_keeps_tasks_read_only(self):
+        self.task(20, start=1)
+        query = dict(mine=True, windows=[dict(pid=20, app="Editor")])
+        ioctl = self.enable_reader()
+        ioctl.return_value = self.info(20)
+        self.assertTrue(self.jobs.poll(0, query)["rows"][0]["canEnd"])
+        pinned = self.jobs._readers[20]
+        self.open_pid.reset_mock()
+        for status in ("NSpid:\t999\t999\n", "NSpid:\t123\n", "Pid:\t999\n", None):
+            with self.subTest(status=status):
+                if status is None:
+                    self.self_status.unlink()
+                else:
+                    self.self_status.write_text(status)
+                result = self.jobs.poll(1, dict(query, selected="20:1"))
+                row, = result["rows"]
+                self.assertFalse(row["canEnd"])
+                self.assertFalse(result["detail"]["canEnd"])
+                self.assertEqual(self.jobs.signal("20:1", True), "denied")
+                app = self.jobs.view(dict(query, mode="apps", selected="app:1000:editor"))
+                self.assertEqual(app["detail"]["windowOwners"], [])
+        self.assertEqual((pinned.directory, pinned.pidfd), (None, None))
+        self.open_pid.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_signal_rechecks_local_pid_numbering_on_the_uncached_reader(self):
+        self.task(20)
+        self.open_pid.side_effect = lambda pid: os.open(self.proc / str(pid), os.O_DIRECTORY)
+        # A kernel with pidfd signalling but no GET_INFO can still end a task.
+        with (patch.object(jobs, "_LINUX_PROC", self.proc),
+              patch.object(jobs.process_reader, "capacity", return_value=0)):
+            row, = self.jobs.poll(1, {})["rows"]
+            self.assertTrue(row["canEnd"])
+            self.self_status.write_text("NSpid:\t123\t999\n")
+            self.assertEqual(self.jobs.signal(row["key"], False), "denied")
+            self.open_pid.assert_not_called()
+            self.send.assert_not_called()
+
+    def test_reader_capacity_requires_local_pid_namespace_support_and_room(self):
+        reader = jobs.process_reader
+        access = self.enterContext(patch.object(os, "access", return_value=True))
+        self.enterContext(patch.object(os, "supports_effective_ids", {access}))
+        with patch("builtins.open", mock_open(read_data=b"NSpid:\t999\t1\n")):
+            self.assertEqual(reader.capacity(), 0)
+        self.open_pid.assert_not_called()
+        self.open_pid.side_effect = lambda pid: os.open(self.proc, os.O_DIRECTORY)
+        with (patch("builtins.open", mock_open(read_data=b"NSpid:\t999\n")),
+              patch.object(reader.fcntl, "ioctl", side_effect=OSError) as info,
+              patch.object(reader.resource, "getrlimit", return_value=(120, 512)) as limit,
+              patch.object(os, "listdir", return_value=["0", "1", "2"])):
+            self.assertEqual(reader.capacity(), 0)
+            info.side_effect = None
+            info.return_value = self.info(999)
+            self.assertEqual(reader.capacity(), 0)
+            limit.return_value = (151, 512)
+            self.assertEqual(reader.capacity(), 10)
+            access.return_value = False
+            self.assertEqual(reader.capacity(), 0)
 
     def test_service_search_before_ranking_and_related_jump(self):
         for n in range(35):
@@ -138,6 +413,31 @@ class WorkloadTests(unittest.TestCase):
         resumed = self.jobs.poll(3, dict(mode="processes"))
         self.assertEqual(resumed["rows"][0]["key"], "20:1")
         self.assertIsNone(resumed["rows"][0]["cpu"])
+
+    def test_startup_after_insights_or_app_tracking_discards_handles_and_rates(self):
+        ioctl = self.enable_reader()
+        ioctl.return_value = self.info(20)
+        startup = dict(mode="startup")
+        with patch("engine.startup.Startup"):
+            for mode in ("insights", "tracking"):
+                with self.subTest(mode=mode):
+                    self.jobs.clear()
+                    self.jobs.poll(1, startup)
+                    self.host(1000)
+                    self.task(20)
+                    self.jobs._capacity = 1
+                    if mode == "insights":
+                        self.jobs.inspect(2)
+                    else:
+                        self.jobs.app_leaders(2, [])
+                    pinned = self.jobs._readers[20]
+                    self.jobs.poll(3, startup)
+                    self.assertEqual((pinned.directory, pinned.pidfd), (None, None))
+                    self.assertFalse(self.jobs._processes)
+                    self.host(1200)
+                    self.task(20, ticks=150, disk=30)
+                    row, = self.jobs.poll(102, {})["rows"]
+                    self.assertEqual((row["cpu"], row["io"]), (None, None))
 
     def test_io_counters_use_exact_keys_and_require_both_directions(self):
         folder = self.task(20)
@@ -906,6 +1206,24 @@ class WorkloadTests(unittest.TestCase):
             row["name"] = "caller edit"
             self.assertEqual(self.jobs.view(flat)["rows"][0]["name"], "editor")
             check.assert_called_once_with(self.jobs._processes[20])
+
+    def test_collapsed_children_need_no_display_rows_until_selected_or_searched(self):
+        self.task(20, "writer")
+        self.task(21, "helper", parent=20)
+        self.task(22, "other", uid=1001)
+        query = dict(mode="apps", mine=True, windows=[dict(pid=20, app="Editor")])
+        with patch.object(jobs._Member, "row", autospec=True, side_effect=jobs._Member.row) as render:
+            group, = self.jobs.poll(1, query)["rows"]
+            self.assertEqual(group["members"], 2)
+            self.assertNotIn("detail", self.jobs.view(dict(query, selected=f"22:{jobs._HZ}")))
+            render.assert_not_called()
+            result = self.jobs.view(dict(query, selected=f"21:{jobs._HZ}"))
+            self.assertEqual(result["selectedParent"], group["key"])
+            self.assertFalse(result["detail"]["canEnd"])
+            self.assertNotIn("member", result["detail"])
+            self.assertEqual(render.call_count, 1)
+            self.assertEqual(self.jobs.view(dict(query, search="helper"))["rows"], [group])
+            self.assertEqual(render.call_count, 3)
 
     def test_group_and_selection_pages_track_live_order(self):
         self.task(20, "editor", pages=2)
