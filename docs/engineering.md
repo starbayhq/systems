@@ -76,7 +76,11 @@ The open panel or desktop window samples counters with the other readings and ch
 
 When both views are open, one helper writes the history file. The other reads it and calculates a live total. Each retries ownership as needed. Pausing, hiding or closing a view lets the active view take over after the last successful save. The login counter has a separate lock and follows the same rule. A hidden or paused view can still perform a scheduled check if neither view is active.
 
-The reader keeps its running total in memory. It also remembers up to 16 recent observations around counter resets and calendar boundaries in case a late checkpoint changes the starting point. When the writer publishes, only later observations can extend that checkpoint. Before exiting, a reader with unpublished observations tries to take the writer lock one last time. It rechecks the saved counters and recording preference before saving. If rapid changes exhaust the buffer, a missing interval counts as a gap. The helper times the start and end of each adapter read. If another view saved a newer baseline during the read, the next unambiguous reading supplies the delta.
+The reader keeps its running total in memory and remembers up to 16 observations around resets and calendar boundaries. A sleeping writer may miss a reset that the other view saw. The reader can fill in verified missing bytes if its readings fit entirely inside the writer’s uninterrupted interval. Overlapping reads and known disconnects cannot supply a correction. The calendar marks uncertain intervals as partial. Only later observations extend the new baseline.
+
+The checkpoints include the start and end of the latest read and the start of the uninterrupted interval, all on the monotonic clock. If Systems recovers bytes, it saves the cumulative correction in each direction. This lets a third reader recognize bytes another view already recovered. Older files supply a baseline without requiring these fields.
+
+Before exiting, a reader with unpublished observations tries to take the writer lock one last time. It rechecks the saved counters and recording preference before saving. If rapid changes exhaust the buffer, a missing interval counts as a gap. The helper times the start and end of each adapter read. If another view saved a newer baseline during the read, the next unambiguous reading supplies the delta.
 
 A transfer spanning a local date change counts once toward the cumulative total. If both samples were in the same month it also counts toward that month. Systems leaves those bytes out of periods it cannot identify. Both adjacent dates may describe the same transfer. Never add the excluded amounts together. **Partial** indicates missing readings or an unresolved older flag. Missing periods never appear as days of zero usage.
 
@@ -119,6 +123,8 @@ The app close confirmation records the exact Wayland handles, addresses, app IDs
 The NVIDIA app view queries the selected awake card on demand. Where available it merges duplicate graphics and compute clients, then groups verified processes belonging to the current user. The table shows up to eight rows ordered by measured graphics memory. The activity column uses the highest of the member processes’ latest measured streaming multiprocessor activity readings in the previous second. These percentages can overlap. The driver reports PIDs without start times, so this read-only attribution is approximate.
 
 ### Runtime
+
+The current interface is in English.
 
 QML lets the widget share Omarchy’s keyboard handling, theme and panel placement. Small JavaScript functions format readings. The helper runs in a separate Python process so that reading devices and grouping processes stay off the UI thread. The standard library handles procfs, sysfs, local filesystems and the optional NVIDIA driver interface without a package installer.
 

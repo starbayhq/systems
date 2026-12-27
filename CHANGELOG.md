@@ -7,8 +7,8 @@
 - Systems rechecks network counters on wake and reconnect. After a pause, recording controls wait until the active writer is known. If saving a change fails as the panel closes, the bar reports it on reopening.
 - A slow drive can take longer to show its free space without holding up the other readings. Drive warnings stay visible during the check. Mount controls wait for a verified result.
 - Tasks and Insights use less CPU on supported Linux systems. Missing processor readings no longer keep Tasks refreshing faster than your chosen interval.
-- The active view takes over network history when the other view pauses or goes off-screen. Systems preserves observed reconnects and date changes during handoff.
-- Closing the panel or window lets an accepted request to stop recording finish. An older request to start saving can no longer reverse a newer choice to stop.
+- The active view takes over network history when the other view pauses or goes off-screen. Systems preserves observed reconnects and date changes and can recover verified bytes when one view misses a counter reset.
+- Closing the panel or window lets an accepted request to stop recording finish. If a recording change fails during close, the desktop stays open so you can retry. An older request to start saving can no longer reverse a newer choice to stop.
 - Hidden desktop windows suspend live scans and free the sampler’s memory after a minute. Returning keeps recent readings and shows a gap in the graph for the time away. A manual pause survives workspace changes.
 - Network history explains bytes counted across midnight. Focus a marked day or month to see the exact amounts.
 - Options shows the running build. Desktop updates keep a [rollback option](INSTALL.md#recover-a-previous-desktop-build) and clean up verified older builds.
