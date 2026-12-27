@@ -1,7 +1,8 @@
 """Measure the desktop window and helper together on Deck's private Sway display.
 
-Use real local counters with disposable app state. Only aggregate timings
-leave the temporary directory. The compositor is outside the measurement.
+Use real local counters with disposable app state. Only aggregate readings
+leave the temporary directory. Report window and helper CPU time separately
+as well as together. The compositor is outside the measurement.
 """
 
 import argparse
@@ -107,10 +108,26 @@ def clocks(pid, app):
         yield clock.value, Path(f"/proc/{process}")
 
 
-def combined(pair):
-    a, b = (benchmark.sample(*proc) for proc in pair)
+def combined(a, b):
     pss = None if a.pss is None or b.pss is None else a.pss + b.pss
     return benchmark.Sample(a.wall, a.cpu + b.cpu, a.rss + b.rss, pss)
+
+
+def summary(page, pairs):
+    # The same two process clock readings supply the breakdown and total.
+    # Rounding the time for each process can change the sum by 0.001 ms.
+    idle = page == "paused"
+    result = benchmark.summary(page, 8000 if idle else 2000, [combined(*pair) for pair in pairs])
+    if idle:
+        result["idle_ms"] = result.pop("actual_ms")
+        result.pop("cpu_ms_per_refresh")
+        result.pop("requested_ms")
+        result["refreshes"] = 0
+    else:
+        for name, samples in zip(("window", "helper"), zip(*pairs)):
+            elapsed = samples[-1].cpu - samples[0].cpu
+            result[name + "_cpu_ms_per_refresh"] = round(elapsed / 1e6 / result["refreshes"], 3)
+    return result
 
 
 def measure(folder, *, extended=False):
@@ -144,18 +161,12 @@ def measure(folder, *, extended=False):
                         raise RuntimeError("Unexpected measurement order")
                     if pair is None:
                         pair = list(clocks(child.pid, entry.parent))
-                    readings.append(combined(pair))
+                    readings.append(tuple(benchmark.sample(*proc) for proc in pair))
                     if len(readings) == (2 if page == "paused" else 9):
                         break
                 else:
                     raise RuntimeError("Incomplete measurement")
-                result = benchmark.summary(page, 8000 if page == "paused" else 2000, readings)
-                if page == "paused":
-                    result["idle_ms"] = result.pop("actual_ms")
-                    result.pop("cpu_ms_per_refresh")
-                    result.pop("requested_ms")
-                    result["refreshes"] = 0
-                print(json.dumps(result), flush=True)
+                print(json.dumps(summary(page, readings)), flush=True)
             if child.wait(timeout=3):
                 raise RuntimeError("Unexpected exit")
         finally:

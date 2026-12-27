@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import benchmark as bench
+import benchmark_window
 
 
 class BenchmarkTest(unittest.TestCase):
@@ -49,6 +50,23 @@ class BenchmarkTest(unittest.TestCase):
                                       cpu_ms_per_refresh=10, cpu_percent=0.5, rss_mib=2, pss_mib=0.75))
         readings[-1] = readings[-1]._replace(pss=None)
         self.assertIsNone(bench.summary("example", 2000, readings)["pss_mib"])
+
+    def test_window_and_helper_costs_use_the_same_intervals(self):
+        def pair(second, window_ms, helper_ms):
+            wall = second * 1_000_000_000
+            return (bench.Sample(wall, window_ms * 1_000_000, 1024, 512),
+                    bench.Sample(wall + 1, helper_ms * 1_000_000, 2048, 768))
+
+        samples = [pair(0, 4, 21), pair(2, 7, 28), pair(4, 8, 33)]
+        report = benchmark_window.summary("tasks", samples)
+        self.assertEqual(report["refreshes"], 2)
+        self.assertEqual(report["window_cpu_ms_per_refresh"], 2)
+        self.assertEqual(report["helper_cpu_ms_per_refresh"], 6)
+        self.assertEqual(report["cpu_ms_per_refresh"], 8)
+        self.assertEqual(report["pss_mib"], 1.25)
+        idle = benchmark_window.summary("paused", [samples[0], pair(8, 4, 21)])
+        self.assertEqual((idle["idle_ms"], idle["refreshes"]), (8000, 0))
+        self.assertFalse(any("per_refresh" in key for key in idle))
 
     def test_cadence_drift_is_rejected(self):
         start = bench.Sample(0, 0, 1024, None)
