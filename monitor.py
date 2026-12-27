@@ -13,6 +13,21 @@ from engine.history import History
 from engine.trends import RANGES, Trends
 
 
+def _clocks():
+    # CLOCK_BOOTTIME ages charts across suspend. Checkpoints use monotonic
+    # time so observations from different helpers remain comparable.
+    return time.monotonic(), time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def _interrupted(start, end):
+    if start is None:
+        return False
+    awake = end[0] - start[0]
+    # Four missed readings at the slowest refresh also invalidate rates if
+    # the entire session was frozen without a kernel suspend.
+    return awake > 20 or end[1] - start[1] - awake > .25
+
+
 def checkpoint(traffic, history):
     # Use the window's accounting objects without touching any live graph,
     # device or workload baseline.
@@ -34,9 +49,12 @@ def resource_checkpoint(trends=None):
             from engine.instruments import Instruments
             devices = Instruments()
             try:
+                start = _clocks()
                 wall = time.time()
                 meters = devices.history_sample()
-                trends.sample(meters, time.monotonic(), wall)
+                end = _clocks()
+                if not _interrupted(start, end):
+                    trends.sample(meters, end[0], wall)
             finally:
                 devices.close()
     finally:
@@ -144,42 +162,51 @@ class Panel:
             if self.listing and query is not None:
                 return {"seq": seq, "jobs": self.present(self.work.view(query))}
             raise ValueError("no workload snapshot")
-        # Linux's monotonic clock stops during suspend. Boottime keeps
-        # advancing, so chart points age even across helper restarts. The
-        # on-disk checkpoints still use monotonic time to order observations.
-        now = time.monotonic()
-        uptime = time.clock_gettime(time.CLOCK_BOOTTIME)
-        offset = uptime - now
-        gap = False
-        if self._last_poll is not None:
-            previous, previous_offset = self._last_poll
-            # Four missed readings at the slowest refresh rate also make
-            # rates stale, e.g. if the whole session was frozen.
-            gap = offset - previous_offset > .25 or now - previous > 20
-        result = {"seq": seq, "at": uptime, "uptime": int(uptime)}
+        start = _clocks()
+        gap = _interrupted(self._last_poll, start)
+        effect = None
         if operation == "signal":
             key, force = message.get("key"), message.get("force")
             if not self.listing or query is None or not isinstance(key, str) or type(force) is not bool:
                 raise ValueError("incorrect selection")
-            result["effect"] = (self.work.signal(key, force)
-                                if not gap and key == self.selected == query.get("selected") else "denied")
+            # Never replay a signal if sleep interrupts the following scan.
+            effect = (self.work.signal(key, force)
+                      if not gap and key == self.selected == query.get("selected") else "denied")
         elif operation not in ("tick", "restart"):
             raise ValueError("unknown operation")
 
-        self._last_poll = now, offset
-        if operation == "restart" or gap:
-            self.reset_live()
-        if gap:
-            result["afterGap"] = True
-        self.selected = None
-        # An in-flight sample must not cross a change of recording consent.
-        wall = time.time()
+        for _ in range(2):
+            self._last_poll = start
+            if operation == "restart" or gap:
+                self.reset_live()
+            self.selected = None
+            now, uptime = start
+            wall = time.time()
+            result = self._collect(message, query, inspect, now)
+            # If the computer slept during a device or process read, discard
+            # the mixed snapshot before it can enter any history or graph.
+            end = _clocks()
+            if not _interrupted(start, end):
+                self._record(message, result, not inspect and query is None, now, wall)
+                end = _clocks()
+                if not _interrupted(start, end):
+                    result.update(seq=seq, at=uptime, uptime=int(uptime))
+                    if gap:
+                        result["afterGap"] = True
+                    if effect is not None:
+                        result["effect"] = effect
+                    return result
+                # A history write can itself block across suspend. Retain
+                # its outcome and refresh without replaying a settings edit.
+                effect = result.get("effect", effect)
+                message = message | {"op": "restart"}
+            start, gap = end, True
+        self.reset_live()
+        raise ValueError("interrupted readings")
+
+    def _collect(self, message, query, inspect, now):
+        result = {}
         detail = message.get("detail")
-        recording = message.get("recordHistory")
-        revision = message.get("recordingRevision")
-        if not (operation == "tick" and detail == "network" and type(recording) is bool
-                and not inspect and query is None):
-            recording = None
         track = (message.get("trackApps") is True and detail in ("cpu", "memory", "disk")
                  and query is None and not inspect)
         gpu = isinstance(detail, str) and detail.startswith("gpu:") and query is None and not inspect
@@ -196,22 +223,6 @@ class Panel:
                 if clients.query_failed:
                     report["queryFailed"] = True
             result["gpuReport"] = dict(key=detail, data=report)
-        for meter in result["meters"]:
-            if meter["kind"] == "network":
-                network = self.devices.network
-                meter["session"] = self.traffic.sample(network.totals, network.sampled_at, wall=network.wall,
-                                                       read_start=network.read_start)
-                if self.history:
-                    meter["history"] = self.history.sample(
-                        network.totals, network.sampled_at, network.wall, meter["session"], recording=recording,
-                        expected_revision=revision if isinstance(revision, str) else "",
-                        read_start=network.read_start,
-                        known_day=message.get("historyDay") if recording is None else None)
-                    meter["recording"] = self.history.recording
-                    meter["recordingRevision"] = self.history.revision
-                    meter["historyReadOnly"] = self.history.read_only
-                    if recording is not None and self.history.recording is not recording:
-                        result["effect"] = "traffic.settingFailed"
         if (message.get("networkApps") is True and detail == "network" and not inspect and query is None
                 and type(message.get("networkCycle")) is int):
             # A rapid off/on can arrive as a single request. Discard the
@@ -223,8 +234,6 @@ class Panel:
             result["networkApps"] = self.app_network.sample(time.monotonic(), message.get("windows", []))
         else:
             self.app_network = None
-        if self.trends:
-            self.resources(message, result, not inspect and query is None, now, wall)
         if self.work is None and (inspect or query is not None or track):
             from engine.workloads import Workloads
             self.work = Workloads()
@@ -246,6 +255,32 @@ class Panel:
         self.inspecting = inspect
         self.listing = query is not None
         return result
+
+    def _record(self, message, result, visible, now, wall):
+        # An in-flight sample must not cross a change of recording consent.
+        recording = message.get("recordHistory")
+        revision = message.get("recordingRevision")
+        if not (visible and message.get("op", "tick") == "tick" and message.get("detail") == "network"
+                and type(recording) is bool):
+            recording = None
+        for meter in result["meters"]:
+            if meter["kind"] == "network":
+                network = self.devices.network
+                meter["session"] = self.traffic.sample(network.totals, network.sampled_at, wall=network.wall,
+                                                       read_start=network.read_start)
+                if self.history:
+                    meter["history"] = self.history.sample(
+                        network.totals, network.sampled_at, network.wall, meter["session"], recording=recording,
+                        expected_revision=revision if isinstance(revision, str) else "",
+                        read_start=network.read_start,
+                        known_day=message.get("historyDay") if recording is None else None)
+                    meter["recording"] = self.history.recording
+                    meter["recordingRevision"] = self.history.revision
+                    meter["historyReadOnly"] = self.history.read_only
+                    if recording is not None and self.history.recording is not recording:
+                        result["effect"] = "traffic.settingFailed"
+        if self.trends:
+            self.resources(message, result, visible, now, wall)
 
     def close(self):
         self.app_network = None

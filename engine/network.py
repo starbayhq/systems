@@ -1,6 +1,7 @@
 """Per-interface traffic and system-wide TCP retransmissions."""
 
 import time
+from datetime import date
 from pathlib import Path
 
 
@@ -63,11 +64,29 @@ class Network:
         self._last = self._tcp = None
 
     def _read(self):
-        self.read_start = time.monotonic()
-        lines = _lines(self.proc / "net/dev")
-        # The kernel fills the file somewhere within this interval. A writer
-        # change inside it makes the order ambiguous, even before parsing.
-        self.sampled_at, self.wall = time.monotonic(), time.time()
+        # A counter fetched before sleep or midnight cannot take the date
+        # of a later timestamp. Retry once, timing the new read independently
+        # so writers can still reject an overlapping checkpoint.
+        for _ in range(2):
+            boot = time.clock_gettime(time.CLOCK_BOOTTIME)
+            wall = time.time()
+            day = date.fromtimestamp(wall)
+            start = time.monotonic()
+            lines = _lines(self.proc / "net/dev")
+            end, stamp = time.monotonic(), time.time()
+            uptime = time.clock_gettime(time.CLOCK_BOOTTIME) - boot
+            elapsed = end - start
+            if elapsed > 20 or uptime - elapsed > .25 or abs(stamp - wall - elapsed) > .25:
+                self._last = None
+            elif date.fromtimestamp(stamp) == day:
+                self.read_start, self.sampled_at, self.wall = start, end, stamp
+                break
+        else:
+            # Neither read was reliable. An absent timestamp lets both
+            # accounting paths keep their previous baseline for the next poll.
+            self.read_start = self.sampled_at = self.wall = self._last = None
+            self.totals = {}
+            return {}
         links = _links(lines, self.sys)
         self.totals = {name: counters[:2] for name, counters in links.items()}
         return links

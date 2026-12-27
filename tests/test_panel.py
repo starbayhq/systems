@@ -44,10 +44,12 @@ class PanelTests(unittest.TestCase):
 
     def test_health_uses_live_snapshot_and_resets_on_resume(self):
         self.devices.read.return_value = [dict(kind="cpu", key="cpu", facts=[["Pressure (10s)", 9, "%"]])]
-        with patch.object(monitor.time, "monotonic", side_effect=[5, 7, 8]):
+        with patch.object(monitor, "_clocks", return_value=(5, 5)) as clocks:
             self.assertFalse(self.panel.reply(dict(seq=1))["health"]["issues"])
+            clocks.return_value = (7, 7)
             result = self.panel.reply(dict(seq=2))
             self.assertEqual(result["health"]["issues"][0]["reason"], "waitCpu")
+            clocks.return_value = (8, 8)
             self.assertFalse(self.panel.reply(dict(seq=3, op="restart"))["health"]["issues"])
         self.collector.assert_not_called()
         self.work.inspect.assert_not_called()
@@ -132,8 +134,8 @@ class PanelTests(unittest.TestCase):
             counter.assert_not_called()
             counter.return_value.sample.return_value = dict(warming=True)
             for start in (10, 12):
-                with patch.object(monitor.time, "monotonic", side_effect=[start, start + .3]), \
-                     patch.object(monitor.time, "clock_gettime", return_value=start):
+                with patch.object(monitor.time, "monotonic", return_value=start + .3), \
+                     patch.object(monitor, "_clocks", return_value=(start, start)):
                     result = self.panel.reply(request)
                 self.assertTrue(result["networkApps"]["warming"])
                 self.assertEqual(result["at"], start)
@@ -326,6 +328,15 @@ class PanelTests(unittest.TestCase):
             self.devices.history_sample.assert_called_once()
             trends.return_value.sample.assert_called_once()
             self.devices.close.assert_called_once()
+
+    def test_interrupted_resource_checkpoint_cannot_fill_a_sleep_gap(self):
+        trends = Mock()
+        with patch.object(monitor, "_clocks", side_effect=[(10, 10), (11, 121)]):
+            monitor.resource_checkpoint(trends)
+        self.devices.history_sample.assert_called_once()
+        self.devices.close.assert_called_once()
+        trends.sample.assert_not_called()
+        trends.close.assert_called_once()
 
     def test_network_checkpoint_never_loads_live_panel_collectors(self):
         # A fresh interpreter matches the five-minute bar process. In-process
@@ -599,15 +610,89 @@ print(" ".join(sorted(sys.modules)))
         self.assertEqual(next_tick["meters"][0]["interfaces"][0]["read"], 20)
         self.devices.reset.assert_called_once()
 
+    def test_sleep_during_collection_restarts_all_live_rates_before_recording(self):
+        self.private_network()
+        self.devices.reset.side_effect = lambda: setattr(self.devices, "network", monitor.Network())
+        panel = self.persistent_panel()
+        clocks = self.enterContext(patch.object(monitor, "_clocks", return_value=(10, 10)))
+        self.counters(100)
+        panel.reply(dict(seq=1, query={}))
+        self.counters(140)
+        clocks.return_value = (12, 12)
+
+        def scan(now, query):
+            if now == 12:
+                clocks.return_value = (13, 3613)
+                self.counters(180)
+                return {"rows": [{"cpu": 90}]}
+            return {"rows": [{"cpu": None}]}
+
+        self.work.poll.side_effect = scan
+        with patch.object(panel.history, "sample", wraps=panel.history.sample) as sample:
+            result = panel.reply(dict(seq=2, query={}))
+            sample.assert_called_once()
+        self.assertTrue(result["afterGap"])
+        self.assertEqual((result["at"], result["uptime"]), (3613, 3613))
+        self.assertIsNone(result["jobs"]["rows"][0]["cpu"])
+        meter = result["meters"][0]
+        self.assertIsNone(meter["seconds"])
+        self.assertEqual(meter["session"]["download"], 80)
+        self.assertEqual(meter["history"]["total"], [80, 0])
+        self.devices.reset.assert_called_once()
+        self.work.clear.assert_called_once()
+        clocks.return_value = (15, 3615)
+        self.assertNotIn("afterGap", panel.reply(dict(seq=3, query={})))
+
+    def test_sleep_during_history_write_does_not_repeat_a_setting(self):
+        self.private_network()
+        self.counters(200)
+        self.panel.history = history = Mock(recording=True)
+        clocks = self.enterContext(patch.object(monitor, "_clocks", return_value=(10, 10)))
+
+        def save(*args, **kwargs):
+            clocks.return_value = (11, 111)
+
+        history.sample.side_effect = save
+        result = self.panel.reply(dict(seq=1, detail="network", recordHistory=False))
+        self.assertEqual([call.kwargs["recording"] for call in history.sample.call_args_list], [False, None])
+        self.assertEqual(result["effect"], "traffic.settingFailed")
+        self.assertTrue(result["afterGap"])
+        self.assertEqual(result["at"], 111)
+
+    def test_signal_sent_once_if_the_following_scan_is_interrupted(self):
+        key = "12:321"
+        self.work.poll.return_value = {"detail": dict(key=key, visible=True, canEnd=True)}
+        self.work.signal.return_value = "sent"
+        clocks = self.enterContext(patch.object(monitor, "_clocks", return_value=(10, 10)))
+        self.panel.reply(dict(seq=1, query={"selected": key}))
+
+        def read(*args, **kwargs):
+            clocks.return_value = (42, 42)
+            return []
+
+        self.devices.read.side_effect = read
+        result = self.panel.reply(dict(seq=2, op="signal", force=False, key=key, query={"selected": key}))
+        self.work.signal.assert_called_once_with(key, False)
+        self.assertEqual(result["effect"], "sent")
+        self.assertTrue(result["afterGap"])
+
+    def test_repeated_interruption_never_loops_or_publishes_a_mixed_reading(self):
+        with patch.object(monitor, "_clocks", side_effect=[(10, 10), (11, 111), (12, 212)]):
+            with self.assertRaises(ValueError):
+                self.panel.reply(dict(seq=1, query={}))
+        self.assertEqual(self.devices.read.call_count, 2)
+        self.assertFalse(self.panel.listing)
+        self.assertIsNone(self.panel.selected)
+
     def test_stale_live_target_cannot_receive_a_signal(self):
         key = "12:321"
         self.work.poll.return_value = {"detail": dict(key=key, visible=True, canEnd=True)}
         for frozen, sleeping in ((32, 32), (2, 3602)):
             with self.subTest(frozen=frozen, sleeping=sleeping), \
-                 patch.object(monitor.time, "monotonic", side_effect=[30, 30 + frozen]), \
-                 patch.object(monitor.time, "clock_gettime", side_effect=[30, 30 + sleeping]):
+                 patch.object(monitor, "_clocks", return_value=(30, 30)) as clocks:
                 self.panel.reply(dict(seq=1, query={"selected": key}))
                 self.assertEqual(self.panel.selected, key)
+                clocks.return_value = (30 + frozen, 30 + sleeping)
                 result = self.panel.reply(dict(seq=2, op="signal", force=True,
                                                query={"selected": key}, key=key))
                 self.assertTrue(result["afterGap"])
@@ -673,8 +758,9 @@ print(" ".join(sorted(sys.modules)))
     def test_profile_expires_and_refreshes_on_return_and_resume(self):
         self.work.inspect.return_value = {}
         with patch("engine.profile.profile", return_value=[]) as read, \
-             patch.object(monitor.time, "monotonic", side_effect=[1, 20, 31, 32, 33, 34]):
-            for seq in range(6):
+             patch.object(monitor, "_clocks") as clocks:
+            for seq, now in enumerate([1, 20, 31, 32, 33, 34]):
+                clocks.return_value = (now, now)
                 self.panel.reply(dict(seq=seq, op="restart" if seq == 5 else "tick", insights=seq != 3))
             self.assertEqual(read.call_count, 4)
 
