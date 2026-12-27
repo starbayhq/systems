@@ -410,7 +410,98 @@ class HistoryTests(unittest.TestCase):
             owner.sample({"a": (820, 950)}, 7, NOON + 6)
             self.assertEqual(reader.sample({"a": (830, 960)}, 8, NOON + 7)["total"], [34, 66])
 
-    def test_reader_sees_reset_before_writer_and_never_commits_its_estimate(self):
+    def test_handoff_keeps_an_observed_reconnect_after_a_paused_writer(self):
+        with self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader:
+            writer.sample({"a": (100, 100)}, 1, NOON)
+            saved = self.path.read_bytes()
+            reader.sample({"a": (130, 105)}, 2, NOON + 1)
+            reader.sample({}, 3, NOON + 2)
+            reader.sample({"a": (5000, 6000)}, 4, NOON + 3)
+            reader.sample({"a": (5010, 6001)}, 5, NOON + 4)
+            self.assertEqual(self.path.read_bytes(), saved)
+            writer.close()
+            adopted = reader.sample({"a": (5020, 6002)}, 6, NOON + 5)
+            self.assertTrue(adopted["gapTotal"])
+            for period in ("today", "month", "total"):
+                self.assertEqual(adopted[period], [50, 7])
+        self.assertEqual(json.loads(self.path.read_bytes())["total"], [50, 7])
+
+    def test_late_writer_flush_does_not_erase_a_later_disconnect(self):
+        login = self.path.with_name("login")
+        with (self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader,
+              closing(Traffic(True, login)) as first, closing(Traffic(True, login, follow=True)) as second):
+            def update(history, traffic, stamp, count):
+                totals = {"a": (count, count)} if count else {}
+                wall = NOON + stamp
+                session = traffic.sample(totals, stamp, wall=wall)
+                return history.sample(totals, stamp, wall), session
+
+            update(writer, first, 1, 100)
+            update(writer, first, 2, 120)
+            for stamp, count in enumerate((130, 0, 5000, 5010), 3):
+                update(reader, second, stamp, count)
+            # Both files now publish t=2. The later disconnect still matters.
+            writer.close()
+            first.close()
+            history, session = update(reader, second, 7, 5020)
+            self.assertEqual(session["download"], 50)
+            self.assertEqual(history["total"], [50, 50])
+            self.assertTrue(history["gapTotal"])
+        self.assertEqual(json.loads(login.read_bytes())["bytes"], [50, 50])
+        self.assertEqual(json.loads(self.path.read_bytes())["total"], [50, 50])
+
+    def test_reader_keeps_totals_across_repeated_disconnects_while_writer_is_paused(self):
+        login = self.path.with_name("login")
+        with (self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader,
+              closing(Traffic(True, login)) as first, closing(Traffic(True, login, follow=True)) as second):
+            initial = {"a": (100, 200)}
+            writer.sample(initial, 1, NOON)
+            first.sample(initial, 1, wall=NOON)
+            saved = self.path.read_bytes(), login.read_bytes()
+            for i in range(30):
+                baseline = 1000 * (i + 1)
+                for t, links in enumerate(({}, {"a": (baseline, baseline)},
+                                           {"a": (baseline + 5, baseline + 2)}), 3 * i + 2):
+                    preview = reader.sample(links, t, NOON + t)
+                    session = second.sample(links, t, wall=NOON + t)
+                self.assertEqual(preview["total"], [5 * (i + 1), 2 * (i + 1)])
+                self.assertEqual(session["download"], preview["total"][0])
+            self.assertEqual((self.path.read_bytes(), login.read_bytes()), saved)
+            writer.close()
+            first.close()
+            adopted = reader.sample(links, t + 1, NOON + t + 1)
+            second.sample(links, t + 1, wall=NOON + t + 1)
+            self.assertEqual(adopted["today"], [150, 60])
+            self.assertTrue(adopted["gapTotal"])
+        self.assertEqual(json.loads(login.read_bytes())["bytes"], [150, 60])
+        self.assertEqual(json.loads(self.path.read_bytes())["total"], [150, 60])
+
+    def test_handoff_attributes_readings_after_the_first_one_in_a_new_month(self):
+        midnight = datetime(2025, 2, 1).timestamp()
+        with self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader:
+            writer.sample({"a": (100, 200)}, 1, midnight - 1)
+            reader.sample({"a": (130, 220)}, 2, midnight)
+            reader.sample({"a": (150, 230)}, 3, midnight + 1)
+            writer.close()
+            result = reader.sample({"a": (160, 240)}, 4, midnight + 2)
+            self.assertEqual(result["today"], [30, 20])
+            self.assertEqual(result["month"], [30, 20])
+            self.assertEqual(result["total"], [60, 40])
+            self.assertEqual(result["unassignedMonth"], [30, 20])
+
+    def test_reader_reloads_calendar_after_clock_moves_forward_and_back(self):
+        midnight = datetime(2025, 2, 1).timestamp()
+        with self.history() as writer, closing(History(self.path, "boot-a", follow=True)) as reader:
+            writer.sample({"a": (100, 100)}, 1, midnight - 12)
+            first = reader.sample({"a": (110, 100)}, 2, midnight - 11)
+            writer.sample({"a": (120, 100)}, 3, midnight)
+            writer.sample({"a": (130, 100)}, 4, midnight + 1)
+            writer.sample({"a": (140, 100)}, 5, midnight - 8)
+            refreshed = reader.sample({"a": (150, 100)}, 6, midnight - 7, known_day=first["day"])
+            self.assertEqual(refreshed["months"][0]["date"], "2025-02")
+            self.assertEqual(refreshed["days"][0]["download"], 10)
+
+    def test_reader_prefers_newer_writer_evidence_and_keeps_subsequent_observations(self):
         with self.history() as owner, closing(History(self.path, "boot-a", follow=True)) as reader:
             owner.sample({"a": (100, 200)}, 1, NOON)
             saved = self.path.read_bytes()
@@ -432,9 +523,12 @@ class HistoryTests(unittest.TestCase):
             reader.sample({"a": (980, 960)}, 6, NOON + 5)
             owner.close()
             adopted = reader.sample({"a": (985, 965)}, 7, NOON + 6)
-            self.assertEqual(adopted["total"], [25, 40])
+            # The writer confirmed the disconnect. The reader then measured
+            # another 85/15 from the first comparable reading after reconnect.
+            self.assertEqual(adopted["total"], [110, 55])
+            self.assertTrue(adopted["gapTotal"])
             self.assertFalse(reader.read_only)
-        self.assertEqual(json.loads(self.path.read_bytes())["total"], [25, 40])
+        self.assertEqual(json.loads(self.path.read_bytes())["total"], [110, 55])
 
     def test_reader_reopens_a_checkpoint_replaced_between_open_and_stat(self):
         with self.history() as owner, closing(History(self.path, "boot-a", follow=True)) as reader:
@@ -519,7 +613,7 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(result["total"], [40, 60])
             self.assertEqual(result["today"], [40, 60])
 
-    def test_reader_refreshes_a_projected_transfer_when_its_amount_changes(self):
+    def test_reader_counts_transfers_after_its_first_midnight_reading(self):
         midnight = datetime(2025, 1, 31).timestamp()
         with self.history() as owner, closing(History(self.path, "boot-a", follow=True)) as reader:
             owner.sample({"a": (10, 20)}, 1, midnight - 1)
@@ -527,8 +621,9 @@ class HistoryTests(unittest.TestCase):
             first = reader.sample({"a": (15, 21)}, 2, midnight)
             second = reader.sample({"a": (16, 22)}, 3, midnight + 1, known_day=first["day"])
             self.assertEqual(first["days"][1]["unassigned"], [5, 1])
-            self.assertEqual(second["unassignedToday"], [6, 2])
-            self.assertEqual(second["days"][1]["unassigned"], [6, 2])
+            self.assertEqual(second["unassignedToday"], [5, 1])
+            self.assertEqual(second["today"], [1, 1])
+            self.assertNotIn("days", second)
             self.assertEqual(self.path.read_bytes(), saved)
             owner.sample({"a": (15, 21)}, 2, midnight)
             final = reader.sample({"a": (16, 22)}, 4, midnight + 2, known_day=first["day"])

@@ -75,11 +75,51 @@ def _changes(previous, current):
     return delta, gap
 
 
+class Observations:
+    """Unpublished readings from a second view, never written by a reader."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._source = self._baseline = None
+        self._points = []
+        self._first = False
+
+    def after(self, source, stamp):
+        # A writer's last flush can arrive late. Discard only observations
+        # it already covers, or all of them if the source changed.
+        if self._source != source or self._baseline is None or stamp < self._baseline:
+            self.reset()
+        self._source, self._baseline = source, stamp
+        self._points = [point for point in self._points if point[0] > stamp]
+        if len(self._points) == 1:
+            self._first = True
+        return self._points
+
+    def remember(self, stamp, links, gap, day=None):
+        # Within a continuous run the endpoints give the exact same delta.
+        # Keep both sides of date changes and counter resets.
+        points = self._points
+        first = not points or gap or points[-1][2] != day
+        if not first and not self._first:
+            points.pop()
+        points.append((stamp, links, day))
+        self._first = first
+        if len(points) > 16:
+            # Bound memory under extreme adapter churn. An empty baseline
+            # marks the missing interval instead of counting across it.
+            points.pop(0)
+            when, _, period = points[0]
+            points[0] = (when, {}, period)
+
+
 class Traffic:
     def __init__(self, persist=False, path=None, *, follow=False):
         self._started = self._last = self._saved = None
         self._bytes = [0, 0]
         self._previous = {}
+        self._observed = Observations()
         self._path = path
         self._follow = follow
         self._retry_reader = False
@@ -89,23 +129,27 @@ class Traffic:
             self._file = None
             self._retry_reader = follow
 
-    def _restore(self, now, wall, handoff):
+    def _restore(self, now, handoff):
         try:
             state = json.loads(self._file.read(_LIMIT))
             started, last, counts, previous = (state[k] for k in ("started", "last", "bytes", "links"))
             # A closing window may have flushed a newer sample after this
             # window read the adapters. Never replace it with older counters.
-            if (_time(started) and started > 0 and (started <= wall or started == self._started)
+            # A clock correction can put the start date in the future. The
+            # file is scoped to this login and "last" uses monotonic time.
+            if (_time(started) and started > 0
                     and _time(last) and (last <= now or handoff)
                     and _valid(counts) and isinstance(previous, dict)
                     and all(_valid(pair) for pair in previous.values())):
-                # While the same checkpoint is on disk, keep what this
-                # reader observed before a disconnect or reset. Always take
-                # the writer's final baseline when acquiring the lock.
-                if not self._file.writable() and last == self._saved and started == self._started:
+                # If the writer remained paused, the reader may have the
+                # only evidence of a disconnect. Keep it through handoff
+                # only when the last published baseline is unchanged.
+                if last == self._saved and started == self._started:
                     return
                 self._started, self._last, self._saved = started, last, last
                 self._bytes, self._previous = counts, previous
+                for stamp, links, _ in self._observed.after(started, last):
+                    self._advance(links, stamp)
         except OSError:
             # Do not overwrite an unread checkpoint with a projection.
             self._file.close()
@@ -113,6 +157,13 @@ class Traffic:
             self._retry_reader = self._follow
         except (ValueError, KeyError, TypeError, RecursionError):
             pass
+
+    def _advance(self, current, now):
+        delta, gap = _changes(self._previous, current)
+        self._bytes[0] += delta[0]
+        self._bytes[1] += delta[1]
+        self._last, self._previous = now, current
+        return gap
 
     def _flush(self):
         if self._file is None or not self._file.writable() or self._started is None or self._last == self._saved:
@@ -135,10 +186,11 @@ class Traffic:
             # and retry from this baseline on the next sample.
             self._saved = None
 
-    def sample(self, totals, now, *, checkpoint=False):
+    def sample(self, totals, now, *, checkpoint=False, wall=None):
         # Reject duplicates before reloading a reader's older checkpoint.
         if _time(now) and (self._last is None or now > self._last):
-            wall = time.time()
+            if wall is None:
+                wall = time.time()
             # A second visible window can display the login total while its
             # peer owns the checkpoint. Retry for ownership on every sample
             # and always reload the writer's final reading before taking over.
@@ -154,15 +206,16 @@ class Traffic:
                     self._file = None
                     self._retry_reader = True
             if self._file is not None and (self._last is None or following):
-                self._restore(now, wall, following)
+                self._restore(now, following)
             if self._last is None or now > self._last:
                 current = {name: tuple(pair) for name, pair in totals.items() if _valid(pair)}
                 if current and self._started is None:
                     self._started = wall
-                delta, gap = _changes(self._previous, current)
-                self._bytes[0] += delta[0]
-                self._bytes[1] += delta[1]
-                self._last, self._previous = now, current
+                gap = self._advance(current, now)
+                if self._file is not None and not self._file.writable():
+                    self._observed.remember(now, current, gap)
+                elif following and self._file is not None:
+                    self._observed.reset()
                 # A restart cannot reconstruct a reset from the older baseline.
                 if checkpoint or gap or self._saved is None or now - self._saved >= 30:
                     self._flush()

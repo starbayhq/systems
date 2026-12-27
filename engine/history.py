@@ -7,8 +7,8 @@ import os
 from pathlib import Path
 import stat
 
-from .recording import read_setting, replace_private, write_setting
-from .traffic import _changes, _time, _valid
+from .recording import finish_resume, read_setting, replace_private, write_setting
+from .traffic import Observations, _changes, _time, _valid
 
 _LIMIT = 131072
 _DAYS, _MONTHS = 90, 24
@@ -158,12 +158,12 @@ def _load(path, directory, *, retry_replaced=False):
         os.close(fd)
 
 
-def _save(path, directory, data):
+def _save(path, directory, data, *, durable=False):
     data["detailsAt"] = [data["boot"], data["last"]]
     payload = json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
     if len(payload) > _LIMIT:
         raise ValueError("Checkpoint too large")
-    replace_private(directory, path.name, payload)
+    replace_private(directory, path.name, payload, durable=durable)
 
 
 def _add(pair, delta):
@@ -283,8 +283,16 @@ class History:
         self.read_only = False
         self.recording = None
         self._data = self._saved = self._directory = None
+        self._observations = Observations()
         self._projection = None
         self._calendar = None
+
+    def _boot_id(self):
+        if not self.boot:
+            self.boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        if not self.boot:
+            raise ValueError("Missing boot ID")
+        return self.boot
 
     def sample(self, totals, now, wall, session=None, *, known_day=None, recording=None, checkpoint=False):
         """Only an explicit boolean changes the preference. Never sample while off."""
@@ -303,10 +311,8 @@ class History:
                         return self._preview(directory, totals, now, wall, known_day)
                     finally:
                         os.close(directory)
-                # The writer always starts from the committed checkpoint.
-                self._projection = None
                 self._directory = directory
-            enabled, generation = read_setting(self._directory)
+            enabled, generation, resume = read_setting(self._directory)
             if type(recording) is bool and recording != enabled:
                 if not recording:
                     # Preserve only the last reading made before the request.
@@ -315,7 +321,8 @@ class History:
                         self._flush()
                     except _ERRORS:
                         pass
-                enabled, generation = write_setting(self._directory, recording)
+                boot = self._boot_id() if recording else None
+                enabled, generation, resume = write_setting(self._directory, recording, boot, now)
                 known_day = None
             self.recording = enabled
             if not enabled:
@@ -329,15 +336,18 @@ class History:
                 finally:
                     self.close()
             day = _day(wall)
-            if not self.boot:
-                self.boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-            if not self.boot:
+            boot = self._boot_id()
+            if resume and resume[0] == boot and now < resume[1]:
+                self.close()
                 return None
             links = {name: list(pair) for name, pair in totals.items() if _valid(pair)}
             if len(links) > 512:
                 return None
             if self._data is None:
                 self._data = _load(self.path, self._directory)
+                if self._data:
+                    self._data = self._replay(self._data, generation)
+                self._clear_preview()
             # A login handoff can include bytes newer than these adapters.
             # Wait for a matching seed rather than counting that tail twice.
             if self._data is None and (not links or (session and session.get("newerCheckpoint"))):
@@ -345,11 +355,16 @@ class History:
                 return None
             old_day = self._data and self._data["day"]
             self._data, gap = _advance(self._data, links, self.boot, now, wall, day, session, generation)
-            if checkpoint or gap or self._saved is None or now - self._saved >= 120 or old_day != self._data["day"]:
+            if resume and generation == self._data.get("generation"):
+                self._flush(durable=True)
+                finish_resume(self._directory, generation)
+            elif checkpoint or gap or self._saved is None or now - self._saved >= 120 or old_day != self._data["day"]:
                 self._flush()
-            # No calendar is sent on a checkpoint. Preserve a reader's
-            # provisional date until its next visible sample can replace it.
+            # A checkpoint sends no calendar. Leave any refresh pending
+            # for the next visible sample, even if the clock changes back.
             if checkpoint:
+                if old_day != self._data["day"]:
+                    self._calendar = ()
                 return None
             return self._report(self._data, day, known_day)
         except _ERRORS:
@@ -361,48 +376,58 @@ class History:
         # Compact replies only update existing rows. Reconnects can insert
         # today after midnight, and a resumed writer can mark yesterday as
         # incomplete even when no adapter has returned yet.
-        calendar = (day in data["days"], day[:7] in data["months"], data.get("generation"), provisional)
+        calendar = (day, day in data["days"], day[:7] in data["months"], data.get("generation"), provisional)
         if self._calendar is not None and self._calendar != calendar:
             known_day = None
         self._calendar = calendar
         return _summary(data, day, known_day)
 
+    def _clear_preview(self):
+        self._projection = None
+        self._observations.reset()
+
+    def _replay(self, saved, generation):
+        if saved["boot"] != self.boot or saved.get("generation") != generation:
+            return saved
+        source = (self.boot, saved["started"], generation)
+        baseline = (source, saved["last"])
+        # A paused writer can leave the same file in place indefinitely.
+        # Carry the complete running totals forward. Only a newly published
+        # baseline needs the bounded list of later observations.
+        if self._projection and self._projection[0] == baseline:
+            return self._projection[1]
+        for stamp, links, day in self._observations.after(*baseline):
+            _advance(saved, links, self.boot, stamp, None, day, None, generation)
+        self._projection = baseline, saved
+        return saved
+
     def _preview(self, directory, totals, now, wall, known_day):
-        projection, self._projection = self._projection, None
         saved = _load(self.path, directory, retry_replaced=True)
-        enabled, generation = read_setting(directory)
+        enabled, generation, _ = read_setting(directory)
         self.recording = enabled
         if not saved:
+            self._clear_preview()
             return None
         day = _day(wall)
-        provisional = None
+        # A newer checkpoint can change another row without changing today's
+        # date, e.g. if the clock crossed midnight and was corrected back.
+        stamp = (saved["boot"], saved["started"], saved["last"], saved.get("generation"))
         if enabled and generation == saved.get("generation"):
-            if not self.boot:
-                self.boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-            if saved["boot"] == self.boot and len(totals) <= 512:
-                previous, last = saved["day"], saved["last"]
+            if saved["boot"] == self._boot_id() and len(totals) <= 512:
                 links = {name: list(pair) for name, pair in totals.items() if _valid(pair)}
-                # A reader can see a reset before the writer publishes it.
-                # Keep observations only for this exact checkpoint and day,
-                # separate from writable state. Across midnight the split
-                # must still be estimated from the last published reading.
-                if previous == day:
-                    stamp = (self.boot, last, generation, day)
-                    if projection and projection[0] == stamp:
-                        saved = projection[1]
-                    self._projection = (stamp, saved)
-                _advance(saved, links, self.boot, now, wall, day, None, generation)
-                if previous != day:
-                    # Even with the same checkpoint the projected boundary
-                    # amount can change while the reader waits for the writer.
-                    provisional = (last, saved["details"].get(previous), saved["details"].get(previous[:7]))
-        return self._report(saved, day, known_day, provisional)
+                saved = self._replay(saved, generation)
+                if now > saved["last"]:
+                    _, gap = _advance(saved, links, self.boot, now, wall, day, None, generation)
+                    self._observations.remember(now, links, gap, day)
+        else:
+            self._clear_preview()
+        return self._report(saved, day, known_day, stamp)
 
-    def _flush(self):
+    def _flush(self, *, durable=False):
         if self._data and self._saved != self._data["last"]:
             # Retry on the next sample if an early checkpoint fails.
             self._saved = None
-            _save(self.path, self._directory, self._data)
+            _save(self.path, self._directory, self._data, durable=durable)
             self._saved = self._data["last"]
 
     def close(self):
@@ -414,4 +439,5 @@ class History:
         finally:
             if self._directory is not None:
                 os.close(self._directory)
-            self._directory = self._data = self._saved = self._projection = None
+            self._directory = self._data = self._saved = None
+            self._clear_preview()

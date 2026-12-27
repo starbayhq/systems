@@ -124,6 +124,30 @@ class TrafficTests(unittest.TestCase):
             self.assertEqual(current["started"], 1500)
             self.assertEqual(current["download"], 40)
 
+    def test_reader_adopts_observed_disconnect_if_owner_stayed_paused(self):
+        writer = self.persistent()
+        reader = Traffic(True, self.path, follow=True)
+        self.addCleanup(reader.close)
+        writer.sample({"a": (100, 100)}, 1)
+        original = self.path.read_bytes()
+        reader.sample({"a": (130, 105)}, 2)
+        reader.sample({}, 3)
+        reader.sample({"a": (5000, 6000)}, 4)
+        reader.sample({"a": (5010, 6001)}, 5)
+        self.assertEqual(self.path.read_bytes(), original)
+        writer.close()
+        result = reader.sample({"a": (5020, 6002)}, 6, checkpoint=True)
+        self.assertEqual((result["download"], result["upload"]), (50, 7))
+        self.assertEqual(json.loads(self.path.read_bytes())["bytes"], [50, 7])
+
+    def test_reopen_after_clock_correction_keeps_monotonic_login_total(self):
+        writer = self.persistent()
+        writer.sample({"a": (10, 20)}, 1, wall=1500)
+        writer.sample({"a": (40, 25)}, 2, wall=1510)
+        writer.close()
+        current = self.persistent().sample({"a": (45, 26)}, 3, wall=1440)
+        self.assertEqual((current["download"], current["upload"]), (35, 6))
+
     def test_failed_handoff_read_never_overwrites_the_owners_final_checkpoint(self):
         owner = self.persistent()
         reader = Traffic(True, self.path, follow=True)

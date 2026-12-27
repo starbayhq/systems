@@ -6,6 +6,7 @@ import stat
 
 
 _MARKER = "network-recording"
+_LIMIT = 128
 
 
 def read_setting(directory):
@@ -13,21 +14,27 @@ def read_setting(directory):
     try:
         fd = os.open(_MARKER, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
     except FileNotFoundError:
-        return True, None
+        return True, None, None
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
-                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 64):
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > _LIMIT):
             raise PermissionError("Expected a private recording preference")
-        value = os.read(fd, 64)
+        value = os.read(fd, _LIMIT)
     finally:
         os.close(fd)
     if value == b"off\n":
-        return False, None
-    match = re.fullmatch(rb"on ([0-9a-f]{24})\n", value)
+        return False, None, None
+    match = re.fullmatch(rb"on ([0-9a-f]{24})(?: ([A-Za-z0-9_-]{1,64}) ([0-9eE+.-]{1,28}))?\n", value)
     if not match:
         raise ValueError("Unknown recording preference")
-    return True, match[1].decode("ascii")
+    start = None
+    if match[2]:
+        when = float(match[3])
+        if not 0 <= when < 2**53:
+            raise ValueError("Invalid recording start")
+        start = match[2].decode("ascii"), when
+    return True, match[1].decode("ascii"), start
 
 
 def replace_private(directory, name, data, *, durable=False):
@@ -51,10 +58,18 @@ def replace_private(directory, name, data, *, durable=False):
         raise
 
 
-def write_setting(directory, enabled):
-    # Each explicit restart gets a fresh generation. Until the checkpoint
-    # matches it, even a crash or a missing adapter cannot bridge the gap.
+def write_setting(directory, enabled, boot, now):
+    # Before the first baseline is durable, a delayed measurement made
+    # while recording was off must not become the new starting point.
     generation = os.urandom(12).hex() if enabled else None
-    value = f"on {generation}\n".encode("ascii") if enabled else b"off\n"
+    if enabled and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", boot):
+        raise ValueError("Invalid boot ID")
+    value = f"on {generation} {boot} {now}\n".encode("ascii") if enabled else b"off\n"
     replace_private(directory, _MARKER, value, durable=True)
-    return enabled, generation
+    return enabled, generation, (boot, now) if enabled else None
+
+
+def finish_resume(directory, generation):
+    # The checkpoint now carries the boot and monotonic time. Return to
+    # the original preference format, compatible with earlier versions.
+    replace_private(directory, _MARKER, f"on {generation}\n".encode("ascii"), durable=True)

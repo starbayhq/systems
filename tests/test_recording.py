@@ -159,6 +159,38 @@ class RecordingTests(unittest.TestCase):
             self.assertTrue(resumed["gapTotal"])
             self.assertEqual(timer.sample({"a": (801, 902)}, 7, NOON + 6)["total"], [11, 22])
 
+    def test_sample_captured_while_off_cannot_seed_an_interrupted_resume(self):
+        with self.history() as panel:
+            panel.sample({"a": (100, 200)}, 1, NOON)
+            panel.sample({"a": (110, 220)}, 2, NOON + 1)
+            panel.sample({}, 3, NOON + 2, recording=False)
+            with patch("engine.history._save", side_effect=OSError):
+                panel.sample({"a": (900, 920)}, 5, NOON + 4, recording=True)
+                panel.close()
+        with self.history() as reader:
+            # This reading predates the resume, but reaches the writer later.
+            reader.sample({"a": (200, 310)}, 4, NOON + 3)
+            result = reader.sample({"a": (920, 940)}, 6, NOON + 5)
+            self.assertEqual(result["total"], [10, 20])
+            next_reading = reader.sample({"a": (926, 950)}, 7, NOON + 6)
+            self.assertEqual(next_reading["total"], [16, 30])
+
+    def test_interrupted_resume_guard_expires_on_reboot_and_returns_to_legacy_format(self):
+        with self.history() as panel:
+            panel.sample({"a": (10, 10)}, 100, NOON)
+            panel.sample({"a": (15, 12)}, 101, NOON + 1)
+            panel.sample({}, 102, NOON + 2, recording=False)
+            with patch("engine.history._save", side_effect=OSError):
+                panel.sample({"a": (900, 700)}, 103, NOON + 3, recording=True)
+                panel.close()
+        with closing(History(self.path, boot="different")) as panel:
+            first = panel.sample({"a": (700, 800)}, 1, NOON + 60)
+            self.assertEqual(first["total"], [5, 2])
+            self.assertTrue(first["gapTotal"])
+            self.assertRegex(self.marker.read_bytes(), rb"^on [0-9a-f]{24}\n$")
+            second = panel.sample({"a": (704, 801)}, 2, NOON + 61)
+            self.assertEqual(second["total"], [9, 3])
+
     def test_nonboolean_requests_are_ignored_and_a_second_writer_cannot_toggle(self):
         with self.history() as owner, self.history() as second:
             owner.sample({"a": (5, 5)}, 1, NOON, recording=0)
