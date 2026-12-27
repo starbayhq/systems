@@ -278,7 +278,7 @@ Item {
         if (packet.insights && inspecting) {
             // Publish the inventory, uptime and readings together so About
             // can format the hardware table once for the complete sample.
-            insights = Object.assign({meters, uptime}, packet.insights)
+            insights = Object.assign({meters, uptime, afterGap}, packet.insights)
             if (insights.constraints.length || incidents.length) {
                 const active = insights.constraints.map(c => Object.assign({}, c, {at:packet.at, time}))
                 incidents = active.concat(incidents.filter(old => old.at >= start && !active.some(
@@ -568,10 +568,12 @@ Item {
         if (!resumePending) {
             points = []
             incidents = []
+            insights = null
+            gpuReport = null
         }
+        // Keep the last report and its layout until the replacement arrives.
+        // Per-app network rates always need a fresh connection baseline.
         networkApps = null
-        gpuReport = null
-        insights = null
         dispatch("tick")
     }
     onIntervalMsChanged: if (tick.running) {

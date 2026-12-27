@@ -28,7 +28,8 @@ Flickable {
     property double firstReading: 0
     property double lastReading: 0
     onDataNowChanged: {
-        readings = dataNow ? readings + 1 : 0
+        // Time spent off screen cannot count toward a clear five minutes.
+        readings = !dataNow ? 0 : dataNow.afterGap ? 1 : readings + 1
         lastReading = Date.now()
         if (readings === 1) firstReading = lastReading
         if (followingWarning) positionWarning.restart()

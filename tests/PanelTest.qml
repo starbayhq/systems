@@ -650,16 +650,24 @@ ShellRoot {
                 if (session.tasks.count !== 1 || session.tasks.rows[0].pid !== 731) return test.finish(false)
                 desk.back()
                 break
-            case 25:
+            case 25: {
                 if (desk?.page !== "insights") return test.finish(false)
-                if (!session.insights) return
+                if (!session.insights || session.waiting) return
                 if (!test.findVisible(desk, item => item.text === desk.strings.t("work.processCount").arg("2")))
                     return test.finish(false)
                 if (!test.label(desk, "computer.boot") || !test.label(desk, "memory")
                     || test.label(desk, "Kernel") || !test.press(desk, "technicalDetails"))
                     return test.finish(false)
+                const lastReport = session.insights
+                session.background = true
+                session.background = false
+                if (!session.resumePending || session.insights !== lastReport) return test.finish(false)
                 break
+            }
             case 26:
+                if (session.waiting || session.resumePending) return
+                if (!test.findVisible(desk, item => item.dataNow === session.insights && item.readings === 1))
+                    return test.finish(false)
                 if (!test.label(desk, "Kernel") || !test.press(desk, "hideTechnicalDetails"))
                     return test.finish(false)
                 const leader = test.findVisible(desk, item => item.target === "732:77" && item.actionable)
