@@ -25,6 +25,7 @@ ShellRoot {
     }
 
     property int step: 0
+    property int due: 0
     readonly property var session: desk.session
     function find(item, match) {
         if (!item.visible) return null
@@ -49,6 +50,13 @@ ShellRoot {
             && find(desk, item => item.filterHint)?.text === text
     }
     function fail(reason) { console.log("QUERY_FAIL", step, reason); Qt.quit() }
+    Connections {
+        target: desk.session
+        function onTasksChanged() {
+            const s = test.session
+            if (s.tasks && s.sentRevision !== s.revision) test.fail("stale rows")
+        }
+    }
     Timer {
         running: true
         repeat: true
@@ -71,6 +79,7 @@ ShellRoot {
             case 2:
                 if (s.tasks.detail?.pid !== 731) return test.fail("first task")
                 test.click(test.find(work, item => item.field === "memory" && item.sortable))
+                if (s.sentRevision !== s.revision || s.sentOp !== "view") return test.fail("sort dispatch")
                 break
             case 3:
                 if (s.tasks.offset !== 0 || s.tasks.rows[0].pid !== 732 || s.tasks.detail?.visible
@@ -158,6 +167,52 @@ ShellRoot {
                 break
             case 17:
                 if (s.tasks.count !== 1 || s.tasks.rows[0].pid !== 732) return test.fail("typed replacement")
+                // Fire the periodic timer during the typing delay. A later
+                // edit must neither starve the scan nor select the old row.
+                test.typeDigits("731")
+                s.scheduledPoll()
+                if (!test.sent("731") || s.sentOp !== "view" || !s.needsPoll) return test.fail("view before scan")
+                test.due = s.serial + 1
+                work.refine({search:"732"})
+                break
+            case 18:
+                if (s.serial !== test.due || s.sentOp !== "tick" || s.needsPoll || s.query.selected
+                        || s.tasks.count !== 1 || s.tasks.rows[0].pid !== 732) return test.fail("queued refresh")
+                test.press(Qt.Key_Escape)
+                break
+            case 19:
+                work.page(1)
+                if (!s.waiting || s.query.offset !== 1) return test.fail("page dispatch")
+                test.click(test.find(work, item => item.field === "pid" && item.sortable))
+                break
+            case 20:
+                if (s.tasks.offset !== 0 || s.tasks.rows[0].pid !== 731) return test.fail("sort during page turn")
+                work.changeMode("apps")
+                break
+            case 21:
+                work.pick(0, true)
+                if (!s.waiting || !s.query.expanded) return test.fail("expand dispatch")
+                break
+            case 22:
+                if (s.tasks.count !== 3 || s.tasks.detail?.key !== s.query.expanded
+                        || s.query.selected !== s.query.expanded) return test.fail("expanded selection")
+                // Leave while a cached view is in flight. Pause must never
+                // freeze the reduced Tasks readings on the processor page.
+                work.pick(0, true)
+                if (s.sentOp !== "view" || !s.waiting) return test.fail("collapse dispatch")
+                desk.go("overview")
+                if (s.canPause) return test.fail("pause during navigation")
+                break
+            case 23:
+                if (!s.canPause || !s.meters[0].cores?.length) return test.fail("missing processor detail")
+                s.dispatch("tick")
+                s.togglePause()
+                s.dispatch("tick") // A last refresh request must not disable Resume.
+                break
+            case 24:
+                if (!s.paused || !s.canPause || !s.meters[0].cores?.length) return test.fail("paused processor detail")
+                s.togglePause()
+                if (s.paused) return test.fail("resume")
                 console.log("QUERY_PASS")
                 Qt.quit()
                 break

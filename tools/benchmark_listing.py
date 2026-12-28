@@ -7,8 +7,10 @@ Python allocation peaks cover a full run, measured separately from timings.
 Fixture setup and serialization are excluded.
 
 Under Deck's run-gui.py, --frames measures a click or the last keystroke
-through the first matching Qt frame on a paused list. The real helper pipe,
-input delay and drawing are included. Compositor presentation is excluded.
+through the first matching Qt frame on a paused list. Use --stress for
+changing leaders and an 80 ms stall on each refresh. At 90 ms per key,
+a scan is scheduled during the final typing delay. Both modes include the helper pipe,
+input delay and drawing. Compositor presentation is excluded.
 """
 
 import argparse
@@ -107,7 +109,7 @@ def measure(processes, case, *queries, samples):
                 cpu_ms=round(statistics.median(cpu) / 1e6, 3), peak_kib=round(peak / 1024))
 
 
-def frames(count, rounds):
+def frames(count, rounds, stress=False):
     from tools.benchmark_panel import capture, private_runtime, stage
 
     with tempfile.TemporaryDirectory(dir=private_runtime()) as directory:
@@ -119,9 +121,16 @@ def frames(count, rounds):
         shutil.copyfile(__file__, engine / "benchmark_listing.py")
         with (engine / "__init__.py").open("a") as stream:
             stream.write("""
+import time
 from .benchmark_listing import snapshot
 rows, _ = snapshot(int(os.environ["SYSTEMS_BENCH_TASKS"]))
 def fixed_sample(self, now, group_uid=None):
+    if os.environ["SYSTEMS_BENCH_STRESS"] == "1":
+        time.sleep(.08)
+        self.samples = getattr(self, "samples", 0) + 1
+        for i in (0, 1):
+            rows[100 + i].cpu = 10 if i == self.samples % 2 else 0
+            rows[100 + i].memory = 1 << 30 if i == self.samples % 2 else 0
     self.clear()
     self._processes = rows
     self._now, self._uptime = now, 90000
@@ -129,19 +138,22 @@ workloads.Workloads._sample = fixed_sample
 workloads._user = lambda uid: f"user{uid}"
 """)
         return capture(folder, "Task", timeout=10 + 10 * rounds,
-                       SYSTEMS_BENCH_TASKS=str(count), SYSTEMS_BENCH_ROUNDS=str(rounds))
+                       SYSTEMS_BENCH_TASKS=str(count), SYSTEMS_BENCH_ROUNDS=str(rounds),
+                       SYSTEMS_BENCH_STRESS=str(int(stress)))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--processes", type=int, default=5000)
     parser.add_argument("--samples", type=int, default=5)
-    parser.add_argument("--frames", action="store_true", help="Measure the interface on a private display")
+    display = parser.add_mutually_exclusive_group()
+    display.add_argument("--frames", action="store_true", help="Measure paused tasks on a private display")
+    display.add_argument("--stress", action="store_true", help="Measure refreshing tasks on a private display")
     args = parser.parse_args()
     if not 1000 <= args.processes <= 20000 or not 1 <= args.samples <= 20:
         parser.error("Choose 1000–20000 processes and 1–20 samples")
-    if args.frames:
-        for sample in frames(args.processes, args.samples):
+    if args.frames or args.stress:
+        for sample in frames(args.processes, args.samples, args.stress):
             print(json.dumps(dict(processes=args.processes, **sample)))
         return
     processes, windows = snapshot(args.processes)

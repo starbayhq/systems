@@ -88,7 +88,10 @@ Item {
     property bool resumePending: false
     readonly property bool pausePending: pauseRequested || resumePending
     property var historyChange: null
-    readonly property bool canPause: !failed && meters.length > 0 && !pausePending && !historyChange && !trendChange && !driveAction
+    // A page change may still be waiting behind a previous view or scan.
+    // Freeze only once the new page's own readings are on their way.
+    readonly property bool canPause: !failed && meters.length > 0 && !pausePending && !historyChange
+        && !trendChange && !driveAction && (paused || (!modeUpdate.running && !needsPoll))
     property string notice: ""
     // Sorting or scrolling detaches the selection. Retain that choice when
     // the user leaves Tasks and the list is recreated in this session.
@@ -201,8 +204,10 @@ Item {
                 return
             }
             const filtering = "search" in patch && !patch.mode && !patch.selected
-            // A cleared field or a pasted phrase needs no typing delay.
+            // Start a new page or ordering now, but still coalesce arrow-key
+            // selection changes. Clearing or pasting also skips the delay.
             if (filtering && (!patch.search || patch.search.length > before.length + 1)) return flushQuery()
+            if (!filtering && ("sort" in patch || "offset" in patch || "expanded" in patch)) return flushQuery()
             edit.interval = filtering ? filterDelay(!before) : 0
             edit.restart()
         }
@@ -212,6 +217,12 @@ Item {
         // flight, receive() sends the latest revision once the timer is stopped.
         edit.stop()
         if (!waiting && revision !== sentRevision) dispatch("view")
+    }
+    function scheduledPoll() {
+        // A due scan would include the pending filter anyway. Show it on
+        // the cached sample first, then queue the scan behind that one view.
+        if (listing && hasSnapshot && !waiting && edit.running && edit.interval > 0) flushQuery()
+        dispatch("tick")
     }
     function endTask(key, force) {
         if (waiting || paused || pausePending || !listing || !key || revision !== sentRevision || query.selected !== key
@@ -633,7 +644,7 @@ Item {
             else model.checkpoint()
         }
     }
-    Timer { id: tick; onTriggered: model.dispatch("tick") }
+    Timer { id: tick; onTriggered: model.scheduledPoll() }
     Timer { id: edit; onTriggered: model.flushQuery() }
     Timer { id: deadline; interval: 6000; onTriggered: model.fault() }
     Timer { id: clearNotice; interval: 7500; onTriggered: model.notice = "" }

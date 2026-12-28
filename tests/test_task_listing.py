@@ -38,6 +38,23 @@ class TaskListingTests(unittest.TestCase):
                 result = self.jobs.view(dict(sort=field, asc=asc))
                 self.assertEqual([r["pid"] for r in result["rows"]], expected)
 
+    def test_search_refines_all_pages_and_rebuilds_after_backspace_or_replacement(self):
+        self.jobs._processes = {1: process(1, b"apple"), 2: process(2, b"apricot"), 3: process(3, b"pear")}
+        for text, sort, expected in (("AP", "pid", 1), ("ric", "name", 2), ("ap", "name", 1),
+                                     ("apri", "memory", 2), ("apri", "pid", 2), ("pear", "cpu", 3)):
+            page = self.jobs.view(dict(search=text, mode="processes", sort=sort, limit=1))
+            self.assertEqual([row["pid"] for row in page["rows"]], [expected])
+            self.assertEqual(page["count"], 2 if text.lower() == "ap" else 1)
+
+    def test_background_and_expanded_app_keep_independent_ties_on_resort(self):
+        self.jobs._processes = {1: process(1, b"editor"), 2: process(2, b"child", parent=1),
+                                3: process(3, b"editor helper")}
+        query = dict(mode="apps", search="editor", windows=[dict(pid=1, app="Editor")],
+                     expanded="app:1000:editor")
+        for field in ("name", "cpu", "memory"):
+            rows = self.jobs.view(dict(query, sort=field))["rows"]
+            self.assertEqual([row["pid"] for row in rows], [None, 2, 1, 3])
+
     def test_large_expansion_search_and_reselection_share_only_filtered_members(self):
         self.jobs._processes = {pid: process(pid, parent=10) for pid in range(11, 3011)}
         self.jobs._processes.update({10: process(10, b"writer"), 3010: process(3010, b"needle", parent=10),

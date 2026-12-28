@@ -684,33 +684,44 @@ class _Listing:
         if self.order == order:
             return
 
-        def ordered(members):
+        # A column change keeps the same members and tie order. There can
+        # be an expanded app and matching background tasks on the same page.
+        if not self.order or self.order[2:] != (search, expanded):
+            self.by_name = {}
+
+        def ordered(members, group=None):
             if field == "pid":
                 return sorted(members, key=lambda m: m.process.pid, reverse=not asc)
             # Stable ties always use ascending name and then the full text
             # key, even when the primary value is descending.
-            items = sorted(members, key=_Member.order)
+            if group not in self.by_name:
+                self.by_name[group] = sorted(members, key=_Member.order)
+            items = self.by_name[group]
             if field == "name":
-                if not asc:
-                    items.sort(key=lambda m: m.name.casefold(), reverse=True)
-            else:
-                # Measured counters are nonnegative. Unknowns go last in
-                # either direction, after measured zeros.
-                missing = float("inf") if asc else float("-inf")
+                return items if asc else sorted(items, key=lambda m: m.name.casefold(), reverse=True)
+            # Measured counters are nonnegative. Unknowns go last in
+            # either direction, after measured zeros.
+            missing = float("inf") if asc else float("-inf")
 
-                def reading(member):
-                    value = getattr(member.process, field)
-                    return missing if value is None else value
+            def reading(member):
+                value = getattr(member.process, field)
+                return missing if value is None else value
 
-                items.sort(key=reading, reverse=not asc)
-            return items
+            return sorted(items, key=reading, reverse=not asc)
 
         def name(group):
             return group.get("displayName", group["name"]).casefold()
 
         if not self.groups:
             members = self.members.values()
-            rows = ordered(m for m in members if m.matches(search)) if search else ordered(members)
+            if search:
+                # Extending a substring can only narrow this snapshot's
+                # results. The previous rows include every page.
+                if self.order and self.search and self.search in search:
+                    members = self.rows
+                if not self.order or self.search != search:
+                    members = (m for m in members if m.matches(search))
+            rows = ordered(members)
         else:
             roots = sorted(self.roots.values(), key=lambda r: (name(r), r["key"]))
             roots.sort(key=name if field == "name" else lambda r: r[field] or 0, reverse=not asc)
@@ -728,11 +739,11 @@ class _Listing:
                     # Matching background tasks are shown directly. A match
                     # in an app keeps its total and all its expanded children.
                     if group["background"]:
-                        rows.extend(ordered(matches))
+                        rows.extend(ordered(matches, key))
                         continue
                 rows.append(group)
                 if key == expanded:
-                    rows.extend(ordered(members))
+                    rows.extend(ordered(members, key))
         self.rows = rows
         self.positions = {item.process.pid if isinstance(item, _Member) else item["key"]: index
                           for index, item in enumerate(rows)}
