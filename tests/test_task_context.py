@@ -94,8 +94,10 @@ class ContextTest(unittest.TestCase):
         self.assertEqual(context.services(self.processes, [])["total"], 0)
         self.add(4, start=55, path=path, cpu=99)
         self.processes[3].memory = 70
-        row, = context.services(self.processes, members)["rows"]
-        self.assertEqual((row["members"], row["key"], row["memory"]), (1, "3:10", 70))
+        # Searching by the same friendly name must still resolve fresh members.
+        row, = context.services(self.processes, members, search="network manager")["rows"]
+        self.assertEqual((row["name"], row["members"], row["key"], row["memory"]),
+                         ("Network Manager", 1, "3:10", 70))
         self.processes[3].cgroup = "/other.service"
         self.assertEqual(context.services(self.processes, members)["rows"][0]["unit"], "other.service")
 

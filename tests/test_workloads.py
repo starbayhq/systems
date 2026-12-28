@@ -720,6 +720,17 @@ class WorkloadTests(unittest.TestCase):
                 self.assertGreater(row["value"], 0)
         self.assertEqual(self.jobs.inspect(6)["busiest"]["io"], [])
 
+    def test_insights_keep_lowest_three_pids_when_all_readings_tie(self):
+        pids = (24, 22, 23, 21, 20)
+        with patch.object(os, "listdir", return_value=[str(pid).encode() for pid in pids]):
+            for now in (1, 3):
+                self.host(1000 + now * 100)
+                for pid in pids:
+                    self.task(pid, ticks=now, disk=now, uid=1000 + pid % 2)
+                report = self.jobs.inspect(now)
+        for ranking in report["busiest"].values():
+            self.assertEqual([row["pid"] for row in ranking], [20, 21, 22])
+
     def test_paused_task_never_reads_fresh_limits(self):
         self.task(31)
         key = self.jobs.poll(1, {})["rows"][0]["key"]

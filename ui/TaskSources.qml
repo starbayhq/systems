@@ -47,7 +47,7 @@ FocusScope {
     readonly property color ink: C.Color.menu.text
     readonly property color selectedFill: Tone.selection(ink, C.Color.menu.background, C.Color.menu.selectedBackground)
     readonly property color accent: Tone.accent(ink, Qt.tint(C.Color.menu.background, selectedFill), C.Color.menu.selectedText)
-    readonly property var metrics: ["usage.cpu", "usage.memory", "usage.io"]
+    readonly property var metrics: [words.t("usage.cpu"), words.t("usage.memory"), words.t("usage.io")]
 
     // A service can move or acquire a new leader during the next reading.
     // Follow the exact PID and start tick, never the replacement at its index.
@@ -141,7 +141,7 @@ FocusScope {
     // row has its own labels, leaving the full width available for names.
     component Readings: RowLayout {
         id: readings
-        property var values: null
+        property var row: null
         Layout.minimumWidth: root.stacked ? 0 : root.metricsWidth
         Layout.maximumWidth: root.stacked ? Infinity : root.metricsWidth
         spacing: root.gap
@@ -152,23 +152,24 @@ FocusScope {
                 required property int index
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                Layout.preferredWidth: index === 2 ? 12 : 10
+                Layout.preferredWidth: index === 2 ? 13 : 10
                 spacing: 0
                 Note {
-                    visible: !readings.values || root.stacked
+                    visible: !readings.row || root.stacked
                     objectName: "service-heading-" + field.index
                     Layout.fillWidth: true
                     horizontalAlignment: Text.AlignRight
-                    text: root.words.t(root.width < C.Style.space(420)
-                        ? ["work.cpu", "memory", "work.disk"][field.index] : root.metrics[field.index])
+                    text: root.width < C.Style.space(420)
+                        ? root.words.t(["work.cpu", "memory", "work.disk"][field.index]) : root.metrics[field.index]
                     Accessible.ignored: true
                 }
                 Ink {
-                    visible: !!readings.values
+                    visible: !!readings.row
                     objectName: "service-value-" + field.index
                     Layout.fillWidth: true
                     horizontalAlignment: Text.AlignRight
-                    text: readings.values?.[field.index] || ""
+                    text: !readings.row ? "" : field.index === 0 ? readings.row.cpuText
+                        : field.index === 1 ? readings.row.memoryText : readings.row.ioText
                     font.pixelSize: root.stacked ? C.Style.font.bodySmall : C.Style.font.body
                     font.features: ({ "tnum": 1 })
                     Accessible.ignored: true
@@ -190,7 +191,12 @@ FocusScope {
         model: ListModel {
             readonly property int size: root.rows.length
             onSizeChanged: {
-                if (count > size) remove(size, count - size)
+                if (count > size) {
+                    // If every visible row disappears, stay near the new end.
+                    const pastEnd = size > 0 && list.indexAt(root.inset, list.contentY) >= size
+                    remove(size, count - size)
+                    if (pastEnd) list.positionViewAtEnd()
+                }
                 while (count < size) append({})
             }
         }
@@ -292,11 +298,17 @@ FocusScope {
             required property int index
             readonly property var record: root.rows[index] || ({})
             readonly property bool selected: list.activeFocus && root.selectedIndex === index
-            readonly property var values: root.startup ? [] : [
-                Units.pretty(record.cpu, "%", root.stacked && record.cpu >= 100 ? 0 : 1),
-                Units.memory(record.memory), Units.friendly(record.io, "B/s")]
-            readonly property string count: root.startup ? "" : record.members === 1
-                ? root.words.t("work.oneProcess") : root.words.t("work.processCount").arg(Units.number(record.members || 0, 0))
+            // Keep null stable across snapshots. NaN would trigger a fresh
+            // format on every update, even when the reading is still missing.
+            readonly property var cpu: record.cpu
+            readonly property var memory: record.memory
+            readonly property var io: record.io
+            readonly property int members: record.members || 0
+            readonly property string cpuText: root.startup ? "" : Units.pretty(cpu, "%", root.stacked && cpu >= 100 ? 0 : 1)
+            readonly property string memoryText: root.startup ? "" : Units.memory(memory)
+            readonly property string ioText: root.startup ? "" : Units.friendly(io, "B/s")
+            readonly property string count: root.startup ? "" : members === 1
+                ? root.words.t("work.oneProcess") : root.words.t("work.processCount").arg(Units.number(members, 0))
             width: list.width - root.gap
             height: details.implicitHeight + root.gap * 3
             // Qt can focus row zero on a model reset even with built-in
@@ -310,8 +322,8 @@ FocusScope {
             radius: C.Style.cornerRadius
             target: root.canJump(record) ? record.key : ""
             description: root.startup ? title.text + ", " + source.text
-                : [title.text, unit.text, count, ...values.map((v, i) => root.words.t(root.metrics[i]) + " " + v)]
-                    .join(", ")
+                : [title.text, unit.text, count, root.metrics[0] + " " + cpuText,
+                    root.metrics[1] + " " + memoryText, root.metrics[2] + " " + ioText].join(", ")
             Accessible.selectable: true
             Accessible.selected: line.selected
             Accessible.description: actionable ? root.words.t("sources.showProcess") : ""
@@ -369,14 +381,14 @@ FocusScope {
                 Note {
                     id: source
                     visible: root.startup
-                    text: root.sourceName(line.record.source)
+                    text: root.startup ? root.sourceName(line.record.source) : ""
                     Accessible.ignored: true
                 }
                 Readings {
                     visible: !root.startup
                     Layout.fillWidth: root.stacked
                     Layout.preferredWidth: root.stacked ? 1 : root.metricsWidth
-                    values: line.values
+                    row: line
                 }
             }
         }

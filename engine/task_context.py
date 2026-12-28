@@ -127,6 +127,7 @@ def _service(path):
     return None
 
 
+@lru_cache(maxsize=256)
 def _label(unit):
     stem, _, instance = unit.removesuffix(".service").partition("@")
     label = _NAMES.get(stem)

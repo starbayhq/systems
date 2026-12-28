@@ -101,6 +101,25 @@ ShellRoot {
         sample(0)
         return true
     }
+    function checkServiceReadings() {
+        const list = find(sources, item => item instanceof ListView)
+        const rows = model.tasks.services.rows
+        for (const row of [Object.assign(task(100), {cpu:null, memory:null, io:null}),
+                           Object.assign(task(100), {cpu:0, memory:0, io:0}),
+                           Object.assign(task(800), {cpu:100, memory:3 * 1024 ** 3, io:1300, members:2})]) {
+            model.publish({services:{rows:[row, ...rows.slice(1)]}})
+            const item = list.itemAtIndex(0)
+            const count = row.members === 1 ? words.t("work.oneProcess")
+                : words.t("work.processCount").arg(Units.number(row.members, 0))
+            const readings = [Units.pretty(row.cpu, "%", row.cpu >= 100 ? 0 : 1),
+                Units.memory(row.memory), Units.friendly(row.io, "B/s")]
+            if (!item || item.target !== row.key || !item.Accessible.name.startsWith([row.name, row.unit, count].join(", "))
+                || !readings.every((value, i) => item.Accessible.name.includes(value)
+                    && find(item, child => child.visible && child.objectName === "service-value-" + i)?.text === value)) return false
+        }
+        model.publish({services:{rows}})
+        return true
+    }
     function checkBurst() {
         const rows = model.tasks.rows
         const stride = Math.max(1, Math.floor(table.height / work.rowHeight) - 1)
@@ -231,6 +250,7 @@ ShellRoot {
             }
             case 10:
                 test.sources = test.find(work, item => item instanceof Local.TaskSources)
+                if (!test.checkServiceReadings()) return test.fail("refreshed service readings")
                 test.sources.focusFirst()
                 work.focusSearch()
                 model.publish({services:{rows:model.tasks.services.rows.slice().reverse()}})
@@ -273,9 +293,24 @@ ShellRoot {
                 test.press(Qt.Key_Return)
                 if (model.query.mode !== "services" || test.sources.selection) return test.fail("reused PID")
                 model.change({mode:"startup"})
-                model.publish({startup:{entries:[{source:"xdg", name:"B"}, {source:"xdg", name:"B"}]}})
+                model.publish({startup:{entries:Array.from({length:48}, (_, i) =>
+                    ({source:"xdg", name:i < 2 ? "B" : "Item " + i}))}})
                 break
-            case 15:
+            case 15: {
+                const list = test.find(test.sources, item => item instanceof ListView)
+                if (list.count === 48) {
+                    test.sources.focusFirst()
+                    test.press(Qt.Key_End)
+                    model.publish({startup:{entries:model.tasks.startup.entries.slice(0, 20)}})
+                    return
+                }
+                if (!list.activeFocus || test.sources.selection || !test.inView(list, 19))
+                    return test.fail("startup list shrank")
+                const row = list.itemAtIndex(19)
+                if (row.cpuText || row.memoryText || row.ioText)
+                    return test.fail("startup formatted hidden counters")
+                test.press(Qt.Key_Up)
+                if (test.sources.selectedIndex !== 19) return test.fail("startup edge")
                 test.sources.pick(1)
                 model.publish({startup:{entries:[{source:"xdg", name:"A"}, ...model.tasks.startup.entries]}})
                 if (test.sources.selectedIndex !== 2) return test.fail("startup order")
@@ -290,6 +325,7 @@ ShellRoot {
                 test.sample(0)
                 work.focusRows()
                 break
+            }
             case 16:
                 if (!test.checkBurst()) return test.fail("rapid selection")
                 test.press(Qt.Key_Home)

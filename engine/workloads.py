@@ -654,6 +654,8 @@ class _Listing:
         self.groups = groups
         self.members = members
         self.order = None
+        self.search = ""
+        self.matches = groups
         self.relations = {}
 
     @staticmethod
@@ -670,6 +672,23 @@ class _Listing:
             links = relationships(processes, key, mine=self.filters.get("mine"), scope=self.filters.get("scope"))
             self.remember(self.relations, key, links)
         return deepcopy(self.relations[key])
+
+    def _matching_groups(self, search):
+        if not search:
+            return self.groups
+        # Refining a search can only narrow the previous matches. Keep a
+        # whole app if any member matches, but filter background tasks singly.
+        candidates = self.matches if self.search in search else self.groups
+        matches = {}
+        fields = ("name", "displayName", "user", "title", "app", "workspace")
+        for key, members in candidates.items():
+            group = self.roots[key]
+            if group["background"]:
+                if found := [m for m in members if m.matches(search)]:
+                    matches[key] = found
+            elif any(search in group[k].casefold() for k in fields) or any(m.matches(search) for m in members):
+                matches[key] = members
+        return matches
 
     def arrange(self, query):
         field = query.get("sort")
@@ -723,24 +742,19 @@ class _Listing:
                     members = (m for m in members if m.matches(search))
             rows = ordered(members)
         else:
-            roots = sorted(self.roots.values(), key=lambda r: (name(r), r["key"]))
+            if self.search != search:
+                self.matches = self._matching_groups(search)
+            roots = (self.roots[k] for k in self.matches) if search else self.roots.values()
+            roots = sorted(roots, key=lambda r: (name(r), r["key"]))
             roots.sort(key=name if field == "name" else lambda r: r[field] or 0, reverse=not asc)
             roots.sort(key=lambda r: (r["background"], r[field] is None))
             rows = []
             for group in roots:
                 key = group["key"]
-                members = self.groups[key]
-                if search and (group["background"] or not any(
-                        search in group[k].casefold() for k in
-                        ("name", "displayName", "user", "title", "app", "workspace"))):
-                    matches = [m for m in members if m.matches(search)]
-                    if not matches:
-                        continue
-                    # Matching background tasks are shown directly. A match
-                    # in an app keeps its total and all its expanded children.
-                    if group["background"]:
-                        rows.extend(ordered(matches, key))
-                        continue
+                members = self.matches[key]
+                if search and group["background"]:
+                    rows.extend(ordered(members, key))
+                    continue
                 rows.append(group)
                 if key == expanded:
                     rows.extend(ordered(members, key))
@@ -771,6 +785,13 @@ class _Listing:
             if member and member.process.key == key:
                 return member
         return None
+
+
+def _busiest(readings):
+    # A snapshot has one entry per PID. Break ties by the smaller PID,
+    # regardless of the order procfs returned the entries.
+    return [dict(key=p.key, name=p.name, pid=p.pid, value=value)
+            for value, _, p in nlargest(3, readings)]
 
 
 class Workloads:
@@ -830,13 +851,11 @@ class Workloads:
         items = self._processes.values()
         paths = dict.fromkeys(p.cgroup for p in items if p.uid == user and p.cgroup)
         constraints = self.constraints.sample(now, paths)
-        busiest = {}
-        for field in ("cpu", "memory", "io"):
-            # Keep only three candidates, and use PID to break ties consistently
-            # even if procfs returns the entries in a different order.
-            active = (p for p in items if (getattr(p, field) or 0) > 0)
-            top = nlargest(3, active, key=lambda p: (getattr(p, field), -p.pid))
-            busiest[field] = [dict(key=p.key, name=p.name, pid=p.pid, value=getattr(p, field)) for p in top]
+        busiest = dict(
+            cpu=_busiest((p.cpu, -p.pid, p) for p in items if (p.cpu or 0) > 0),
+            memory=_busiest((p.memory, -p.pid, p) for p in items if (p.memory or 0) > 0),
+            io=_busiest((p.io, -p.pid, p) for p in items if (p.io or 0) > 0),
+        )
         # Graph history only needs the single highest reading.
         leaders = {field: rows[0] for field, rows in busiest.items() if rows}
         return dict(leaders=leaders, busiest=busiest, constraints=constraints, count=len(items),

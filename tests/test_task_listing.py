@@ -48,12 +48,28 @@ class TaskListingTests(unittest.TestCase):
 
     def test_background_and_expanded_app_keep_independent_ties_on_resort(self):
         self.jobs._processes = {1: process(1, b"editor"), 2: process(2, b"child", parent=1),
-                                3: process(3, b"editor helper")}
+                                3: process(3, b"editor helper", parent=0)}
         query = dict(mode="apps", search="editor", windows=[dict(pid=1, app="Editor")],
                      expanded="app:1000:editor")
         for field in ("name", "cpu", "memory"):
             rows = self.jobs.view(dict(query, sort=field))["rows"]
             self.assertEqual([row["pid"] for row in rows], [None, 2, 1, 3])
+
+    def test_apps_keep_siblings_and_off_page_matches_when_refining_search(self):
+        self.jobs._processes = {1: process(1, b"red"), 2: process(2, b"redwood", parent=1),
+                                3: process(3, b"red fox", parent=0), 4: process(4, b"redwood worker", parent=0),
+                                5: process(5, b"owl", parent=0)}
+        query = dict(mode="apps", windows=[dict(pid=1, app="Editor")], sort="pid")
+        first = self.jobs.view(dict(query, search="red", limit=1))
+        self.assertEqual(first["count"], 3)
+        group = first["rows"][0]["key"]
+        refined = dict(query, search="REDWOOD")
+        self.assertEqual([r["pid"] for r in self.jobs.view(refined)["rows"]], [None, 4])
+        with patch.object(workloads._Member, "matches", side_effect=AssertionError):
+            rows = self.jobs.view(dict(refined, expanded=group, asc=False))["rows"]
+            self.assertEqual([r["pid"] for r in rows], [None, 2, 1, 4])
+        for search, expected in (("red", [None, 3, 4]), ("owl", [5]), ("", [None, None])):
+            self.assertEqual([r["pid"] for r in self.jobs.view(dict(query, search=search))["rows"]], expected)
 
     def test_large_expansion_search_and_reselection_share_only_filtered_members(self):
         self.jobs._processes = {pid: process(pid, parent=10) for pid in range(11, 3011)}

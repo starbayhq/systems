@@ -562,11 +562,11 @@ FocusScope {
             id: lineItem
             required property int index
             readonly property var itemRow: root.rows[index] || ({})
-            // A new snapshot replaces each row object. Keep unchanged values
-            // from reformatting the cells and their screen reader description.
-            readonly property real cpu: itemRow.cpu ?? NaN
-            readonly property real memory: itemRow.memory ?? NaN
-            readonly property real io: itemRow.io ?? NaN
+            // Keep unchanged values, including null, from reformatting
+            // the cells and their screen reader description.
+            readonly property var cpu: itemRow.cpu
+            readonly property var memory: itemRow.memory
+            readonly property var io: itemRow.io
             readonly property int pid: itemRow.pid || 0
             readonly property bool grouped: !!itemRow.group
             readonly property int members: itemRow.members || 0
