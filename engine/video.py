@@ -59,21 +59,21 @@ class Nvidia:
             self.close()
             return None
 
-    def read(self, address, *, fan=True, history=False, identify=True):
+    def read(self, address, *, fan=True, history=False, identify=True, compact=False):
         """Omit failed sensors. Discard the whole sample if the device is lost."""
         try:
             handle = self._handle(address)
-            return self._sensors(handle, fan, history, identify) if handle else {}
+            return self._sensors(handle, fan, history, identify, compact) if handle else {}
         except DeviceLost:
             self.close()
             return None
 
-    def _sensors(self, handle, fan, history, identify):
+    def _sensors(self, handle, fan, history, identify, compact):
         def query(suffix, *args):
             method = getattr(self.library, "nvmlDeviceGet" + suffix, None)
             return method is not None and checked(method(handle, *args)) == 0
 
-        result = utilization(query) if history else extra(query)
+        result = utilization(query) if history else extra(query, compact=compact)
         # NVML sensor type 0 is the GPU die.
         temperature = c_uint()
         if query("Temperature", c_int(0), byref(temperature)) and temperature.value <= 150:
@@ -93,6 +93,8 @@ class Nvidia:
             valid = query("MemoryInfo", byref(memory))
         if valid and 0 < memory.total < c_ulonglong(-1).value and memory.used <= memory.total:
             result.update(used=memory.used, total=memory.total)
+        if compact:
+            return result
         # Clock domain 0 is graphics.
         for key, method, args in (
             ("power", "PowerUsage", ()),

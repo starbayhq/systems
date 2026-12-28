@@ -205,6 +205,24 @@ class InstrumentsTest(unittest.TestCase):
         self.assertEqual(facts(item["cpu"])["Logical CPUs"], (2, ""))
         self.assertIsNone(item["memory"]["value"])
 
+    def test_task_and_insights_ticks_keep_core_baselines_and_cpu_facts(self):
+        self.write("proc/cpuinfo", "model name : Example CPU\ncore id : 0")
+        self.write("proc/pressure/cpu", "some avg10=6.25")
+        self.write("sys/class/hwmon/hwmon2/name", "coretemp")
+        self.write("sys/class/hwmon/hwmon2/temp1_input", 52000)
+        self.write("proc/stat", "cpu 0 0 0 0\ncpu0 0 0 0 0\ncpu2 0 0 0 0")
+        self.assertNotIn("cores", self.sample(0, detail="tasks")["cpu"])
+        self.write("proc/stat", "cpu 2 0 0 8\ncpu0 0 0 0 5\ncpu2 2 0 0 3")
+        cpu = self.sample(1, detail="insights")["cpu"]
+        self.assertNotIn("cores", cpu)
+        self.assertEqual((cpu["value"], cpu["name"]), (20, "Example CPU"))
+        self.assertEqual(facts(cpu), {"Temperature": (52, "°C"), "Pressure (10s)": (6.25, "%"),
+                                      "Logical CPUs": (2, ""), "Physical cores": (1, "")})
+        self.write("proc/stat", "cpu 7 0 0 13\ncpu0 1 0 0 9\ncpu2 6 0 0 4")
+        self.assertEqual(self.sample(2, detail="")["cpu"]["cores"], [20, None, 80])
+        self.monitor.reset()
+        self.assertEqual(self.sample(3, detail="cpu")["cpu"]["cores"], [None, None, None])
+
     def test_reassigned_cpu_sensor_is_not_read(self):
         for node, kind, name, value in (
             ("hwmon/hwmon2", "name", "coretemp", "temp1_input"),
@@ -502,6 +520,9 @@ class InstrumentsTest(unittest.TestCase):
             self.assertEqual(gpu["value"], 0)
             self.assertEqual(facts(gpu).get("Temperature"), (49, "°C"))
             self.assertEqual(facts(gpu)["Power"], (88.03, "W"))
+            compact = self.sample(2, detail="insights")["gpu:" + card.name]
+            self.assertEqual(facts(compact)["Temperature"], (49, "°C"))
+            self.assertNotIn("Power", facts(compact))
         with patch.object(driver, "nvmlDeviceGetUtilizationRates", return_value=3), \
                 patch("engine.instruments._number", wraps=_number) as reads:
             gpu, = (row for row in self.monitor.history_sample() if row["kind"] == "gpu")
@@ -555,10 +576,15 @@ class InstrumentsTest(unittest.TestCase):
             self.assertEqual(driver.closed, 1)
         self.write(card / "power/runtime_status", "active")
         self.assertEqual(self.sample(1, detail=key)[key]["displays"], 1)
+        with patch.object(driver, "nvmlDeviceGetMemoryInfo_v2", side_effect=suspend):
+            compact = self.sample(2, detail="tasks")[key]
+            self.assertTrue(compact["sleeping"])
+            self.assertIsNone(compact["value"])
+        self.write(card / "power/runtime_status", "active")
         with patch.object(driver, "nvmlDeviceGetTemperature", side_effect=suspend), \
                 patch("engine.instruments.time.sleep"):
             self.assertNotIn(key, [row["key"] for row in self.monitor.history_sample()])
-        self.assertEqual(driver.calls, [card.name.encode()] * 3)
+        self.assertEqual(driver.calls, [card.name.encode()] * 4)
 
     @patch("engine.video.CDLL")
     def test_suspend_during_sysfs_fallback_discards_both_sources(self, loader):
@@ -633,8 +659,8 @@ class InstrumentsTest(unittest.TestCase):
         self.write(peer / "power/control", "auto")
         self.write(peer / "power/runtime_status", "suspended")
         with patch.object(driver, "nvmlDeviceGetName", wraps=driver.nvmlDeviceGetName) as name:
-            for now in range(3):
-                self.sample(now, detail="")
+            for now, page in enumerate(("", "tasks", "insights")):
+                self.sample(now, detail=page)
             self.assertEqual(driver.calls, [card.name.encode()] * 3)
             self.assertEqual(driver.closed, 0)
             self.assertEqual(name.call_count, 1)
@@ -693,6 +719,45 @@ class InstrumentsTest(unittest.TestCase):
         self.assertEqual(driver.calls, [card.name.encode()] * 2)
         self.assertEqual(driver.closed, 2)
         self.assertFalse(self.monitor._nvidia.active)
+
+    @patch("engine.video.CDLL")
+    def test_tasks_and_insights_keep_load_heat_and_identity_without_technical_probes(self, loader):
+        driver = loader.return_value = Driver()
+        card = self.gpu("0000:01:00.0", "0x10de", "nvidia")
+        self.drm_card("card0", card)
+        self.output("card0-DP-1")
+        other = self.gpu("0000:02:00.0", "0x1002")
+        self.write(other / "gpu_busy_percent", 18)
+        self.write(other / "hwmon/hwmon0/temp1_input", 51000)
+        self.write(other / "hwmon/hwmon0/power1_average", 12500000)
+        self.write(other / "mem_info_vram_total", 2048)
+        first, second = "gpu:" + card.name, "gpu:" + other.name
+
+        def heat(handle, mask):
+            mask._obj.value = 0x40
+            return 0
+
+        driver.nvmlDeviceGetCurrentClocksEventReasons = heat
+        with patch.object(driver, "nvmlDeviceGetClockInfo") as clock, \
+                patch.object(driver, "nvmlDeviceGetPowerUsage") as power, \
+                patch("engine.instruments._text", wraps=_text) as reads:
+            for now, page in enumerate(("tasks", "insights")):
+                meters = self.sample(now, detail=page)
+                gpu = meters[first]
+                self.assertEqual((gpu["name"], gpu["displays"], gpu["value"]), ("NVIDIA Test", 1, 0))
+                self.assertEqual(facts(gpu)["Temperature"], (46, "°C"))
+                self.assertEqual(facts(gpu)["VRAM used"], (2**33, "B"))
+                self.assertIs(facts(gpu)["Heat limiting clocks"][0], True)
+                self.assertEqual(meters[second]["value"], 18)
+                self.assertEqual(facts(meters[second])["Temperature"], (51, "°C"))
+                self.assertEqual(facts(meters[second])["VRAM total"], (2048, "B"))
+            clock.assert_not_called()
+            power.assert_not_called()
+            technical = {"power1_average", "power1_input", "power1_label", "freq1_input", "fan1_input"}
+            self.assertTrue(technical.isdisjoint(c.args[0].name for c in reads.call_args_list))
+        meters = self.sample(2, detail="")
+        self.assertEqual(facts(meters[first])["Clock"], (1090, "MHz"))
+        self.assertEqual(facts(meters[second])["Power"], (12.5, "W"))
 
     @patch("engine.video.CDLL")
     def test_fan_reads_follow_only_the_selected_gpu(self, loader):

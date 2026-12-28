@@ -37,22 +37,24 @@ def utilization(query):
     return result
 
 
-def extra(query):
+def extra(query, *, compact=False):
     """Read independent sensors, omitting unsupported or invalid measurements."""
     result = utilization(query)
 
-    for key, method in (("encoder", "EncoderUtilization"), ("decoder", "DecoderUtilization")):
-        percent, period_us = c_uint(), c_uint()
-        if query(method, byref(percent), byref(period_us)) and percent.value <= 100:
-            result[key] = percent.value
+    if not compact:
+        for key, method in (("encoder", "EncoderUtilization"), ("decoder", "DecoderUtilization")):
+            percent, period_us = c_uint(), c_uint()
+            if query(method, byref(percent), byref(period_us)) and percent.value <= 100:
+                result[key] = percent.value
 
-    limit = c_uint()
-    if query("EnforcedPowerLimit", byref(limit)) and 0 < limit.value < c_uint(-1).value:
-        result["powerLimit"] = limit.value / 1000
+        limit = c_uint()
+        if query("EnforcedPowerLimit", byref(limit)) and 0 < limit.value < c_uint(-1).value:
+            result["powerLimit"] = limit.value / 1000
 
     active = _reasons(query, "Current")
     if active is not None:
-        supported = _reasons(query, "Supported") or 0
+        # Health needs positive evidence of heat limiting on every live page.
+        supported = 0 if compact else _reasons(query, "Supported") or 0
         # NVML SW/HW thermal and SW power cap. Generic HW slowdown (0x08)
         # and an external power brake (0x80) cannot identify either cause.
         for key, mask in (("thermalSlowdown", 0x20 | 0x40), ("powerCapped", 0x04)):

@@ -35,6 +35,19 @@ class GraphicsTests(unittest.TestCase):
                               EnforcedPowerLimit=(-1,)), {"memoryActivity": 42})
         self.assertEqual(read(UtilizationRates=(0, 101), EnforcedPowerLimit=(0,)), {"load": 0})
 
+    def test_compact_checks_active_limits_without_querying_technical_sensors(self):
+        calls = []
+
+        def query(method, *outputs):
+            calls.append(method)
+            if method == "CurrentClocksThrottleReasons":
+                outputs[0]._obj.value = 0x20
+                return True
+            return False
+
+        self.assertEqual(extra(query, compact=True), {"thermalSlowdown": True})
+        self.assertEqual(calls, ["UtilizationRates", "CurrentClocksEventReasons", "CurrentClocksThrottleReasons"])
+
     def test_specific_active_reasons(self):
         for thermal in (0x20, 0x40):
             result = read(CurrentClocksEventReasons=(thermal | 0x04,))

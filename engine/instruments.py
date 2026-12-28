@@ -153,7 +153,8 @@ _PCI_ADDRESS = re.compile(r"[0-9a-fA-F]+:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
 _PCI_IDS = re.compile(r"pci:v0000([0-9a-fA-F]{4})d0000([0-9a-fA-F]{4})")
 _AWAKE = ("active", "unsupported")
 _HISTORY_SENSORS = {"load", "temperature"}
-_LIVE_SENSORS = _HISTORY_SENSORS | {"total", "power", "clock"}
+_SUMMARY_SENSORS = _HISTORY_SENSORS | {"total"}
+_LIVE_SENSORS = _SUMMARY_SENSORS | {"power", "clock"}
 
 
 def _gpu_identity(device):
@@ -266,12 +267,11 @@ def _gpu_counter(path, bits=32):
     return value if value is not None and 0 <= value < 2**bits - 1 else None
 
 
-def _driver_metrics(device, metrics, *, fan=True, history=False):
-    """Fill gaps from sysfs, limiting background reads to load and temperature."""
+def _driver_metrics(device, metrics, *, fan=True, history=False, compact=False):
+    """Fill gaps from sysfs. All live pages retain the graphics memory summary."""
+    compact = compact or history
     if "load" not in metrics:
         metrics["load"] = _percent(_number(device / "gpu_busy_percent"))
-    if history and "temperature" in metrics:
-        return metrics
     if not history and "total" not in metrics:
         used = _gpu_counter(device / "mem_info_vram_used", 64)
         total = _gpu_counter(device / "mem_info_vram_total", 64)
@@ -279,12 +279,14 @@ def _driver_metrics(device, metrics, *, fan=True, history=False):
             metrics["total"] = total
         if used is not None and (total is None or used <= total):
             metrics["used"] = used
+    if compact and "temperature" in metrics:
+        return metrics
     for monitor in (device / "hwmon").glob("hwmon*"):
         if "temperature" not in metrics:
             value = _number(monitor / "temp1_input", 1000)
             if value is not None and -50 <= value <= 150:
                 metrics["temperature"] = value
-        if history:
+        if compact:
             if "temperature" in metrics:
                 break
             continue
@@ -299,7 +301,7 @@ def _driver_metrics(device, metrics, *, fan=True, history=False):
                 continue
             if key not in metrics and (value := _gpu_counter(monitor / filename)) is not None:
                 metrics[key] = value / scale if scale != 1 else value
-    if not history and "clock" not in metrics:
+    if not compact and "clock" not in metrics:
         for path in device.glob("drm/card[0-9]*/gt_cur_freq_mhz"):
             if (value := _gpu_counter(path)) is not None:
                 metrics["clock"] = value
@@ -366,7 +368,7 @@ class Instruments:
         self._displays = {}
         self._names = {key: self._names[key] for key in self._devices if key in self._names}
 
-    def _cpu(self, *, history=False):
+    def _cpu(self, *, history=False, compact=False):
         previous = self._ticks
         ticks = self._ticks = _cpu_times(self.proc, aggregate=history)
 
@@ -385,34 +387,38 @@ class Instruments:
         facts = [["Temperature", temperature, "°C"]]
         if history:
             return _item("cpu", value, facts)
-        logical = [int(key[3:]) for key in ticks if key != "cpu"]
-        # Preserve CPU numbers if a logical processor goes offline.
-        cores = [load(f"cpu{i}") for i in range(max(logical, default=-1) + 1)]
-        facts.append(["Logical CPUs", len(logical) or None, ""])
+        logical = len(ticks) - ("cpu" in ticks)
+        facts.append(["Logical CPUs", logical or None, ""])
         if self._physical:
             facts.append(["Physical cores", self._physical, ""])
-        return _item("cpu", value, facts + _pressure(self.proc, "cpu"), self._name, cores=cores)
+        meter = _item("cpu", value, facts + _pressure(self.proc, "cpu"), self._name)
+        # Keep every tick baseline for the first reading back on the CPU page.
+        if not compact:
+            # Preserve CPU numbers if a logical processor goes offline.
+            last = max((int(key[3:]) for key in ticks if key != "cpu"), default=-1)
+            meter["cores"] = [load(f"cpu{i}") for i in range(last + 1)]
+        return meter
 
-    def _gpu_metrics(self, address, device, nvidia, *, fan=False, history=False, identify=False):
+    def _gpu_metrics(self, address, device, nvidia, *, fan=False, history=False, identify=False, compact=False):
         metrics = {}
         status = device / "power/runtime_status"
         if nvidia:
-            metrics = self._nvidia.read(address, fan=fan, history=history, identify=identify)
+            metrics = self._nvidia.read(address, fan=fan, history=history, identify=identify, compact=compact)
             # Even a successful last query can race runtime suspend. Check
             # before either the sysfs fallback or connector discovery.
             state = _text(status)
             if metrics is None or state not in _AWAKE:
                 return None, state
-            required = _HISTORY_SENSORS if history else _LIVE_SENSORS
+            required = _HISTORY_SENSORS if history else _SUMMARY_SENSORS if compact else _LIVE_SENSORS
             if required.issubset(metrics) and (not fan or "fan" in metrics):
                 return metrics, state
-        metrics = _driver_metrics(device, metrics, fan=fan, history=history)
+        metrics = _driver_metrics(device, metrics, fan=fan, history=history, compact=compact)
         state = _text(status)
         if not _gpu_awake(address, state, history=history):
             return None, state
         return metrics, state
 
-    def _gpu(self, address, device, *, fan):
+    def _gpu(self, address, device, *, fan, compact):
         identity = _gpu_identity(device)
         vendor, model = identity
         cached, name = self._names.get(address, (None, ""))
@@ -426,7 +432,8 @@ class Instruments:
         nvidia = False
         if _gpu_awake(address, state):
             nvidia = pci and vendor == "0x10de" and _driver(device) == "nvidia"
-            metrics, state = self._gpu_metrics(address, device, nvidia, fan=fan, identify=identify)
+            metrics, state = self._gpu_metrics(address, device, nvidia, fan=fan, identify=identify,
+                                               compact=compact)
         if metrics is None:
             self._displays.pop(address, None)
             metrics = {}
@@ -514,7 +521,10 @@ class Instruments:
         if net["retransmits"] is not None:
             network["facts"].append(["TCP retransmits", net["retransmits"], ""])
         self._disk, self._net = disks, links
-        result = [self._cpu(), _memory(self.proc)]
+        # Leaving Tasks or Insights always requests a fresh snapshot. Other
+        # pages can open technical details while browsing a paused sample.
+        compact = detail in ("tasks", "insights")
+        result = [self._cpu(compact=compact), _memory(self.proc)]
         self._selected_gpu = None
         nvidia = []
         for address, device in self._devices.items():
@@ -526,7 +536,7 @@ class Instruments:
             # On non-PCI devices the fan may be the only fact that makes
             # Technical details available. Keep sampling it on selection.
             fan = detail is None or (selected and (gpu_fan or not _PCI_ADDRESS.fullmatch(address)))
-            meter = self._gpu(address, device, fan=fan)
+            meter = self._gpu(address, device, fan=fan, compact=compact)
             result.append(meter)
             if meter["canListApps"]:
                 nvidia.append(device)

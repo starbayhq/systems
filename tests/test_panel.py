@@ -30,6 +30,7 @@ class PanelTests(unittest.TestCase):
         self.collector.assert_not_called()
         self.work.poll.assert_not_called()
         self.panel.reply({"seq": 2, "query": {}})
+        self.assertEqual(self.devices.read.call_args.kwargs["detail"], "tasks")
         self.work.view.return_value = {"rows": [], "count": 0}
         result = self.panel.reply({"seq": 3, "op": "view", "query": {"search": "x"}})
         self.assertNotIn("meters", result)
@@ -38,6 +39,7 @@ class PanelTests(unittest.TestCase):
         self.work.poll.assert_called_once()
         self.work.view.assert_called_once_with({"search": "x"})
         self.panel.reply({"seq": 4})
+        self.assertEqual(self.devices.read.call_args.kwargs["detail"], "")
         self.work.clear.assert_called_once()
         with self.assertRaises(ValueError):
             self.panel.reply({"seq": 5, "op": "view", "query": {}})
