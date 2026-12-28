@@ -1,28 +1,48 @@
 # How much work does Systems do?
 
-At the default two-second refresh, the desktop app and its helper together used about 0.21% of one logical CPU on Overview and 0.56% in the Apps list on this workstation. Process counts, hardware, settings and themes can change the results.
+At the two-second setting, build `ecda0ab8` used 0.41% of one logical CPU on Apps and 0.44% on Services on this workstation. Hardware, process count, theme and display settings all affect the result.
 
 ## Live window and sampler
 
-On 27 December 2026 we compared the original performance baseline (`a647fcc`), the previous revision (`b3b947f`) and build `9cb09ef7` (`c24c8a7`). The [window benchmark](../tools/benchmark_window.py) ran each set of pages in all six possible build orders. Each run used live Linux counters, two warm-up readings and eight measured intervals. The workstation had 708–896 processes at the run boundaries. A separate stability test ran throughout.
+On 28 December 2026 we ran the [window benchmark](../tools/benchmark_window.py) on the original baseline (`a647fcc`), an earlier checkpoint (`7cc0e8f`), the previous revision (`2cd7135`) and build `61db56d4`. Each build ran once in each position and followed every other build once per set of pages. We counted 644–667 processes at run boundaries.
 
-The percentages include the window and helper in a private Sway session with software rendering. They exclude the compositor and Hyprland window discovery. The last three columns show CPU time per refresh and proportional memory (PSS) for the current build. PSS divides shared pages among the processes using them. Each column gives the median of six runs per view, or twelve for the eight-second pauses.
+Each percentage is the median combined CPU use of the window and helper across four runs after warm-up, or eight runs for the eight-second pause. We measured 768 active intervals in a private Sway session with live counters and software rendering. This excludes the compositor and Hyprland window discovery. The last three columns show separate CPU times per refresh, actual refresh interval and combined proportional memory for `61db56d4`. Each figure is a separate median.
 
-| View | Baseline | Previous | Current | Window | Helper | PSS |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Tasks, Apps | 0.828% | 0.578% | 0.558% | 1.93 ms | 9.21 ms | 84.0 MiB |
-| Insights | 0.832% | 0.607% | 0.566% | 1.83 ms | 9.50 ms | 85.3 MiB |
-| Tasks, Services | 0.825% | 0.637% | 0.613% | 3.37 ms | 9.03 ms | 92.4 MiB |
-| Overview | 0.200% | 0.202% | 0.212% | 2.39 ms | 1.88 ms | 79.8 MiB |
-| Memory history | 0.179% | 0.166% | 0.169% | 1.61 ms | 1.82 ms | 85.1 MiB |
-| Tasks, Startup | 0.153% | 0.156% | 0.156% | 0.99 ms | 2.11 ms | 93.0 MiB |
-| Paused | 0.002% | 0.002% | 0.002% | — | — | 88.9 MiB |
+| View | `a647fcc` | `7cc0e8f` | `2cd7135` | `61db56d4` | Window + helper (ms) | Interval (s) | PSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tasks, Apps | 0.636% | 0.446% | 0.440% | 0.431% | 1.83 + 6.86 | 2.010 | 104.5 |
+| Insights | 0.640% | 0.470% | 0.460% | 0.462% | 2.03 + 7.28 | 2.010 | 105.4 |
+| Tasks, Services | 0.686% | 0.501% | 0.494% | 0.462% | 2.55 + 6.70 | 2.010 | 111.8 |
+| Overview | 0.207% | 0.211% | 0.204% | 0.205% | 2.53 + 1.58 | 2.004 | 99.8 |
+| Memory history | 0.163% | 0.162% | 0.163% | 0.163% | 1.56 + 1.68 | 2.004 | 103.2 |
+| Tasks, Startup | 0.150% | 0.158% | 0.151% | 0.156% | 1.34 + 1.79 | 2.007 | 112.1 |
+| Paused | 0.003% | 0.003% | 0.003% | 0.003% | — | — | 108.9 |
 
-Compared with the original baseline, CPU use fell by 33% in Apps, 32% in Insights and 26% in Services. The goal of halving CPU use remains open. Against the previous revision, the medians fell by 3.5%, 6.8% and 3.7% respectively. The ranges overlap, so the smaller differences need care. Apps and Insights both refreshed about every 2.012 seconds with the two-second setting.
+Compared with the original baseline, CPU time per refresh fell 32% in Apps, 33% in Services and 28% in Insights. The goal of a 50% reduction remains open. Against `2cd7135`, Apps improved by 2.0% and Services by 6.7%. Only Services improved in all four rounds, from 9.57–10.02 ms to 9.11–9.43 ms. Insights cost 0.05 ms more per refresh and Startup cost 0.10 ms more. Proportional memory changed by less than 0.7 MiB per view.
 
-Overview rose by 0.010 percentage points in the first comparison. In a follow-up we ran just Overview in 16 new pairs of windows, reversing the order each time. The installed build used less CPU in eight pairs. Mean CPU time per refresh was 4.33 ms, compared with 4.32 ms previously. We found no consistent change.
+On 27 December, build `9cb09ef7` (`c24c8a7`) ran alongside a stability test with 708–896 processes. Apps used 0.558% of a core, Insights 0.566% and Services 0.613%. Compare builds within the same set of tests because the cost of reading processes varies with the workload.
+
+### Follow-up on Tasks
+
+We found that each new snapshot reformatted missing readings because the blank counters were converted to `NaN`. With 48 simulated login items, each refresh formatted 105 hidden values. In build `ecda0ab8` it formatted none. A separate Services check updated only the 21 cells that changed from unavailable to zero.
+
+We repeated the three affected views with 648–663 processes and five startup entries. This shorter test visited Apps, Services and Startup in sequence, with two warm-up readings and four measured two-second intervals per view. As before, we rotated build order across four runs per build. The table gives median combined CPU time per refresh.
+
+| Task view | `a647fcc` | `2cd7135` | `61db56d4` | `ecda0ab8` |
+| --- | ---: | ---: | ---: | ---: |
+| Apps | 12.46 ms | 8.25 ms | 8.11 ms | 8.34 ms |
+| Services | 13.20 ms | 9.23 ms | 8.88 ms | 8.76 ms |
+| Startup | 3.46 ms | 3.82 ms | 3.27 ms | 3.21 ms |
+
+Compared with `2cd7135`, Services used 5% less CPU per refresh and Startup used 16% less in this test. Apps used 0.10 ms more. Its timings overlapped across builds, so the small difference is inconclusive. Proportional memory stayed within 0.2 MiB of `2cd7135` in each view. The process count and page order differed from the full comparison.
+
+### Where the remaining time goes
+
+In a separate test with 684–686 processes, the Apps helper spent a median 4.44 ms of CPU time reading the process list out of 6.53 ms per reply over 20 updates. In 14 more pairs we compared a full scan (4.65 ms) with a disposable native reader that only fetched the process counters and identity from already open handles (2.93 ms). The reader skipped enumeration, parsing, grouping and rendering. It measures part of the work and cannot predict the cost of a native app.
 
 ## Opening the panel and changing pages
+
+On 28 December, build `ecda0ab8` showed the full footer in 30 ms on first open and 23 ms on reopening with live counters. Neither close changed the panel size during the fade. The four-row test fixture resized once on first open as the widget learned the number of readings. Its next open kept the right size.
 
 The [panel benchmark](../tools/benchmark_panel.py) clicked the packaged widget in a private Sway session with live readings and software rendering. Over 24 paired runs, we alternated which build ran first. The times below are medians from the click to the first Qt frame containing the indicated content. They exclude the compositor and physical display.
 
@@ -40,6 +60,28 @@ The [panel benchmark](../tools/benchmark_panel.py) clicked the packaged widget i
 The biggest change was keeping navigation visible while the panel grew. Previously the footer was clipped for six frames on each move from Overview to a larger page. Across the same 48 transitions we counted zero clipped frames. The fade still took about 130 ms. A faster first frame does not mean rates are available immediately. Speeds need a second reading.
 
 ## Large task lists
+
+### Input during a scan
+
+On 28 December 2026, build `61db56d4` completed 460 live actions and 72 paused actions with 20,000 simulated processes in a private window. In five [stress runs](../tools/benchmark_listing.py) of four rounds each, the helper changed the leading process and delayed each scan by 80 ms. We timed each action from the click or last keystroke to the first matching Qt frame. This includes input handling, the helper and painting. It excludes the physical display.
+
+| Action | Trials | Median | 95th percentile | Slowest |
+| --- | ---: | ---: | ---: | ---: |
+| Sort | 80 | 18 ms | 19 ms | 19 ms |
+| Change page | 120 | 18 ms | 19 ms | 19 ms |
+| Finish typing at 90 ms per key | 20 | 70 ms | 70 ms | 71 ms |
+| Search during a scan | 20 | 80 ms | 80 ms | 81 ms |
+| Sort during a scan | 20 | 86.5 ms | 89 ms | 89 ms |
+| Expand an app during a scan | 20 | 83 ms | 86 ms | 86 ms |
+| Collapse an app during a scan | 20 | 81 ms | 86 ms | 87 ms |
+
+At 90 ms per key, the test scheduled a refresh just after the last key. The median lookup started 61 ms after that key and the scan started at 69 ms. For the last four rows, the test waited until a scan was already running before sending the input. All 80 actions used the next sample and one follow-up lookup. The [frame checks](../tests/TaskFrames.qml) also verify selection, focus and order within an expanded group.
+
+In a separate test on a paused Apps list we alternated `2cd7135` with the update over four pairs of runs. With a search active, the median time to expand a group of 5,000 processes fell from 14 to 8 ms. Collapsing it took 5 ms, down from 11 ms. Narrowing `worker-9` to `worker-93` took 53 ms, down from 58 ms. Sorting the matches still took 18 ms on screen even though the helper alone took under 0.05 ms.
+
+After the last counter formatting change, `ecda0ab8` passed a further 92 live actions, 72 paused actions and 32 filtered Apps actions. All 16 actions started during the delayed scan completed within 89 ms.
+
+### Reading live processes in a guest
 
 We ran 4,096 idle processes in a single-CPU Linux guest. Including the test programs and system tasks, Systems read 4,156–4,157 processes. Each build warmed up twice and completed 12 measured rounds in alternating order. The table shows median elapsed time for the helper, including real procfs reads on refresh. Search and sort used the loaded sample.
 
@@ -76,6 +118,8 @@ In a separate stress test we changed CPU and memory rankings every second and de
 We also replayed 30,000 combinations of sorting, filtering, paging, grouping and selection on synthetic samples. Both versions returned the same results and the same set of visible task keys.
 
 ## Workspace switching and GPU readings
+
+On 28 December, build `ecda0ab8` passed the two-display check with no extra blank frames in 295 frames. Three returns took 8–35 ms to show fresh readings. We also checked that both Radeon and NVIDIA usage and graphics memory appeared after leaving Tasks and that Pause and Resume still worked.
 
 On 27 December 2026 we ran the [workspace test](../tests/check_hyprland.py) on Hyprland 0.57.2 with two virtual displays and synthetic counters. Tiled and floating windows stopped scanning on a hidden workspace. A visible, unfocused window kept refreshing. The launcher returned to the original window. First fresh replies on build `9cb09ef7` took 21–39 ms on three returns with a warm helper. Across 293 frames of the primary output the test detected no extra blank frames. It detects loss of content and cleared task rows. It cannot rule out every small visual shift on a physical display.
 
@@ -186,6 +230,7 @@ The original whole-window and terminal tables use the 0.2.0 release candidate, m
 ../deck/tools/run-limited.sh --high 256M --max 512M --swap 0 -- /usr/bin/python3 -IBS tools/benchmark_listing.py --processes 20000 --samples 5
 ../deck/tools/run-limited.sh --high 768M --max 1G --swap 0 --capacity
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 45 -- /usr/bin/python3 -IBS tools/benchmark_listing.py --frames --processes 20000 --samples 3
+../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 75 -- /usr/bin/python3 -IBS tools/benchmark_listing.py --stress --processes 20000 --samples 4
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 30 -- /usr/bin/python3 -IBS tools/benchmark_panel.py --live --check
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 95 -- /usr/bin/python3 -IBS tools/benchmark_window.py
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 95 -- /usr/bin/python3 -IBS tools/benchmark_window.py --extended

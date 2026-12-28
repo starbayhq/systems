@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Switching from Overview to Tasks or Insights keeps navigation in view. Scrolling through a busy task list keeps your place as readings change. Search, sorting and selection are faster in large lists.
+- Switching from Overview to Tasks or Insights keeps navigation in view. Services and Startup keep your place when the list shrinks.
+- In large task lists, narrowing a search and expanding or collapsing a matching app are faster. Sorting reuses the same matches until the next refresh.
+- Insights pairs each drive with its free space and each graphics card with its display role. When text needs more room, these readings move below the device names.
 - After sleep, graphs leave a gap and speeds return after two fresh readings. Pending confirmations expire. Pausing also releases the graphics driver session and the mount watcher.
 - Systems rechecks network counters on wake and reconnect. After a pause, recording controls wait until the active writer is known. If saving a change fails as the panel closes, the bar reports it on reopening.
 - A slow drive can take longer to show its free space without holding up the other readings. Drive warnings stay visible during the check. Mount controls wait for a verified result.
