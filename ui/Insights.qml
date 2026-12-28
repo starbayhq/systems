@@ -257,23 +257,6 @@ Flickable {
         return lines
     }
 
-    FontMetrics {
-        id: valueMetrics
-        font.family: C.Style.font.menuFamily
-        font.pixelSize: C.Style.font.body
-        font.bold: true
-    }
-    function hardwareText(lines, available) {
-        // advanceWidth() alone doesn't tell the binding when the menu font changes.
-        const font = valueMetrics.font
-        return lines.map(pair => {
-            const parts = pair.filter(Boolean)
-            if (!parts.length) return words.t("noReading")
-            const line = parts.join(" · ")
-            return valueMetrics.advanceWidth(line) <= available ? line : parts.join("\n")
-        }).join("\n")
-    }
-
     function summarize() {
         const snapshot = dataNow
         if (!snapshot) return words.t("loading")
@@ -586,20 +569,54 @@ Flickable {
                         required property int index
                         readonly property var row: report.profile[index]
                         readonly property string label: row?.label || ""
-                        // Each snapshot supplies fresh arrays. Only remeasure the GPU
-                        // and disk lines when their text, available width or font changes.
-                        property var lines: null
-                        onRowChanged: {
-                            const next = row?.lines
-                            if (next?.length !== lines?.length || next?.some((pair, i) =>
-                                    pair[0] !== lines[i][0] || pair[1] !== lines[i][1]))
-                                lines = next
-                        }
                         Layout.preferredWidth: 1
                         Layout.alignment: Qt.AlignTop
                         Layout.columnSpan: row?.wide ? hardware.columns : 1
                         caption: label ? report.words.t(label) : ""
-                        value: lines ? report.hardwareText(lines, width) : row?.value || ""
+                        value: row?.value || ""
+                        Repeater {
+                            id: devices
+                            model: fact.row?.lines?.length || 0
+                            // Keep every reading in a group on the same side of its label.
+                            readonly property bool stacked: {
+                                for (let i = 0; i < count; ++i)
+                                    if (itemAt(i)?.naturalWidth > fact.width) return true
+                                return false
+                            }
+                            GridLayout {
+                                id: device
+                                required property int index
+                                readonly property var pair: fact.row?.lines?.[index]
+                                readonly property real naturalWidth: title.implicitWidth
+                                    + (note.text ? columnSpacing + note.implicitWidth : 0)
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 1
+                                Layout.topMargin: index ? C.Style.space(5) : 0
+                                columnSpacing: report.gap
+                                rowSpacing: C.Style.space(1)
+                                columns: devices.stacked ? 1 : 2
+                                Ink {
+                                    id: title
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    text: device.pair?.[0] || device.pair?.[1] || report.words.t("noReading")
+                                    font.bold: true
+                                    wrapMode: Text.Wrap
+                                    maximumLineCount: 32
+                                }
+                                Ink {
+                                    id: note
+                                    Layout.fillWidth: devices.stacked
+                                    Layout.preferredWidth: devices.stacked ? 1 : implicitWidth
+                                    text: device.pair?.[0] && device.pair[1] || ""
+                                    visible: text.length > 0
+                                    opacity: .86
+                                    font.features: ({ "tnum": 1 })
+                                    wrapMode: Text.Wrap
+                                    maximumLineCount: 32
+                                }
+                            }
+                        }
                     }
                 }
             }

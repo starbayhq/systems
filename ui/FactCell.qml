@@ -23,6 +23,7 @@ ColumnLayout {
         Layout.fillWidth: true
         Layout.preferredWidth: 1
         text: cell.value
+        visible: text.length > 0
         font.bold: true
         font.features: ({ "tnum": 1 })
         wrapMode: Text.Wrap
