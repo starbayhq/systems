@@ -185,7 +185,15 @@ FocusScope {
         activeFocusOnTab: true
         keyNavigationEnabled: false
         currentIndex: -1
-        model: root.rows.length
+        // A numeric model jumps back to the top on a count change, even
+        // when the selected service is still at the same index.
+        model: ListModel {
+            readonly property int size: root.rows.length
+            onSizeChanged: {
+                if (count > size) remove(size, count - size)
+                while (count < size) append({})
+            }
+        }
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         Accessible.role: Accessible.List
@@ -195,7 +203,12 @@ FocusScope {
             if (root.selectedIndex >= 0) root.reveal()
             else root.move(1, false)
         }
-        // Width changes can wrap a service row or move readings below its name.
+        // Stay at the top when reflow makes the scrolling header taller.
+        property real previousOrigin: 0
+        onOriginYChanged: {
+            if (contentY === previousOrigin) positionViewAtBeginning()
+            previousOrigin = originY
+        }
         onWidthChanged: if (activeFocus && root.selection) Qt.callLater(root.reveal)
         onHeightChanged: if (activeFocus && root.selection) Qt.callLater(root.reveal)
         Keys.onPressed: event => {
@@ -213,6 +226,7 @@ FocusScope {
             event.accepted = true
         }
         Controls.ScrollBar.vertical: Controls.ScrollBar {
+            anchors.right: parent.right
             policy: list.contentHeight > list.height ? Controls.ScrollBar.AlwaysOn : Controls.ScrollBar.AlwaysOff
             width: root.gap
             onPressedChanged: if (pressed) root.selection = ""

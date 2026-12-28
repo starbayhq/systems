@@ -167,6 +167,8 @@ Flickable {
                     }
                     opacity: 0.82
                     visible: !!text
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
                 }
             }
             Ink {
@@ -181,6 +183,7 @@ Flickable {
             }
         }
         HealthNotes {
+            id: notes
             session: view.session
             channel: view.channel
             summaryIssue: view.summaryIssue
@@ -329,7 +332,8 @@ Flickable {
                         + actions.implicitHeight + factDivider.implicitHeight + factsGrid.implicitHeight
                         + 9 * stack.spacing + ranges.implicitHeight
                         + C.Style.font.body + C.Style.font.bodySmall
-                    return Math.max(base, Math.floor(view.height - fixed))
+                    const advice = notes.visible ? notes.implicitHeight + stack.spacing : 0
+                    return Math.max(notes.visible ? C.Style.space(110) : base, Math.floor(view.height - fixed - advice))
                 }
                 return base + Math.max(0, Math.min(C.Style.space(210), Math.round((view.height - C.Style.space(500)) * .65)))
             }
@@ -496,7 +500,8 @@ Flickable {
                     id: stat
                     required property string modelData
                     readonly property var values: graph.readings
-                    visible: view.rateSummary || !view.slim || modelData === "peak"
+                    visible: view.rateSummary || modelData === "peak"
+                        || stats.width >= Math.max(C.Style.space(380), C.Style.font.body * 31)
                     Layout.fillWidth: true
                     Layout.preferredWidth: C.Style.space(view.rateSummary ? 124 : 98)
                     spacing: C.Style.space(3)

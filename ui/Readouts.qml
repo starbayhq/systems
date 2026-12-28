@@ -12,11 +12,16 @@ ListView {
     required property var session
     required property string picked
     signal inspect(string key)
+    // A theme can enlarge text independently of spacing. Keep room for
+    // both the device name and its role before adding a miniature graph.
+    implicitWidth: Math.max(C.Style.space(306), C.Style.font.bodySmall * 26 + C.Style.space(20))
     // Reserve the full row height for the bar popup. In a short window use
     // the available space for all readings before resorting to scrolling.
-    readonly property int preferredRowSize: C.Style.space(58)
+    readonly property int minimumRowSize: Math.max(C.Style.space(44), C.Style.font.subtitle * 3)
+    readonly property int preferredRowSize: Math.max(C.Style.space(58), minimumRowSize)
     readonly property int rowSize: Math.min(preferredRowSize,
-        Math.max(C.Style.space(44), Math.floor(height / Math.max(1, count))))
+        Math.max(minimumRowSize, Math.floor(height / Math.max(1, count))))
+    readonly property int valueWidth: Math.max(C.Style.space(136), C.Style.font.bodySmall * 11)
     // Keep the cursor and list position while another page is open, without
     // formatting readings for rows the user cannot see.
     readonly property var shownMeters: visible ? session.meters : []
@@ -102,7 +107,7 @@ ListView {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.margins: C.Style.space(10)
-            readonly property bool showGraph: row.width >= C.Style.space(400) && row.kind !== "disk"
+            readonly property bool showGraph: row.width >= rail.implicitWidth + C.Style.space(94) && row.kind !== "disk"
             columns: showGraph ? 3 : 2
             columnSpacing: C.Style.space(9)
             rowSpacing: C.Style.space(rail.rowSize < rail.preferredRowSize ? 2 : 4)
@@ -126,7 +131,7 @@ ListView {
             Ink {
                 id: value
                 Layout.alignment: Qt.AlignRight
-                Layout.minimumWidth: readings.showGraph ? C.Style.space(136) : 0
+                Layout.minimumWidth: readings.showGraph ? rail.valueWidth : 0
                 horizontalAlignment: Text.AlignRight
                 text: !row.datum ? "" : row.kind === "network" ? Number.isFinite(row.datum.value)
                     ? Units.friendly(row.datum.value, "B/s")

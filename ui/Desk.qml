@@ -28,7 +28,7 @@ FocusScope {
         && height < C.Style.space(422) + settingsRow.implicitHeight
     readonly property alias session: engine
     readonly property int inset: C.Style.space(width < C.Style.space(500) ? 12 : 16)
-    readonly property bool small: width - 2 * inset < C.Style.space(775)
+    readonly property bool small: width - 2 * inset < rail.implicitWidth + C.Style.space(469)
     // Keep a detail selection as the same page when a tile changes width.
     // Only the layout changes, so an open graph and its controls survive.
     readonly property bool splitOverview: standalone && !small && (page === "overview" || page === "detail")
@@ -263,7 +263,7 @@ FocusScope {
         }
         GridLayout {
             id: settingsRow
-            readonly property bool stacked: desk.width < C.Style.space(875)
+            readonly property bool stacked: desk.width < Math.max(C.Style.space(875), C.Style.font.body * 64)
             visible: desk.tuning
             Layout.fillWidth: true
             Layout.leftMargin: desk.inset + (desk.summary && !desk.optionsPage ? C.Style.space(10) : 0)
@@ -380,7 +380,6 @@ FocusScope {
                 focus: desk.page === "overview"
                 Layout.fillHeight: true
                 Layout.fillWidth: desk.summary && !desk.splitOverview
-                Layout.preferredWidth: C.Style.space(306)
                 Layout.minimumHeight: 0
                 Layout.preferredHeight: 1
                 session: engine

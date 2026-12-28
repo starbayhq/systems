@@ -444,6 +444,10 @@ ShellRoot {
         // Keep the basic figures on a single row, even in the narrow tile.
         const values = ["Used", "Available", "Total"].map(key => label(desk, key))
         if (values.some(item => !item || box(item).y !== box(values[0]).y)) return false
+        for (const key of ["low", "mean", "peak"]) {
+            const caption = label(desk, key)
+            if (!caption || caption.truncated || box(caption).x < 0) return false
+        }
         if (step === 0) {
             toggle.forceActiveFocus()
             view.reveal(toggle)
@@ -855,7 +859,7 @@ ShellRoot {
                 tile.item.session.dismiss()
                 break
             case 42:
-                if (tile.item.session.waiting) return
+                if (tile.item.session.waiting || tile.item.session.points.length < 2) return
                 if (test.dismissed || tile.item.summary !== (test.memoryStep < 3) || !tile.item.session.trackApps
                     || tile.item.channel !== "memory" || !test.checkMemoryControls(tile.item, test.memoryStep % 3))
                     return test.finish(false)

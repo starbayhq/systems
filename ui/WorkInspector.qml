@@ -184,6 +184,7 @@ Flickable {
         else returnToList()
     }
     Controls.ScrollBar.vertical: Controls.ScrollBar {
+        anchors.right: parent.right
         policy: inspector.overflow ? Controls.ScrollBar.AlwaysOn : Controls.ScrollBar.AlwaysOff
         width: inspector.gap
         padding: 0

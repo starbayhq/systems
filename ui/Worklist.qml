@@ -73,9 +73,9 @@ FocusScope {
     readonly property int extra: Math.max(0, Math.min(Style.space(32), Math.floor((width - Style.space(620)) / 9)))
     readonly property int userWidth: apps || width < Style.space(620) ? 0 : Style.space(80) + extra
     readonly property int pidWidth: apps ? 0 : Style.space(compact ? 56 : 68) + extra
-    readonly property int cpuWidth: Style.space(apps ? (compact ? 70 : 116) : (compact ? 56 : 72)) + extra
-    readonly property int memoryWidth: Style.space(apps ? (compact ? 80 : 100) : (compact ? 68 : 84)) + extra
-    readonly property int ioWidth: Style.space(compact ? 84 : 104) + extra
+    readonly property int cpuWidth: Style.space(apps ? (compact ? 70 : 96) : (compact ? 56 : 72)) + extra
+    readonly property int memoryWidth: Style.space(apps ? (compact ? 80 : 96) : (compact ? 68 : 84)) + extra
+    readonly property int ioWidth: Style.space(compact ? 84 : apps ? 116 : 104) + extra
     readonly property int nameWidth: Math.max(0, width - userWidth - pidWidth - cpuWidth - memoryWidth - ioWidth - gap)
 
     function focusSearch() {
@@ -123,7 +123,10 @@ FocusScope {
         if (sources || mode === "services" || mode === "startup") changes.search = ""
         if (mode === "startup") { changes.scope = ""; changes.scopeName = "" }
         if (mode === "apps" && query.sort === "pid") { changes.sort = "cpu"; changes.asc = false }
+        // Loading a different list can otherwise take focus from the tabs.
+        const keepFocus = tabs.activeFocus
         refine(changes)
+        if (keepFocus) tabs.forceActiveFocus()
     }
 
     function dismissInput() {
@@ -465,6 +468,7 @@ FocusScope {
         focus: active
         anchors { top: scopeBar.bottom; bottom: parent.bottom; left: parent.left; right: parent.right }
         sourceComponent: TaskSources {
+            focus: true
             session: root.session
             resultsReady: root.resultsReady
             onJump: key => root.showProcess(key)
@@ -545,6 +549,7 @@ FocusScope {
         }
 
         Controls.ScrollBar.vertical: Controls.ScrollBar {
+            anchors.right: parent.right
             policy: table.contentHeight > table.height ? Controls.ScrollBar.AlwaysOn : Controls.ScrollBar.AlwaysOff
             width: root.gap
             onPressedChanged: if (pressed) root.detachSelection()
@@ -592,6 +597,7 @@ FocusScope {
                     rightPadding: root.margin + (ownerLabel.visible ? ownerLabel.width + root.gap * 2 : 0)
                     horizontalAlignment: Text.AlignLeft
                     font.bold: lineItem.chosen || lineItem.grouped
+                    elide: lineItem.grouped ? Text.ElideMiddle : Text.ElideRight
                     text: lineItem.grouped ? lineItem.label + " (" + Commons.I18n.formatNumber(lineItem.members) + ")"
                                            : lineItem.itemRow.name || ""
                     Ink {
@@ -599,7 +605,7 @@ FocusScope {
                         anchors { right: parent.right; rightMargin: root.margin; verticalCenter: parent.verticalCenter }
                         visible: !!lineItem.itemRow.child && !!lineItem.itemRow.pid
                             && lineItem.itemRow.windowPid === lineItem.itemRow.pid
-                            && root.nameWidth >= implicitWidth + Style.space(156)
+                            && root.nameWidth >= implicitWidth + Style.space(174)
                         text: root.strings.t("work.windowOwner")
                         font.pixelSize: Style.font.bodySmall
                         opacity: .8

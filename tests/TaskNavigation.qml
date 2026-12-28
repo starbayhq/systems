@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Controls as Controls
 import QtTest as Testing
 import Quickshell
 import qs.Commons as C
@@ -215,13 +216,19 @@ ShellRoot {
                 model.query = Object.assign({}, model.query, {offset:50})
                 model.publish({rows:model.tasks.rows, offset:50, count:100})
                 break
-            case 9:
+            case 9: {
                 if (model.query.selected || work.selection !== -1) return test.fail("replacement row")
-                model.change({mode:"services", selected:"", expanded:"", offset:0})
+                const tabs = test.find(work, item => item.objectName === "task-modes")
+                tabs.forceActiveFocus()
+                test.press(Qt.Key_Right)
+                test.press(Qt.Key_Right)
+                test.press(Qt.Key_Return)
+                if (!tabs.activeFocus || model.query.mode !== "services") return test.fail("task tab focus")
                 work.width = 460
-                model.publish({services:{rows:Array.from({length:32}, (_, i) => test.task(100 + i))}})
+                model.publish({services:{rows:Array.from({length:31}, (_, i) => test.task(100 + i))}})
                 work.focusRows()
                 break
+            }
             case 10:
                 test.sources = test.find(work, item => item instanceof Local.TaskSources)
                 test.sources.focusFirst()
@@ -234,7 +241,13 @@ ShellRoot {
                 break
             case 12: {
                 const list = test.find(test.sources, item => item instanceof ListView)
-                if (test.sources.currentKey !== "100:8" || !test.inView(list, 31)) return test.fail("service moved")
+                if (test.sources.currentKey !== "100:8" || !test.inView(list, 30)) return test.fail("service moved")
+                if (list.count === 31) {
+                    test.listTop = list.contentY
+                    model.publish({services:{rows:[...model.tasks.services.rows, test.task(131)]}})
+                    return
+                }
+                if (list.contentY !== test.listTop) return test.fail("service list grew")
                 events.mouseWheel(list, 80, 75, 0, 0, 0, 480, 0)
                 break
             }
@@ -374,6 +387,23 @@ ShellRoot {
                     return test.fail("whole viewport disappeared")
                 test.press(Qt.Key_Return)
                 if (model.visited) return test.fail("offscreen selection activated")
+                C.Style.fontBaseSize = 16
+                work.width = C.Style.space(580)
+                work.refine({mode:"apps", sort:"io", selected:"100:8", expanded:"app:studio"})
+                const rows = Array.from({length:20}, (_, i) => test.task(100 + i))
+                rows[0] = {name:"Studio Video Editor Preview", key:"app:studio", group:true, members:2}
+                rows[1] = Object.assign(test.task(100), {child:true, name:"Editor renderer"})
+                rows[2].child = true
+                model.publish({rows, count:rows.length, detail:rows[1]})
+                break
+            }
+            case 30: {
+                const disk = test.find(work, item => item.field === "io")
+                const arrow = test.find(disk, item => item.text === "↓")
+                const bar = test.find(test.table, item => item instanceof Controls.ScrollBar)
+                const child = test.find(test.table.itemAtIndex(1), item => item.text === "Editor renderer")
+                if (!arrow || arrow.mapToItem(disk, 0, 0).x < 0 || !child || child.truncated
+                    || !bar || bar.x + bar.width !== test.table.width) return test.fail("scaled task columns")
                 console.log("NAV_PASS")
                 Qt.quit()
                 break
