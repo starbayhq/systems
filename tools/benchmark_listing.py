@@ -9,8 +9,11 @@ Fixture setup and serialization are excluded.
 Under Deck's run-gui.py, --frames measures a click or the last keystroke
 through the first matching Qt frame on a paused list. Use --stress for
 changing leaders and an 80 ms stall on each refresh. At 90 ms per key,
-a scan is scheduled during the final typing delay. Both modes include the helper pipe,
-input delay and drawing. Compositor presentation is excluded.
+a scan is scheduled during the final typing delay. The in_flight cases
+wait for a periodic scan to start before the final key, sort, expansion
+or collapse. Negative scan_ms means the scan started before the input.
+Both modes include the helper pipe, input delay and drawing. Compositor
+presentation is excluded.
 """
 
 import argparse
@@ -59,6 +62,7 @@ def cases(count, windows):
         yield mode + "-search-refresh", search, search
         yield mode + "-sort", dict(base, sort="name"), dict(base, sort="memory")
         yield mode + "-search", dict(base, search="worker-9"), search
+        yield mode + "-sort-matches", dict(search, sort="name"), dict(search, sort="memory")
         if mode == "apps":
             expanded = dict(base, expanded="app:1000:org.example.tool0")
             yield "expand", base, expanded
@@ -128,6 +132,9 @@ def fixed_sample(self, now, group_uid=None):
     if os.environ["SYSTEMS_BENCH_STRESS"] == "1":
         time.sleep(.08)
         self.samples = getattr(self, "samples", 0) + 1
+        # The first search result also belongs to the large app. Give both
+        # its process row and the collapsed total a distinct value each scan.
+        rows[193].threads = 3 + self.samples
         for i in (0, 1):
             rows[100 + i].cpu = 10 if i == self.samples % 2 else 0
             rows[100 + i].memory = 1 << 30 if i == self.samples % 2 else 0
@@ -136,8 +143,14 @@ def fixed_sample(self, now, group_uid=None):
     self._now, self._uptime = now, 90000
 workloads.Workloads._sample = fixed_sample
 workloads._user = lambda uid: f"user{uid}"
+# Chart history can coalesce nearby samples. Tag each returned page with
+# the actual scan that supplied its rows, including subsequent views.
+view = workloads.Workloads.view
+def tagged_view(self, query):
+    return dict(view(self, query), sample=getattr(self, "samples", 0))
+workloads.Workloads.view = tagged_view
 """)
-        return capture(folder, "Task", timeout=10 + 10 * rounds,
+        return capture(folder, "Task", timeout=10 + (14 if stress else 10) * rounds,
                        SYSTEMS_BENCH_TASKS=str(count), SYSTEMS_BENCH_ROUNDS=str(rounds),
                        SYSTEMS_BENCH_STRESS=str(int(stress)))
 
