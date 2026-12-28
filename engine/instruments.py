@@ -4,15 +4,9 @@ import re
 import time
 from pathlib import Path
 
+from .kernel import read_text as _text
 from .network import Network
 from .video import Nvidia
-
-
-def _text(path):
-    try:
-        return path.read_text(errors="replace").strip()
-    except OSError:
-        return ""
 
 
 def _number(path, divisor=1):
@@ -83,8 +77,9 @@ def _cpu_times(proc, *, aggregate=False):
             ticks = list(map(int, fields[:8]))
         except ValueError:
             continue
-        busy = sum(ticks[:3]) + sum(ticks[5:])
-        counters[cpu] = (busy, sum(ticks))
+        total = sum(ticks)
+        idle = ticks[3] + (ticks[4] if len(ticks) > 4 else 0)
+        counters[cpu] = (total - idle, total)
         if aggregate and cpu == "cpu":
             break
     return counters
@@ -93,6 +88,8 @@ def _cpu_times(proc, *, aggregate=False):
 def _memory(proc, *, history=False):
     amounts = {}
     for line in _text(proc / "meminfo").splitlines():
+        if not line.lstrip().startswith(("Mem", "Swap")):
+            continue
         fields = line.split()
         if len(fields) == 3 and fields[2] == "kB" and fields[1].isdecimal():
             amounts[fields[0].rstrip(":")] = int(fields[1]) * 1024
@@ -373,9 +370,10 @@ class Instruments:
         ticks = self._ticks = _cpu_times(self.proc, aggregate=history)
 
         def load(cpu):
-            if cpu not in previous or cpu not in ticks:
+            current, last = ticks.get(cpu), previous.get(cpu)
+            if not current or not last:
                 return None
-            busy, total = (new - old for new, old in zip(ticks[cpu], previous[cpu]))
+            busy, total = current[0] - last[0], current[1] - last[1]
             if total > 0 and busy >= 0:
                 return min(100, 100 * busy / total)
             return None

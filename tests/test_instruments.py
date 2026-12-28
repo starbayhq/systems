@@ -131,6 +131,16 @@ class InstrumentsTest(unittest.TestCase):
         self.assertEqual({r["key"]: r["value"] for r in readings}, {
             "cpu":25, "memory":50, "gpu:0000:03:00.0":18})
 
+    def test_memory_reads_past_a_page_and_reopens_the_file(self):
+        self.write("proc/meminfo", "")
+        path = self.base / "proc/meminfo"
+        prefix = b"MemTotal: 100 kB\n" + b"Other\xff: 0 kB\n" * 800
+        path.write_bytes(prefix + b"  MemAvailable: 20 kB\n")
+        self.assertEqual(self.sample(1)["memory"]["value"], 80)
+        self.write("proc/new", "MemTotal: 100 kB\nMemAvailable: 75 kB")
+        (self.base / "proc/new").replace(path)
+        self.assertEqual(self.sample(2)["memory"]["value"], 25)
+
     def test_cpu_memory_pressure(self):
         self.write("proc/stat", "cpu 10 1 2 3 4 0 0 0 4\ncpu0 10 1 2 3 4 0 0 0 4")
         self.write("proc/cpuinfo", "model name : Example CPU\ncore id : 0\n\ncore id : 0")

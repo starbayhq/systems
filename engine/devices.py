@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import re
 
+from .kernel import read_text as _text
+
 
 _BASIC = {"ID_BUS", "ID_MODEL", "ID_FS_TYPE"}
 _ACTION = _BASIC | {
@@ -19,13 +21,6 @@ _DATA_TYPES = {
     "0x1", "0x4", "0x6", "0x7", "0xb", "0xc", "0xe", "0x83",
 }
 _FILESYSTEMS = {"ext2", "ext3", "ext4", "xfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3"}
-
-
-def _text(path):
-    try:
-        return path.read_text(errors="replace").strip()
-    except OSError:
-        return ""
 
 
 def _entries(path):

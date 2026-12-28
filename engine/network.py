@@ -4,12 +4,11 @@ import time
 from datetime import date
 from pathlib import Path
 
+from .kernel import read_text
+
 
 def _lines(path):
-    try:
-        return path.read_text(errors="replace").splitlines()
-    except OSError:
-        return []
+    return read_text(path).splitlines()
 
 
 def _counter(fields, index):

@@ -3,13 +3,7 @@
 import os
 from pathlib import Path
 
-
-def _read(path):
-    try:
-        with open(path, errors="replace") as file:
-            return file.read().strip()
-    except OSError:
-        return ""
+from .kernel import read_text
 
 
 def _physical(disk):
@@ -55,7 +49,7 @@ class Storage:
         rows, snapshot = [], {}
         self.totals = {}
         self.resets = set()
-        for line in _read(self._stats).splitlines():
+        for line in read_text(self._stats).splitlines():
             fields = line.split()
             if len(fields) < 3 or not fields[0].isdecimal() or not fields[1].isdecimal():
                 continue
@@ -68,7 +62,7 @@ class Storage:
             disk = self._block + name
             if not _physical(disk):
                 continue
-            key = major, minor, name, _read(disk + "/diskseq")
+            key = major, minor, name, read_text(disk + "/diskseq")
             row = dict(name=name, read=None, write=None, busy=None, latency=None, queue=None, pending=None)
             if len(stats) >= 11 and all(value.isdecimal() for value in stats[:11]):
                 # A replacement can reuse both the name and device numbers.
