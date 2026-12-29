@@ -2,8 +2,39 @@
 
 ## Unreleased
 
+- Search Tasks by document title or workspace, even when several windows share one process. **Switch to window** follows the match and cancels if the target changes during a click.
+- Apps opened while Tasks is already visible now appear with their window titles once Hyprland supplies their process IDs.
+- Tasks drops stale window details when a PID changes hands. An app launched in its own scope can now appear separately from the terminal that started it.
+- In small tiles, task confirmations make room for the warning and let you scroll back to the target with the keyboard. Screen readers can announce the target and warning on both buttons.
+- Insights shows wait percentages and how often a group hit a limit. The latest out-of-memory kill stays visible for up to five minutes, even if the affected task has exited.
+- **See live tasks** shows your processes in the affected group and explains an empty list. Back and Esc return to the same finding or busy process when it’s still available, even if the order changes.
+- Insights separates waits in different groups and restarts the five-minute check after gaps in group coverage.
+- Pinned readings stay on the same moment as samples arrive, when you switch windows and when you change the graph range in Options. Saved history skips empty intervals with the arrow keys.
+- Live graphics and battery graphs start fresh when a device returns. A replacement graphics card no longer inherits the previous card’s peak or list of apps.
+- Apps and Services show how many processes contributed to each partial CPU, memory or disk total. Pin a reading to see the counts at that moment. Peaks use complete readings only.
+- Tasks explains when CPU and disk need a second reading, including while paused. Slow hardware queries no longer create artificial spikes in process disk speeds.
+- Network and Storage mark partial speeds with an asterisk. Graphs leave a gap for the affected direction and keep complete readings in the other direction.
+- Speeds below one byte per second show **<1 B/s**. Insights distinguishes unavailable process readings from measured inactivity.
+- Task readings and partial markers fit narrower windows at large text sizes. Scroll to the read and write speeds of a pinned task without losing the sample.
+- In narrow windows with large text, pinned graphs keep the time alongside the readings. Network and Storage include both transfer speeds in the graph description for screen readers.
+- Scroll down to see the app behind a pinned spike without losing the reading. Press Esc to return to live values, even with the pointer resting on the graph.
+- Overview brings a scrolled-away row back into view before opening it with the keyboard. Graph labels and navigation adapt to light and dark menu colors.
+- Select an app or process to see its latest CPU, memory and disk readings alongside recent peaks. Pick a peak to compare all three at that moment, including disk reads and writes.
+- If a CPU or disk counter goes backwards, Tasks waits for a fresh pair of readings for that resource.
+- Choose **Follow task** or press **Ctrl+L** to find a selected task after sorting or scrolling away. During live updates, a task that changes pages stays in view.
+- Press **Ctrl+Home** or **Ctrl+End** to reach either end of the full task list. Repeated Down presses after a search carry over while results load.
+- While paused, open a service’s busiest process and explore parent and child processes in the same snapshot. Task actions stay disabled.
+- Search finds app names as displayed and startup items beyond the first 64 results.
+- Sort Services by name, CPU, memory or disk activity. Select a service to inspect its largest contributor for that resource. Compact windows keep headings in view while you scroll.
+- Process links open directly on the matching page. Use Back or Esc to return to your Services search. A change of leader clears the selection.
+- Sort Processes by user. Press Down from a task heading to select the first result, even while the list is reordering.
+- Tasks warns when access restrictions leave gaps in a list. CPU and disk rates start fresh if a process changes user.
+- On supported Linux systems with a low open file limit, Tasks and Insights can scan processes faster without keeping process files open between readings.
+- Keyboard focus follows the same child process when the list reorders. If a refresh invalidates a confirmed stop, Systems tells you that no request was sent.
 - Switching from Overview to Tasks or Insights keeps navigation in view. Services and Startup keep your place when the list shrinks.
-- In large task lists, narrowing a search and expanding or collapsing a matching app are faster. Sorting reuses the same matches until the next refresh.
+- Large process lists load faster and use less temporary memory. Searching, clearing a filter and expanding or collapsing a matching app are faster too.
+- Quickly clicking Next twice now advances two pages, even during a refresh. End and Up follow the last row as the final page grows or shrinks.
+- Tasks reserves space for distinct apps when one process has many windows. Systems warns when some window details are missing.
 - Insights pairs each drive with its free space and each graphics card with its display role. When text needs more room, these readings move below the device names.
 - After sleep, graphs leave a gap and speeds return after two fresh readings. Pending confirmations expire. Pausing also releases the graphics driver session and the mount watcher.
 - Systems rechecks network counters on wake and reconnect. After a pause, recording controls wait until the active writer is known. If saving a change fails as the panel closes, the bar reports it on reopening.

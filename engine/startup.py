@@ -202,9 +202,7 @@ class Startup:
             names.append(_friendly(executable))
         return names
 
-    def sample(self, now):
-        if self._cached is not None and 0 <= now - self._at < 60:
-            return self._cached
+    def _scan(self):
         self._partial = self._clipped
         entries = []
         desktop = (d / "autostart" for d in self._config)
@@ -225,6 +223,26 @@ class Startup:
             self._partial = True
         order = ("xdg", "systemd", "omarchy")
         entries.sort(key=lambda item: (order.index(item["source"]), item["name"].casefold(), item["name"]))
-        self._cached = dict(entries=entries[:_LIMIT], partial=self._partial or len(entries) > _LIMIT)
-        self._at = now
-        return self._cached
+        return dict(entries=entries, partial=self._partial)
+
+    def sample(self, now):
+        if self._cached is None or not 0 <= now - self._at < 60:
+            self._cached = self._scan()
+            self._at = now
+        return self.view()
+
+    def view(self, search="", sources=None):
+        # Search the bounded inventory before clipping the reply. The UI
+        # also supplies source IDs whose translated labels matched.
+        entries = self._cached["entries"]
+        if search:
+            term = search.casefold()
+            sources = sources if isinstance(sources, list) else []
+            entries = [item for item in entries if item["source"] in sources
+                       or term in item["source"] or term in item["name"].casefold()]
+        elif len(entries) <= _LIMIT:
+            return self._cached
+        report = dict(entries=entries[:_LIMIT], partial=self._cached["partial"])
+        if len(entries) > _LIMIT:
+            report["total"] = len(entries)
+        return report

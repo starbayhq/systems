@@ -19,8 +19,9 @@ from functools import partial
 from time import monotonic_ns
 from . import history, instruments, workloads, network, profile
 from . import drive, drive_health, volumes, app_network, startup
-startup.Startup.sample = lambda self, now: dict(entries=[
-    dict(name="Notes", source="xdg"), dict(name="Audio", source="systemd")], partial=True)
+startup.Startup._scan = lambda self: dict(entries=[
+    *(dict(name=f"Notes {i:02d}", source="xdg") for i in range(64)),
+    dict(name="Audio", source="systemd"), dict(name="Clock", source="omarchy")], partial=True)
 
 def simulated_apps(self, now, windows):
     assert all(set(win) <= {"app", "pid"} for win in windows)
@@ -113,12 +114,22 @@ workloads.Workloads.release_readers = release_readers
 # selection by growing the other process. Neither PID changes.
 poll = workloads.Workloads.poll
 def moving_processes(self, now, query):
+    # TaskWindows keeps the old compositor handle alive for a scan
+    # after a synthetic PID changes its start tick.
+    for window in query.get("windows", []):
+        if window.get("title") == "Restarted" and window["pid"] in (731, 732):
+            stat = data / str(window["pid"]) / "stat"
+            head, rest = stat.read_text().rsplit(") ", 1)
+            fields = rest.split()
+            fields[19] = "88"
+            stat.write_text(head + ") " + " ".join(fields))
     # The private standalone test watches for scans and fresh rate baselines.
     if (data / "task-scans").exists():
         released.unlink(missing_ok=True)
         with (data / "task-scans").open("ab") as output:
             output.write(b"R" if self._now is None else b"T")
     if query.get("mode") == "services":
+        (data / "731/cgroup").write_text("0::/system.slice/backup.service")
         (data / "732/cgroup").write_text("0::/system.slice/pipewire.service")
         path = data / "732/stat"
         path.write_text(path.read_text().replace(") R 1 ", ") R 731 "))
@@ -134,11 +145,17 @@ workloads.Workloads.signal = forbidden
 """
 
 
-def stage(folder):
+def stage_shell(folder, scene):
     for module in ("Ui", "Commons"):
         (folder / module).symlink_to(OMARCHY / "shell" / module, target_is_directory=True)
-    shutil.copyfile(SOURCE / "tests/PanelTest.qml", folder / "shell.qml")
-    shutil.copyfile(SOURCE / "tests/CloseTest.qml", folder / "CloseTest.qml")
+    shutil.copyfile(SOURCE / "tests/GuiTest.qml", folder / "GuiTest.qml")
+    shutil.copyfile(SOURCE / "tests" / scene, folder / "shell.qml")
+
+
+def stage(folder, scene="PanelTest.qml"):
+    stage_shell(folder, scene)
+    support = "CloseTest.qml" if scene == "PanelTest.qml" else "WindowTest.qml"
+    shutil.copyfile(SOURCE / "tests" / support, folder / support)
     plugin = folder / "plugin"
     plugin.mkdir()
     for source in ("Systems.qml", "monitor.py", "manifest.json"):

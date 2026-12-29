@@ -40,6 +40,33 @@ Compared with `2cd7135`, Services used 5% less CPU per refresh and Startup used 
 
 In a separate test with 684–686 processes, the Apps helper spent a median 4.44 ms of CPU time reading the process list out of 6.53 ms per reply over 20 updates. In 14 more pairs we compared a full scan (4.65 ms) with a disposable native reader that only fetched the process counters and identity from already open handles (2.93 ms). The reader skipped enumeration, parsing, grouping and rendering. It measures part of the work and cannot predict the cost of a native app.
 
+### Scanning with a low open file limit
+
+On 29 December we compared `15048c4` with build `daac680d` at two soft limits for open files. With room to spare, the helper keeps a pidfd and a proc directory open for each process up to its cache limit. With a limit of 96 it now uses one pair at a time and closes it immediately. This keeps identity checks and shared group lookups available without retaining process handles.
+
+We rotated the order of four resident helpers over 24 two-second intervals per view after two warm-up replies. The system had 727–841 processes. These are median CPU times in milliseconds for a full helper reply, including system readings and serialization. The requests supplied no window titles.
+
+| View | Original, 524288 | Updated, 524288 | Original, 96 | Updated, 96 |
+| --- | ---: | ---: | ---: | ---: |
+| Processes | 5.33 | 5.54 | 10.09 | 7.23 |
+| Services | 5.32 | 5.67 | 10.73 | 6.99 |
+| Apps | 7.42 | 6.58 | 12.32 | 8.89 |
+| Insights | 7.08 | 7.01 | 10.58 | 8.76 |
+
+With the usual limit, mean times differed by at most 0.24 ms per reply. The improvement was consistent only at the low limit. In that case the median number of open files between replies stayed at 15 for Tasks and 18 for Insights in both builds.
+
+We repeated Processes in a private Sway window with software rendering, limiting only the helper to 96 files. We alternated the original (A) and updated (B) builds in ABBA BAAB order, with six measured two-second intervals per run after warm-up. At the end of each run we counted 740–764 processes and 17 open files in the helper. Combined CPU time per refresh fell from a median of 15.87 ms to 12.95 ms. The individual runs ranged from 15.45 to 16.29 ms for A and 12.83 to 14.51 ms for B. Median combined proportional memory was 99.4 and 101.8 MiB respectively.
+
+At the normal limit, a shorter ABBA check compared `15048c4` with `b4e91619`, which also reports missing app membership. With 760–781 processes and six intervals per run, median combined CPU times were 11.43 and 11.44 ms per refresh. Median proportional memory was 92.7 and 94.8 MiB. Shared pages affect that measurement, so these short runs cannot establish a change in private memory use.
+
+The [scan benchmark](../tools/benchmark_scans.py) times the scan and the enclosing Tasks or Insights operation separately. It excludes the rest of the system readings. Use `--workers` to rotate batches of short-lived processes and check their identity, group membership and disk readings against independent procfs reads. It also checks that new processes start without rates, exited workers leave the cache and all handles close at the end.
+
+## Checking groups after tasks exit
+
+On 29 December 2026 I compared the Insights group sampler in `ebe96119` and `fb3afd04` on synthetic files. Each run alternated which build read first, with four warmups and 80 timed samples per build. The figures are the median of three runs’ median CPU times. They cover just the group checks and exclude process discovery and rendering.
+
+With 192 steady groups the median rose from 1.152 to 1.167 ms per scan. With 80 live groups and ten groups leaving and ten entering on each scan, it rose from 0.476 to 0.530 ms. The extra 0.054 ms includes one final counter check on each confirmed empty group. Live groups get the available slots first. Real controller access times can differ from these cached test files.
+
 ## Opening the panel and changing pages
 
 On 28 December, build `ecda0ab8` showed the full footer in 30 ms on first open and 23 ms on reopening with live counters. Neither close changed the panel size during the fade. The four-row test fixture resized once on first open as the widget learned the number of readings. Its next open kept the right size.
@@ -60,6 +87,97 @@ The [panel benchmark](../tools/benchmark_panel.py) clicked the packaged widget i
 The biggest change was keeping navigation visible while the panel grew. Previously the footer was clipped for six frames on each move from Overview to a larger page. Across the same 48 transitions we counted zero clipped frames. The fade still took about 130 ms. A faster first frame does not mean rates are available immediately. Speeds need a second reading.
 
 ## Large task lists
+
+### Filtering and paging Processes
+
+On 29 December 2026 we compared builds `b4e91619` and `8fd744ef` on 20,000 simulated processes. The [navigation test](../tests/TaskFrames.qml) pauses a CPU ranking, types a search and immediately presses Down. Timing starts at Down and ends at the first Qt frame with the matching row highlighted, keyboard focus in the table and details loaded. The test also checks the order of the page and the number of matches.
+
+We ran each build four times in ABBA BAAB order on a private display, with six rounds per run. The table shows medians over 24 trials per build, or 72 for the three subsequent Down keys.
+
+| Action | Before | After |
+| --- | ---: | ---: |
+| Select the first result for `w` | 34 ms | 17 ms |
+| Select the first result for `worker-93` | 32 ms | 15 ms |
+| Move down one row | 18 ms | 18.5 ms |
+| Clear the filter with Esc | 20 ms | 20 ms |
+
+The 95th percentile for the broad search fell from 36 to 18 ms. For the narrower search it stayed at 33 ms. The test excludes the time spent typing, live process reads and physical display latency.
+
+We also timed individual requests to the helper with the same synthetic process mix and 96 window hints. The search sequence went from `worker` to `worker-9` to `worker-93`, back to `worker-9`, then cleared the field. The selection test used PID order, visiting a different row on each request. After two warm-ups we alternated build order for 16 trials per build. These medians exclude procfs, the pipe and drawing.
+
+| Action | Before | After |
+| --- | ---: | ---: |
+| Build a fresh CPU ranking | 23.70 ms | 12.13 ms |
+| Filter that ranking by `worker` | 20.50 ms | 2.12 ms |
+| Clear the search after editing it | 15.91 ms | 0.12 ms |
+| Move through 12 distinct rows, per selection | 0.67 ms | 0.36 ms |
+| Expand a 5,000-process app with a search active | 6.33 ms | 2.03 ms |
+| Collapse it again | 4.29 ms | 0.24 ms |
+
+Peak traced Python allocations for the fresh ranking fell from 6,840 to 2,798 KiB. At 1,000 processes the peak fell from 368 to 167 KiB and the median over 40 trials fell from 0.90 to 0.54 ms. These peaks exclude the input snapshot.
+
+In a separate retention check, each of eight snapshots had 20,000 unique process names. We visited 20 pages, searched for a missing name, switched to owned tasks and cleared the sample. Weak references confirmed that both changes released the previous process list. After garbage collection, traced allocations settled at 165 KiB from the second round onward.
+
+The helper now formats process rows on demand and builds the position index only when needed. On the large list, opening another page took 0.11 ms, up from 0.08 ms, and the first jump to a distant process took 0.95 ms, up from 0.75 ms. In a separate test with 5,000 distinct launch scopes, a search with no matches took 1.65 ms, up from 1.43 ms. Filtering by a shared name prefix fell from 3.14 to 1.09 ms.
+
+The updated build also passed 104 actions in four live stress rounds. During an 80 ms scan, two quick Next clicks moved from rows 1–50 to rows 101–150. All four trials needed just one lookup after the scan. The correct page appeared 65–66 ms after the second click, with no previous selection in the inspector.
+
+We repeated the [Processes window benchmark](../tools/benchmark_window.py) with live readings and the usual file limit. Eight private windows ran one at a time in ABBA BAAB order. Each measured six two-second intervals after warm-up, with 798–835 processes at run boundaries. The median combined CPU time per refresh was 12.01 ms before and 12.20 ms after. The ranges overlapped at 11.22–12.63 ms and 11.51–12.56 ms. Median combined proportional memory was 97.5 and 97.4 MiB. This check found no clear change in routine sampling cost.
+
+### Grouping apps
+
+On 29 December 2026 we compared `f3fc33b5` and `ae81242a` with the [listing benchmark](../tools/benchmark_listing.py). We alternated build order after two warm-ups. Each trial averaged two requests. These medians measure helper CPU time and exclude procfs, pipe transfer and drawing.
+
+With 20,000 simulated processes and 96 window hints, refreshing Apps took 12.72 ms before and 10.15 ms after over 40 trials. With the search `worker-93` active, it took 18.77 and 12.51 ms. Peak traced Python allocations above the input snapshot fell from 2,336 to 1,466 KiB for a refresh and from 2,880 to 1,441 KiB with the search active.
+
+At 1,000 processes over 80 trials, refreshing Apps fell from 0.64 to 0.53 ms. Toggling a 250-process group with a search active rose from 0.103 to 0.111 ms per request. In 32 paired live Apps refreshes with 737–787 processes and no window hints, median helper CPU time was 5.89 and 5.83 ms. Reading Linux process data took about 5.3 ms in both builds.
+
+### Following changing rankings
+
+On 29 December 2026, build `67ec14e0` completed eight rounds of keyboard navigation on 20,000 simulated processes and three rounds on 1,003. The smaller list ends with three rows on its last page. The [navigation test](../tests/TaskFrames.qml) checks focus, selection, the sorted rows and the loaded details at the first matching Qt frame. These timings use a paused list on a private display with software rendering. They include helper requests and drawing, and exclude physical display latency.
+
+With 20,000 processes, the median time from **Ctrl+End** to the last task was 34 ms. **Ctrl+Home** took 19 ms. Each jump used one request for the page and another for the selected task. After sorting by memory moved that task off the page, **Ctrl+L** brought it back into view in a single request, taking 33–35 ms.
+
+We repeated the 20,000-process navigation test after adjusting column widths for large text, focus colors and the inspector. We ran `156d6d90` (A) and `44958fbd` (B) in BAAB order, eight rounds per run. Across 208 actions per build, both medians were 19 ms and both 95th percentiles were 34 ms. This comparison covers input latency on a paused list. It excludes subsequent changes to accessible text in Overview and the transition away from Insights.
+
+Four live rounds moved the selected process from the top of the memory ranking to a page starting at row 19,801. Each refresh returned the new page and the same process in one request. The first matching frame appeared 102–105 ms after starting the scan, including an artificial 80 ms delay. Detaching the selection during the return scan kept the current page in all four rounds. One lookup against the new sample was needed each time. In two rounds a queued End task confirmation expired and the window reported the cancellation.
+
+In eight further rounds of the [Services test](../tests/ServiceFrames.qml), opening a process from a filtered, paused list took 14–17 ms. Returning took 17–18 ms. Each step used one lookup against the same sample. The test verified that none of the displayed rows could receive a stop request while paused.
+
+We compared automatic following with an explicit lookup of the selected page across 10,000 randomized requests on synthetic snapshots. They covered app groups, processes, searches, ownership filters, reused PIDs and varying page sizes. Half the requests used frozen snapshots. All 2,529 redirections matched the explicit lookup, and no frozen row was eligible for a stop request.
+
+### Watching one task
+
+On 29 December 2026 we compared the Processes window in `67ec14e0` (A) with the first version of the task activity graphs (B). The [window benchmark](../tools/benchmark_window.py) selects its own protected process, clears the search and leaves the inspector open while CPU rankings change. On a private display we ran BAAB ABBA, six two-second intervals per run. There were 734–821 processes at the ends of the runs.
+
+The median CPU time per refresh for the window and helper together was 14.00 ms in A and 13.33 ms in B. The ranges overlapped at 13.28–15.32 ms and 12.41–15.01 ms. The medians of the four proportional memory readings per build were 99.92 and 99.75 MiB. The short runs show no clear change in cost.
+
+We also measured the process scan alone, alternating the same implementations for four runs each with nine one-second intervals per run and 717–742 processes. Tracking reads and writes separately used the same procfs reads. Median scan CPU times were 5.10 and 5.20 ms. The ranges overlapped here too.
+
+We checked the speed calculations against 24,000 simulated transitions. In 2,333 cases one counter fell while the sum stayed flat or rose. All of those intervals showed an unavailable speed. With eight short-lived workers per scan, Apps, Processes, Services and Insights also passed the identity and disk checks with the usual file limit and a 96-file limit.
+
+For a separate expiry check on `569bafd9`, we extended the disposable window probe to 320 one-second intervals and chose the five-minute graph. The first reading stayed pinned across live refreshes and cleared when it expired. The inspector dropped 26 of 322 readings and finished with 296 spanning 299.04 seconds. The window and helper used a median 105.06 MiB of proportional memory during the run. Other test activity overlapped this check, so use the paired runs above for CPU comparisons.
+
+### Searching and sorting Services
+
+On 29 December 2026 we measured the cost of regrouping services on every request and of reusing their totals within one snapshot. The [listing benchmark](../tools/benchmark_listing.py) used 20,000 simulated processes, half in 500 services. We alternated the order of the two implementations over six pairs of runs with five samples each. These are median elapsed times per helper request. They exclude procfs, serialization and drawing.
+
+| Action | Regroup each time | Reuse within one snapshot |
+| --- | ---: | ---: |
+| Build a fresh list | 12.28 ms | 12.19 ms |
+| Search by unit or display name | 12.78 ms | 0.49 ms |
+| Reverse the order | 12.25 ms | 0.12 ms |
+| Switch columns | 12.70 ms | 0.35 ms |
+
+The fresh list took about the same time. Peak traced Python allocations for building it rose from 411 to 518 KiB. With 1,000 simulated processes and 25 services, both versions took 0.54 ms to build a fresh list. Peak allocations rose from 23 to 35 KiB. These results measure work between readings and do not establish a reduction in live sampling cost.
+
+We repeated the 20,000-process benchmark after adding per-resource process counts and stable sums. We ran builds `15839f35` (A) and `ae18f0b3` (B) in ABBA order with ten samples per run. The two median CPU times for rebuilding Services were 11.92 and 11.79 ms in A, then 10.99 and 11.30 ms in B. Sorting an existing list took about 0.35 ms in both. Peak traced Python allocations for rebuilding Services rose from 538 to 741 KiB because the helper holds individual readings until it sums each group. With 1,000 processes the increase was 10 KiB. Apps took about 13 ms at 20,000 processes in both builds and its peak rose from 2,498 to 2,578 KiB.
+
+In a separate test we replayed one Linux snapshot with 767 processes, including 537 in the root control group or with no path. Iterating over process records directly and skipping those paths early reduced median CPU time to rebuild the service totals and rank 32 rows from 0.21 to 0.14 ms. We alternated implementations across 12 runs of 60 rebuilds each. With 20,000 simulated processes all in services, both implementations took about 20 ms per rebuild. These timings exclude reading the processes.
+
+The [Services frame test](../tests/ServiceFrames.qml) uses ten processes per service. Every scan changes which processes lead on memory and disk activity. It checks sorting during an 80 ms scan, opening a process on a distant page, going back before and after a change of leader, filtering missing counters, reversing a paused list and resuming. Windows alternate between 920 × 570 and 462 × 424. Each measurement ends at the first Qt frame with the expected rows and keyboard selection.
+
+With 20,000 processes and 2,000 services, opening the memory leader on the last page took one helper request instead of two. Median time to the first matching frame fell from 38.5 to 32.5 ms. Reopening the same process from the same snapshot took 29.5 ms either way. We alternated the two paths in six pairs of runs, with one trial at each window size per run. The comparison disabled the initial page lookup in the control runs and kept the remaining code identical.
 
 ### Input during a scan
 
@@ -225,17 +343,25 @@ The original whole-window and terminal tables use the 0.2.0 release candidate, m
 
 ```sh
 ../deck/tools/run-limited.sh --high 256M --max 512M --swap 0 --capacity
+../deck/tools/run-limited.sh --high 256M --max 512M --swap 0 -- /usr/bin/timeout --kill-after=3s 40s /usr/bin/python3 -IBS tools/benchmark_scans.py --fd-limit 96 --workers 8 --samples 10
 ../deck/tools/run-limited.sh --high 256M --max 512M --swap 0 -- /usr/bin/timeout --kill-after=3s 110s /usr/bin/python3 -IBS tools/benchmark.py
 ../deck/tools/run-limited.sh --high 256M --max 512M --swap 0 -- /usr/bin/python3 -IBS tools/benchmark_listing.py --processes 5000 --samples 9
 ../deck/tools/run-limited.sh --high 256M --max 512M --swap 0 -- /usr/bin/python3 -IBS tools/benchmark_listing.py --processes 20000 --samples 5
 ../deck/tools/run-limited.sh --high 768M --max 1G --swap 0 --capacity
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 45 -- /usr/bin/python3 -IBS tools/benchmark_listing.py --frames --processes 20000 --samples 3
+../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 30 -- /usr/bin/python3 -IBS tools/benchmark_listing.py --navigation --processes 1003 --samples 3
+../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 30 -- /usr/bin/python3 -IBS tools/benchmark_listing.py --navigation --processes 20000 --samples 8
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 75 -- /usr/bin/python3 -IBS tools/benchmark_listing.py --stress --processes 20000 --samples 4
+../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 45 -- /usr/bin/python3 -IBS tools/benchmark_listing.py --service-stress --processes 20000 --samples 8
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 30 -- /usr/bin/python3 -IBS tools/benchmark_panel.py --live --check
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 95 -- /usr/bin/python3 -IBS tools/benchmark_window.py
 ../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 95 -- /usr/bin/python3 -IBS tools/benchmark_window.py --extended
+../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 30 -- /usr/bin/python3 -IBS tools/benchmark_window.py --processes --fd-limit 96
+../deck/tools/run-gui.py --high 768M --max 1G --swap 0 --seconds 30 -- /usr/bin/python3 -IBS tools/benchmark_window.py --selected
 ```
 
-Each active case uses two warm-up readings followed by eight measured intervals. CPU time sums all threads. A full logical CPU is 100%. Per-update CPU time includes work between refreshes. It does not measure input latency. Resident memory (RSS) can count a shared page more than once. Proportional memory (PSS) divides those pages among the processes that share them. Both columns report median readings after each update.
+The standard window benchmark uses two warm-up readings followed by eight measured intervals for each active case. The Processes-only run measures six intervals. Omit `--fd-limit 96` to repeat it with the usual limit. The output includes the helper’s actual file limit and open file count.
+
+CPU time sums all threads. A full logical CPU is 100%. Per-update CPU time includes work between refreshes. It does not measure input latency. Resident memory (RSS) can count a shared page more than once. Proportional memory (PSS) divides those pages among the processes that share them. Both columns report median readings after each update.
 
 The scripts use disposable state, discard task and terminal output, and print only aggregate statistics. A sixteen-second sample can miss slower device discovery and history writes. Repeat longer runs before drawing conclusions about battery life or sustained use.

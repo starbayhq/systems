@@ -3,8 +3,9 @@ import QtQuick
 import Quickshell
 import qs.Commons as C
 import "ui" as Local
+import "ui/Tone.js" as Tone
 
-ShellRoot {
+GuiTest {
     id: test
     C.Translations { id: words; directory: Qt.resolvedUrl("i18n") }
     QtObject {
@@ -25,19 +26,33 @@ ShellRoot {
     }
 
     function sample() { return JSON.parse(Quickshell.env("INSIGHTS_SAMPLE")) }
-    function find(item, match) {
-        if (!item.visible) return null
-        if (match(item)) return item
-        for (const child of item.children) {
-            const found = find(child, match)
-            if (found) return found
-        }
-        return null
-    }
     function cell(key) {
         return find(report, item => item instanceof Local.FactCell && item.caption === words.t(key))
     }
     function fail(reason) { console.log("INSIGHTS_FAIL", step, reason); Qt.quit() }
+    function counters(at, missing, gap = false, observed = 1, partial = false) {
+        const next = sample()
+        next.busiest.cpu = []
+        next.unavailable = missing ? ["cpu"] : []
+        next.at = at
+        next.afterGap = gap
+        next.observed = observed
+        next.partial = partial
+        model.insights = next
+    }
+    function contrast(light) {
+        C.Color.menu.background = light ? "#ffffff" : "#2f2f2f"
+        C.Color.menu.text = light ? "#707070" : "#a0a0a0"
+        const paper = C.Color.menu.background
+        for (const key of ["usage.cpu", "usage.memory", "usage.io"]) {
+            const label = find(report, item => item instanceof Local.Ink && item.text === words.t(key))
+            if (!label || Tone.contrast(Qt.tint(paper, Qt.alpha(label.color, label.opacity)), paper) < 4.5)
+                return false
+        }
+        leader.forceActiveFocus()
+        const amount = find(leader, item => item.text === "14,2%")
+        return leader.activeFocus && amount && Tone.contrast(amount.color, Qt.tint(paper, leader.color)) >= 4.5
+    }
     property int step: 0
     property Local.JumpRow leader
     property Item displayNote
@@ -134,6 +149,34 @@ ShellRoot {
             case 7:
                 if (!(test.find(gpu, item => item.text === words.t("computer.display"))?.x > 0))
                     return test.fail("removing a card")
+                model.incidents = []
+                report.expanded = true
+                if (!test.contrast(true) || !test.contrast(false)) return test.fail("busiest task contrast")
+                test.counters(500, true, true)
+                if (!test.leader.description.includes(words.t("sampling"))) return test.fail("initial interval")
+                test.counters(502, true)
+                if (!test.leader.description.includes(words.t("noReading")) || test.leader.target)
+                    return test.fail("unknown counter called idle")
+                test.counters(504, false)
+                if (!test.leader.description.includes(words.t("noActivity"))) return test.fail("measured zero")
+                test.counters(799.99, false)
+                if (report.summarize().includes(words.t("insights.clearFive"))) return test.fail("premature all clear")
+                test.counters(800, false)
+                if (!report.summarize().includes(words.t("insights.clearFive"))) return test.fail("monotonic window")
+                test.counters(1200, true, true)
+                if (!report.summarize().includes(words.t("checking"))) return test.fail("window across a gap")
+                test.counters(1499, false, false, 0)
+                test.counters(1500, false)
+                if (!report.summarize().includes(words.t("checking"))) return test.fail("blind interval counted")
+                if (!test.leader.description.includes(words.t("noActivity"))) return test.fail("lost process baseline")
+                test.counters(1799, false, false, 5, true)
+                if (!report.summarize().includes(words.t("someMissing"))
+                    || report.summarize().includes(words.t("insights.clearFive"))) return test.fail("partial all clear")
+                test.counters(1800, false)
+                test.counters(2099, false)
+                if (report.summarize().includes(words.t("insights.clearFive"))) return test.fail("short recovery")
+                test.counters(2100, false)
+                if (!report.summarize().includes(words.t("insights.clearFive"))) return test.fail("full recovery")
                 console.log("INSIGHTS_PASS")
                 Qt.quit()
                 break

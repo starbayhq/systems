@@ -1,8 +1,9 @@
 """Read-only navigation and service totals from one Tasks snapshot."""
 
 from functools import lru_cache
-from heapq import nlargest
-from math import isfinite
+from heapq import nlargest, nsmallest
+from itertools import islice
+from math import fsum, isfinite
 import os
 import re
 
@@ -50,8 +51,37 @@ def _value(value):
     return None
 
 
-def _rank(values, pid):
-    return (*(v if v is not None else -1 for v in values), -pid)
+def _rank(values, pid, metric=0, asc=False):
+    # Only the primary column changes direction. Break ties by CPU, memory,
+    # disk activity and then the lowest PID, independent of scan order.
+    cpu, memory, io = values
+    standard = (cpu if cpu is not None else -1, memory if memory is not None else -1,
+                io if io is not None else -1, -pid)
+    if metric == 0 and not asc:
+        return standard
+    value = standard[metric]
+    # Unavailable readings follow measured zeros in either direction.
+    return value >= 0, -value if asc else value, standard
+
+
+def set_usage(row, cpu, memory, io):
+    """Fill one app or service row. Return whether any readings are missing."""
+    # A change of scan order must not move a second-place service ahead
+    # of a tie. Keep byte counts integral and sum fractional rates once.
+    row["cpu"] = min(100, fsum(cpu)) if cpu else None
+    row["memory"] = sum(memory) if memory else None
+    row["io"] = fsum(io) if io else None
+    count = row["members"]
+    partial = False
+    for field, readings in (("cpu", cpu), ("memory", memory), ("io", io)):
+        if len(readings) < count:
+            partial = True
+            # No readings at all already yield a plain dash. Include counts
+            # only with mixed totals, keeping ordinary rows small.
+            if readings:
+                row[field + "Partial"] = True
+                row[field + "Measured"] = len(readings)
+    return partial
 
 
 def relationships(processes, selected_key, *, mine=False, scope=""):
@@ -88,11 +118,11 @@ def relationships(processes, selected_key, *, mine=False, scope=""):
     if chain:
         result.update(parent=chain[0], ancestors=chain[1:])
 
+    if len(processes) > _TASKS:
+        result["partial"] = True
+
     def children():
-        for position, (child_pid, child) in enumerate(processes.items()):
-            if position >= _TASKS:
-                result["partial"] = True
-                break
+        for child_pid, child in islice(processes.items(), _TASKS):
             if child is None or child.parent != pid or not _visible(child, child_pid, user, scope):
                 continue
             if child_pid in seen or child.start < selected.start:
@@ -139,64 +169,122 @@ def _label(unit):
     return f"{label} ({instance})" if instance else label
 
 
-def services(processes, members=None, *, mine=False, scope="", search="", limit=_ROWS):
-    """Summarize visible service members. None selects the full snapshot.
-
-    An explicit member list contains existing Tasks rows. Stale rows cannot
-    redirect the jump to another process that happens to have the same PID.
-    Only unit parsing is cached, never membership, jump targets or values.
-    """
-    user = os.getuid() if mine or scope else None
-    groups, leaders, seen = {}, {}, set()
-    partial = False
-    for position, member in enumerate(processes if members is None else members):
+def _service_groups(processes, members, user, scope):
+    groups, seen = {}, set()
+    partial = getattr(processes, "incomplete", False)
+    candidates = processes.items() if members is None else members
+    for position, member in enumerate(candidates):
         if position >= _TASKS:
             partial = True
             break
-        if members is not None and not isinstance(member, dict):
+        if members is None:
+            pid, process = member
+        else:
+            if not isinstance(member, dict):
+                continue
+            pid = member.get("pid")
+            if type(pid) is not int or pid in seen:
+                continue
+            process = processes.get(pid)
+        if process is None:
             continue
-        pid = member if members is None else member.get("pid")
-        if type(pid) is not int or pid in seen:
+        # Kernel threads often account for most of the snapshot. The root
+        # cgroup and missing paths cannot contain a service boundary.
+        path = process.cgroup
+        if path is None:
+            # Scope membership is unknown. Still respect the ownership
+            # filter and the caller's explicit PID and start tick.
+            if (_visible(process, pid, user, "")
+                    and (members is None or member.get("key") == process.key)):
+                partial = True
             continue
-        process = processes.get(pid)
-        if not _visible(process, pid, user, scope):
-            continue
-        if members is not None and member.get("key") != process.key:
+        if not path or path == "/" or not _visible(process, pid, user, scope):
             continue
         if members is not None:
+            if member.get("key") != process.key:
+                continue
             seen.add(pid)
-        path = process.cgroup
         if not isinstance(path, str) or len(path) > 4096 or not (unit := _service(path)):
             continue
         key, name = unit
-        if key not in groups:
-            if len(groups) >= _UNITS:
-                partial = True
-                continue
-            groups[key] = dict(unit=name, members=0, partial=False, cpu=None, memory=None, io=None)
-        row = groups[key]
-        row["members"] += 1
+        row = groups.get(key)
+        if row is None and len(groups) >= _UNITS:
+            partial = True
+            continue
         values = _value(process.cpu), _value(process.memory), _value(process.io)
         rank = _rank(values, pid)
-        if key not in leaders or rank > leaders[key]:
-            leaders[key] = rank
-            row["key"] = process.key
-        for field, value in zip(_FIELDS, values):
-            if value is None:
-                row["partial"] = True
-            else:
-                row[field] = (row[field] or 0) + value
+        if row is None:
+            row = groups[key] = dict(unit=name, serviceId=hash(key), members=0, leaders=[rank] * 3,
+                                     readings=([], [], []))
+        else:
+            # Each resource breaks ties by the same CPU, memory, I/O and PID order.
+            leaders = row["leaders"]
+            if rank > leaders[0]:
+                leaders[0] = rank
+            for i in (1, 2):
+                best = leaders[i]
+                if rank[i] > best[i] or (rank[i] == best[i] and rank > best):
+                    leaders[i] = rank
+        row["members"] += 1
+        for readings, value in zip(row["readings"], values):
+            if value is not None:
+                readings.append(value)
 
-    def score(row):
-        return _rank((row["cpu"], row["memory"], row["io"]), int(row["key"].split(":")[0]))
+    for row in groups.values():
+        row["partial"] = set_usage(row, *row.pop("readings"))
+    return tuple(groups.values()), partial
 
-    if search:
-        folded = search.casefold()
-        groups = {key: row for key, row in groups.items() if folded in row["unit"].casefold()
-                  or folded in _label(row["unit"]).casefold()}
-    rows = nlargest(min(32, max(1, limit)), groups.values(), key=score)
-    for row in rows:
-        row["name"] = _label(row["unit"])
-        if row["cpu"] is not None:
-            row["cpu"] = min(100, row["cpu"])
-    return dict(rows=rows, total=len(groups), partial=partial or any(row["partial"] for row in rows))
+
+class ServiceListing:
+    """One snapshot and at most one set of visibility filters."""
+
+    def __init__(self, processes, members=None):
+        self.processes = processes
+        # A filter change may traverse an explicit iterator again. Retain
+        # one extra entry so a truncated scan still reports partial totals.
+        self.members = None if members is None else tuple(islice(members, _TASKS + 1))
+        self.filters = None
+
+    def view(self, *, mine=False, scope="", search="", limit=_ROWS, sort="cpu", asc=False):
+        user = os.getuid() if mine or scope else None
+        if self.filters != (user, scope):
+            self.groups, self.partial = _service_groups(self.processes, self.members, user, scope)
+            self.filters = user, scope
+        if sort != "name" and sort not in _FIELDS:
+            sort, asc = "cpu", False
+        metric = 0 if sort == "name" else _FIELDS.index(sort)
+
+        def score(row):
+            # Open the highest contributor even when sorting lowest first.
+            pid = -row["leaders"][metric][-1]
+            if sort == "name":
+                return _label(row["unit"]).casefold(), pid if asc else -pid
+            return _rank((row["cpu"], row["memory"], row["io"]), pid, metric, asc)
+
+        groups = self.groups
+        if search:
+            folded = search.casefold()
+            groups = [row for row in groups if folded in row["unit"].casefold()
+                      or folded in _label(row["unit"]).casefold()]
+        first = nsmallest if sort == "name" and asc else nlargest
+        rows = []
+        for group in first(min(32, max(1, limit)), groups, key=score):
+            row = group.copy()
+            pid = -row.pop("leaders")[metric][-1]
+            row["key"] = self.processes[pid].key
+            # Only compare service identity within this helper. Keep paths
+            # private and preserve the full hash across JavaScript's number boundary.
+            row["serviceId"] = str(row["serviceId"])
+            row["name"] = _label(row["unit"])
+            rows.append(row)
+        result = dict(rows=rows, total=len(groups), partial=self.partial or any(row["partial"] for row in rows))
+        if self.partial:
+            result["incomplete"] = True
+        return result
+
+
+def services(processes, members=None, *, mine=False, scope="", search="", limit=_ROWS,
+             sort="cpu", asc=False):
+    """Summarize a fresh snapshot or an explicit list of PID and start-tick pairs."""
+    return ServiceListing(processes, members).view(mine=mine, scope=scope, search=search,
+                                                    limit=limit, sort=sort, asc=asc)

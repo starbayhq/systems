@@ -202,8 +202,39 @@ class InstrumentsTest(unittest.TestCase):
         self.assertIsNone(disk["drives"][0]["read"])
         self.assertEqual(disk["drives"][1]["read"], 1024)
         self.assertEqual(disk["value"], 1024)
+        self.assertEqual(disk["partialRates"], ["Read", "Write", "disk"])
         self.assertEqual(facts(disk)["Read total"], (24 * 512, "B"))
-        self.assertEqual(self.sample(2)["disk"]["value"], 0)
+        complete = self.sample(2)["disk"]
+        self.assertEqual(complete["value"], 0)
+        self.assertNotIn("partialRates", complete)
+        # Reset the first drive again while the other stays idle.
+        self.write("proc/diskstats", first.splitlines()[0] + "\n8 16 sdb 3 0 6 0 1 0 2 0 0 0 0")
+        idle = self.sample(3)["disk"]
+        self.assertEqual(idle["value"], 0)
+        self.assertEqual(idle["partialRates"], ["Read", "Write", "disk"])
+
+    @patch("engine.network.time.monotonic")
+    def test_partial_adapter_rates_recover_independently(self, clock):
+        def sample(at, *pairs):
+            clock.return_value = at
+            self.write("proc/net/dev", "\n".join(
+                f"v{i}: {rx} 0 0 0 0 0 0 0 {tx}" for i, (rx, tx) in enumerate(pairs)))
+            return self.sample(at)["network"]
+
+        self.assertNotIn("partialRates", sample(0, (50, 100), (100, 200)))
+        rx_reset = sample(1, (2, 108), (100, 208))
+        self.assertEqual(rx_reset["partialRates"], ["Download", "network"])
+        self.assertEqual(facts(rx_reset)["Download"], (0, "B/s"))
+        self.assertEqual(facts(rx_reset)["Upload"], (16, "B/s"))
+        self.assertEqual(rx_reset["value"], 16)
+        self.assertNotIn("partialRates", sample(2, (3, 110), (101, 208)))
+        self.assertEqual(sample(3, (4, 113))["partialRates"], ["Download", "Upload", "network"])
+        self.assertEqual(sample(4, (4, 113), (50, 60))["partialRates"], ["Download", "Upload", "network"])
+        # No devices with a usable baseline means unavailable, not partial zero.
+        missing = sample(5, (1, 114), (1, 60))
+        self.assertIsNone(missing["value"])
+        self.assertIsNone(facts(missing)["Download"][0])
+        self.assertNotIn("partialRates", missing)
 
     def test_offline_cpu_and_missing_counters(self):
         self.write("proc/stat", "cpu 0 0 0 0\ncpu0 0 0 0 0\ncpu2 0 0 0 0")
@@ -232,6 +263,20 @@ class InstrumentsTest(unittest.TestCase):
         self.assertEqual(self.sample(2, detail="")["cpu"]["cores"], [20, None, 80])
         self.monitor.reset()
         self.assertEqual(self.sample(3, detail="cpu")["cpu"]["cores"], [None, None, None])
+
+    def test_task_totals_follow_the_latest_aggregate_including_missing_samples(self):
+        self.assertIsNone(self.monitor.host_ticks())
+        self.write("proc/stat", "cpu 10 2 3 5 1 2 3 4 8 2\ncpu0 10 2 3 5")
+        self.sample(1, detail="tasks")
+        self.assertEqual(self.monitor.host_ticks(), 30)  # Guest time is already included.
+        self.write("proc/stat", "cpu0 20 0 0 40")
+        self.sample(2, detail="insights")
+        self.assertIsNone(self.monitor.host_ticks())
+        self.write("proc/stat", "cpu 30 0 0 50")
+        self.sample(3, detail="memory")
+        self.assertEqual(self.monitor.host_ticks(), 80)
+        self.monitor.reset()
+        self.assertIsNone(self.monitor.host_ticks())
 
     def test_reassigned_cpu_sensor_is_not_read(self):
         for node, kind, name, value in (
@@ -395,11 +440,13 @@ class InstrumentsTest(unittest.TestCase):
         key = "gpu:" + card.name
         self.write(card / "device", "0x1234")
         self.write(card / "product_name", "Original")
-        self.assertEqual(self.sample(0)[key]["name"], "Original")
+        original = self.sample(0)[key]
+        self.assertEqual((original["name"], original.get("chip")), ("Original", "1002:1234"))
         self.write(card / "power/runtime_status", "suspended")
         with patch("engine.instruments._pci_name", wraps=_pci_name) as lookup, \
                 patch("engine.instruments._driver_metrics") as sensors:
-            self.assertEqual(self.sample(1)[key]["name"], "Original")
+            asleep = self.sample(1)[key]
+            self.assertEqual((asleep["name"], asleep["chip"]), ("Original", original["chip"]))
             self.write(card / "device", "0x5678")
             self.assertEqual(self.sample(2)[key]["name"], "AMD 0x5678")
             self.write(card / "vendor", "0x8086")
@@ -409,10 +456,36 @@ class InstrumentsTest(unittest.TestCase):
             sensors.assert_not_called()
         self.write(card / "power/runtime_status", "active")
         self.write(card / "product_name", "Replacement")
-        self.assertEqual(self.sample(31)[key]["name"], "Replacement")
+        replacement = self.sample(31)[key]
+        self.assertEqual((replacement["name"], replacement["chip"]), ("Replacement", "8086:5678"))
         self.write(card / "device", "0x9999")
         self.write(card / "product_name", "Next")
         self.assertEqual(self.sample(32)[key]["name"], "Next")
+
+    def test_gpu_slot_reused_by_a_non_display_device(self):
+        card = self.gpu("0000:02:00.0", "0x1002")
+        peer = self.gpu("0000:03:00.0", "0x8086")
+        key = "gpu:" + card.name
+        self.assertIn(key, self.sample(0))
+        (self.base / card).rename(self.base / "removed")
+        self.assertNotIn(key, self.sample(1))
+        self.write(card / "class", "0x020000")
+        self.write(card / "vendor", "0xaaaa")
+        self.write(card / "power/runtime_status", "active")
+        self.write(card / "hwmon/hwmon1/temp1_input", 88000)
+        with patch("engine.instruments._driver_metrics", return_value={}) as sensors:
+            meters = self.sample(2)
+            self.assertNotIn(key, meters)
+            self.assertIn("gpu:" + peer.name, meters)
+            self.assertEqual([call.args[0].name for call in sensors.call_args_list], [peer.name])
+
+        # The other slot can change hands between two polls, without
+        # ever observing the directory disappear.
+        self.write(peer / "vendor", "0xbbbb")
+        self.write(peer / "class", "0x020000")
+        with patch("engine.instruments._driver_metrics") as sensors:
+            self.assertNotIn("gpu:" + peer.name, self.sample(3))
+            sensors.assert_not_called()
 
     @patch("engine.video.CDLL")
     def test_pci_identity_uses_one_read_per_tick_without_repolling(self, loader):

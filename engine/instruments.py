@@ -108,6 +108,7 @@ def _memory(proc, *, history=False):
 
 def _traffic(kind, current, previous, elapsed, labels, *, resets=()):
     rates, totals = [None, None], [None, None]
+    partial = []
     for index in range(2):
         if current:
             totals[index] = sum(pair[index] for pair in current.values())
@@ -116,9 +117,18 @@ def _traffic(kind, current, previous, elapsed, labels, *, resets=()):
                       if name in previous and name not in resets and pair[index] >= previous[name][index]]
             if deltas:
                 rates[index] = sum(deltas) / elapsed
+                # Keep known speeds, but distinguish a reset or a change of
+                # devices from a complete interval, even if the rest were idle.
+                if len(deltas) != len(current) or len(deltas) != len(previous):
+                    partial.append(labels[index])
     facts = [[labels[i], rates[i], "B/s"] for i in range(2)]
     facts.extend([labels[i + 2], totals[i], "B"] for i in range(2))
-    return _item(kind, sum(rates) if None not in rates else None, facts)
+    item = _item(kind, sum(rates) if None not in rates else None, facts)
+    if partial:
+        if item["value"] is not None:
+            partial.append(kind)
+        item["partialRates"] = partial
+    return item
 
 
 def _battery(sys):
@@ -148,6 +158,7 @@ def _battery(sys):
 _VENDORS = {"0x1002": "AMD", "0x10de": "NVIDIA", "0x8086": "Intel"}
 _PCI_ADDRESS = re.compile(r"[0-9a-fA-F]+:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
 _PCI_IDS = re.compile(r"pci:v0000([0-9a-fA-F]{4})d0000([0-9a-fA-F]{4})")
+_PCI_ID = re.compile(r"0x[0-9a-fA-F]{4}")
 _AWAKE = ("active", "unsupported")
 _HISTORY_SENSORS = {"load", "temperature"}
 _SUMMARY_SENSORS = _HISTORY_SENSORS | {"total"}
@@ -365,6 +376,11 @@ class Instruments:
         self._displays = {}
         self._names = {key: self._names[key] for key in self._devices if key in self._names}
 
+    def host_ticks(self):
+        """Total CPU time for this reading, including idle time, in clock ticks."""
+        cpu = self._ticks.get("cpu")
+        return cpu[1] if cpu else None
+
     def _cpu(self, *, history=False, compact=False):
         previous = self._ticks
         ticks = self._ticks = _cpu_times(self.proc, aggregate=history)
@@ -423,6 +439,11 @@ class Instruments:
         if cached != identity:
             name = ""
             self._displays.pop(address, None)
+            # PCI slots can change hands between the 30-second discovery
+            # passes. Recheck the class before polling a replacement.
+            if (cached is not None and device.parent == self.sys / "bus/pci/devices"
+                    and not _text(device / "class").startswith("0x03")):
+                return None
         pci = _PCI_ADDRESS.fullmatch(address)
         state = _text(device / "power/runtime_status")
         identify = address not in self._displays
@@ -460,8 +481,13 @@ class Instruments:
                 facts.append([label, metrics[flag], ""])
         if pci:
             facts.append(["PCI address", address, ""])
-        return _item("gpu", metrics.get("load"), facts, name, key="gpu:" + address,
+        item = _item("gpu", metrics.get("load"), facts, name, key="gpu:" + address,
                      sleeping=sleeping, displays=self._displays.get(address), canListApps=can_list_apps)
+        # The display name can change on wake. Only a validated vendor
+        # and device pair can establish a different model in the same slot.
+        if pci and _PCI_ID.fullmatch(vendor) and _PCI_ID.fullmatch(model):
+            item["chip"] = f"{vendor[2:]}:{model[2:]}".lower()
+        return item
 
     def history_sample(self):
         """A short sample for a closed panel. Skip storage, networks and idle GPUs."""
@@ -522,20 +548,21 @@ class Instruments:
         # Leaving Tasks or Insights always requests a fresh snapshot. Other
         # pages can open technical details while browsing a paused sample.
         compact = detail in ("tasks", "insights")
-        result = [self._cpu(compact=compact), _memory(self.proc)]
+        graphics = []
         self._selected_gpu = None
         nvidia = []
         for address, device in self._devices.items():
-            if not device.exists():
-                self._displays.pop(address, None)
-                self._names.pop(address, None)
-                continue
             selected = detail == "gpu:" + address
             # On non-PCI devices the fan may be the only fact that makes
             # Technical details available. Keep sampling it on selection.
             fan = detail is None or (selected and (gpu_fan or not _PCI_ADDRESS.fullmatch(address)))
-            meter = self._gpu(address, device, fan=fan, compact=compact)
-            result.append(meter)
+            meter = self._gpu(address, device, fan=fan, compact=compact) if device.exists() else None
+            if meter is None:
+                self._displays.pop(address, None)
+                self._names.pop(address, None)
+                self._refresh = None
+                continue
+            graphics.append(meter)
             if meter["canListApps"]:
                 nvidia.append(device)
                 if selected:
@@ -543,4 +570,8 @@ class Instruments:
         # Don't hold driver handles across samples on runtime-managed cards.
         if self._nvidia.active and (not nvidia or any(_text(p / "power/control") == "auto" for p in nvidia)):
             self._nvidia.close()
-        return [*result, disk, network, *_battery(self.sys)]
+        batteries = _battery(self.sys)
+        # Keep the system tick total near the following process scan. A slow
+        # graphics driver query should not fall between these two readings.
+        cpu = self._cpu(compact=compact)
+        return [cpu, _memory(self.proc), *graphics, disk, network, *batteries]

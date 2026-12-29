@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,11 @@ PROBE = """
         target: desk.session
         function onReplyProcessed(effect) {
             if (desk.session.failed || desk.session.paused) return
+            if (marker.processes && desk.page === "overview") {
+                desk.session.change({mode:"processes", search:marker.target})
+                desk.go("tasks")
+                return
+            }
             if (marker.extended && desk.page === "overview") {
                 desk.inspect("memory")
                 desk.session.trendSpan = 86400
@@ -44,6 +50,19 @@ PROBE = """
                 if (!desk.session.trendData) return
             }
             if (desk.page === "tasks" && !desk.session.tasks) return
+            if (marker.target) {
+                // Select this benchmark's own stable, protected process.
+                // Resolve its full identity before restoring the CPU ranking.
+                const s = desk.session
+                if (s.query.search) {
+                    const row = s.tasks.rows.find(item => String(item.pid) === marker.target)
+                    if (!row) return Qt.quit()
+                    s.change({mode:"processes", selected:row.key, search:""})
+                    return
+                }
+                if (s.tasks.detail?.key !== s.query.selected || !s.tasks.detail.visible
+                    || s.tasks.detail.canEnd || String(s.tasks.detail.pid) !== marker.target) return Qt.quit()
+            }
             if (marker.extended && desk.page === "tasks" && !desk.session.tasks[desk.session.query.mode]) return
             if (desk.page === "insights" && !desk.session.insights) return
             if (++marker.replies >= 2) marker.restart()
@@ -52,12 +71,15 @@ PROBE = """
     Timer {
         id: marker
         readonly property bool extended: Quickshell.env("SYSTEMS_BENCH_EXTENDED") === "1"
+        readonly property bool processes: Quickshell.env("SYSTEMS_BENCH_PROCESSES") === "1"
+        readonly property string target: Quickshell.env("SYSTEMS_BENCH_TARGET") || ""
         property int replies: 0
         interval: 250
         onTriggered: {
             const page = desk.page === "detail" ? "history" : desk.session.query.mode
-            console.log("SYSTEMS_COST", extended ? page : desk.page)
-            if (replies === 10) advance.start()
+            console.log("SYSTEMS_COST", extended || processes ? page : desk.page)
+            if (processes && replies === 8) done.start()
+            else if (replies === 10) advance.start()
         }
     }
     Timer {
@@ -130,10 +152,12 @@ def summary(page, pairs):
     return result
 
 
-def measure(folder, *, extended=False):
+def measure(folder, *, extended=False, processes=False, fd_limit=None, selected=False):
     bundle = folder / desktop.APP
     env = benchmark.environment(folder)
     env["SYSTEMS_BENCH_EXTENDED"] = "1" if extended else "0"
+    env["SYSTEMS_BENCH_PROCESSES"] = "1" if processes else "0"
+    env["SYSTEMS_BENCH_TARGET"] = str(os.getpid()) if selected else ""
     env.update({k: os.environ[k] for k in ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")})
     env.update(OMARCHY_PATH="/usr/share/omarchy", DBUS_SYSTEM_BUS_ADDRESS="disabled:",
                QT_QPA_PLATFORM="wayland", QT_QUICK_BACKEND="software")
@@ -141,6 +165,12 @@ def measure(folder, *, extended=False):
     data = Path(env["XDG_DATA_HOME"])
     desktop.install(bundle, data)
     entry, = data.rglob("shell.qml")
+    if fd_limit is not None:
+        # Apply the limit before the first scan, only in the disposable helper.
+        monitor = entry.parent / "monitor.py"
+        monitor.write_text("import resource\n"
+                           f"resource.setrlimit(resource.RLIMIT_NOFILE, ({fd_limit}, "
+                           "resource.getrlimit(resource.RLIMIT_NOFILE)[1]))\n" + monitor.read_text())
     contents = entry.read_text().rstrip()
     if not contents.endswith("}"):
         raise RuntimeError("Unexpected window root")
@@ -150,8 +180,10 @@ def measure(folder, *, extended=False):
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as child:
         try:
             pages = ("history", "services", "startup") if extended else ("overview", "tasks", "insights")
-            for page in (*pages, "paused"):
+            sequence = ("processes",) if processes else (*pages, "paused")
+            for page in sequence:
                 readings = []
+                expected = {"paused": 2, "processes": 7}.get(page, 9)
                 for line in child.stdout:
                     if re.search("TypeError|ReferenceError|Binding loop|Unable to assign", line):
                         raise RuntimeError("Window diagnostics during measurement")
@@ -162,11 +194,19 @@ def measure(folder, *, extended=False):
                     if pair is None:
                         pair = list(clocks(child.pid, entry.parent))
                     readings.append(tuple(benchmark.sample(*proc) for proc in pair))
-                    if len(readings) == (2 if page == "paused" else 9):
+                    if len(readings) == expected:
                         break
                 else:
                     raise RuntimeError("Incomplete measurement")
-                print(json.dumps(summary(page, readings)), flush=True)
+                report = summary("selected" if selected else page, readings)
+                if processes:
+                    helper = pair[1][1]
+                    limit = resource.prlimit(int(helper.name), resource.RLIMIT_NOFILE)[0]
+                    if fd_limit is not None and limit != fd_limit:
+                        raise RuntimeError("Unexpected helper file limit")
+                    report.update(fd_limit=limit, handles=len(os.listdir(helper / "fd")),
+                                  tasks=sum(pid.isdigit() for pid in os.listdir("/proc")))
+                print(json.dumps(report), flush=True)
             if child.wait(timeout=3):
                 raise RuntimeError("Unexpected exit")
         finally:
@@ -176,7 +216,18 @@ def measure(folder, *, extended=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--extended", action="store_true", help="Measure History, Services and Startup")
+    views = parser.add_mutually_exclusive_group()
+    views.add_argument("--extended", action="store_true", help="Measure History, Services and Startup")
+    views.add_argument("--processes", action="store_true", help="Measure six intervals on Processes alone")
+    views.add_argument("--selected", action="store_true", help="Measure Processes with the benchmark selected")
+    parser.add_argument("--fd-limit", type=int, help="Set the helper's soft file limit for --processes or --selected")
     args = parser.parse_args()
+    processes = args.processes or args.selected
+    if args.fd_limit is not None:
+        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        if not processes:
+            parser.error("Use --fd-limit with --processes or --selected.")
+        if args.fd_limit < 32 or (soft != resource.RLIM_INFINITY and args.fd_limit > soft):
+            parser.error("Choose a file limit from 32 to the current soft limit.")
     with tempfile.TemporaryDirectory(dir=private_runtime()) as temp:
-        measure(Path(temp), extended=args.extended)
+        measure(Path(temp), extended=args.extended, processes=processes, fd_limit=args.fd_limit, selected=args.selected)

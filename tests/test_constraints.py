@@ -1,6 +1,7 @@
 """Cgroup v2 fixtures only. Never inspect or modify the running hierarchy."""
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -126,6 +127,19 @@ class ConstraintsTest(unittest.TestCase):
         row, = self.sample(8, "/job")
         self.assertEqual((row["reason"], row["events"]["high"], row["pressure"]), ("high", 1, 0.0))
 
+    def test_aggregate_pressure_does_not_hide_two_different_stalled_jobs(self):
+        editor = "/session/apps/editor.scope"
+        build = "/session/apps/build.scope"
+        for name, pressure in (("/session", 25), ("/session/apps", 21), (editor, 12), (build, 14)):
+            self.write(name, **{"cpu.pressure": f"some avg10={pressure}.00", "cpu.stat": "nr_throttled 0"})
+        rows = self.sample(1, editor, build)
+        self.assertEqual([(r["name"], r["pressure"]) for r in rows], [("build", 14), ("editor", 12)])
+        # A measured throttling event is stronger evidence of a shared
+        # limit than either child's wait time alone.
+        self.write("/session/apps", **{"cpu.stat": "nr_throttled 3"})
+        row, = self.sample(2, editor, build)
+        self.assertEqual((row["name"], row["reason"], row["pressure"]), ("apps", "throttled", 21))
+
     def test_pressure_only_group_loses_and_recovers_coverage(self):
         group = self.write("/job", **{"cpu.pressure": "some avg10=0.00 avg60=0.00"})
         self.assertFalse(self.sample(0, "/job"))
@@ -194,6 +208,93 @@ class ConstraintsTest(unittest.TestCase):
                 self.write("/jobs/" + name, **{"cpu.pressure": "some avg10=33"})
             rows = self.sample(3, "/jobs/a", "/jobs/a", "/jobs/b", "/jobs/c", "/jobs/d")
             self.assertEqual([r["name"] for r in rows], ["a", "b"])
+
+    def test_only_an_exceeded_budget_marks_coverage_partial(self):
+        for name in ("a", "b", "c"):
+            self.write("/" + name, **{"cpu.stat": "nr_throttled 0"})
+        with patch("engine.constraints._MAX_GROUPS", 2):
+            self.sample(1, "/a", "/b", "/a")
+            self.assertEqual((self.monitor.observed, self.monitor.partial), (2, False))
+            self.sample(2, "/a", "/b", "/c")
+            self.assertEqual((self.monitor.observed, self.monitor.partial), (2, True))
+
+    def test_denied_subtree_marks_coverage_and_recovers_without_a_counter_jump(self):
+        for name in ("active", "blocked"):
+            self.write("/" + name, **{"cpu.stat": "nr_throttled 0"})
+        self.sample(1, "/active", "/blocked")
+        real_open = os.open
+
+        def guarded(name, *args, **kwargs):
+            if name == "blocked":
+                raise PermissionError()
+            return real_open(name, *args, **kwargs)
+
+        with patch("engine.constraints.os.open", guarded):
+            self.assertFalse(self.sample(2, "/active", "/blocked"))
+            self.assertEqual((self.monitor.observed, self.monitor.partial), (1, True))
+        self.write("/blocked", **{"cpu.stat": "nr_throttled 20"})
+        self.assertFalse(self.sample(3, "/active", "/blocked", "/departed"))
+        self.assertEqual((self.monitor.observed, self.monitor.partial), (2, False))
+
+    def test_last_task_killed_before_next_scan(self):
+        self.write("/live", **{"cpu.stat": "nr_throttled 0"})
+        self.write("/job", **{"memory.events.local": "oom_kill 8", "memory.max": 8000})
+        self.assertFalse(self.sample(1, "/job", "/live"))
+        # No process now names this group, but the controller still exists.
+        self.write("/job", **{"cgroup.events": "populated 0\nfrozen 0\n", "memory.events.local": "oom_kill 9",
+                              "cpu.pressure": "some avg10=42.00"})
+        row, = self.sample(3, "/live")
+        self.assertEqual((row["path"], row["reason"], row["events"]["oomKill"], row["seconds"], row["limit"]),
+                         ("/job", "oomKill", 1, 2, 8000))
+        self.assertTrue(row["empty"])
+        self.assertEqual((self.monitor.observed, self.monitor.partial), (1, False))
+        self.write("/job", **{"memory.events.local": "oom_kill 15"})
+        self.assertFalse(self.sample(5, "/live"))
+
+    def test_last_check_requires_the_same_empty_group(self):
+        paths = ["/moved", "/unknown", "/reused", "/deleted"]
+        for path in paths:
+            self.write(path, **{"memory.events.local": "oom_kill 0"})
+        self.sample(1, *paths)
+        (self.root / "deleted").rename(self.root / "retired")
+        (self.root / "reused").rename(self.root / "previous")
+        self.write("/moved", **{"cgroup.events": "populated 1", "memory.events.local": "oom_kill 3"})
+        self.write("/unknown", **{"memory.events.local": "oom_kill 7"})
+        self.write("/reused", **{"cgroup.events": "populated 0", "memory.events.local": "oom_kill 2"})
+        self.assertFalse(self.sample(3))
+        self.assertEqual((self.monitor.observed, self.monitor.partial), (0, False))
+        self.assertFalse(self.sample(5, *paths))
+
+    def test_last_check_shares_the_budget_and_deduplicates_parent_counts(self):
+        self.write("/jobs", **{"memory.events": "oom_kill 0"})
+        self.write("/jobs/done", **{"memory.events": "oom_kill 0"})
+        self.write("/jobs/live", **{"cpu.stat": "nr_throttled 0"})
+        self.sample(1, "/jobs/done", "/jobs/live")
+        self.write("/jobs", **{"memory.events": "oom_kill 1"})
+        self.write("/jobs/done", **{"cgroup.events": "populated 0", "memory.events": "oom_kill 1"})
+        row, = self.sample(2, "/jobs/live")
+        self.assertEqual(row["path"], "/jobs/done")
+        self.write("/new", **{"io.pressure": "some avg10=10.00"})
+        with patch("engine.constraints._MAX_GROUPS", 1), patch("engine.constraints.os.open", wraps=os.open) as reads:
+            row, = self.sample(3, "/new")
+        self.assertEqual(row["path"], "/new")
+        self.assertFalse(self.monitor.partial)
+        self.assertNotIn("jobs", (call.args[0] for call in reads.call_args_list))
+
+    def test_last_event_passes_through_a_branch_we_can_no_longer_check(self):
+        # A different user's process keeps the middle group populated.
+        # Only the empty leaf and the shared ancestor are still comparable.
+        paths = ("/jobs", "/jobs/session", "/jobs/session/done")
+        for name in paths:
+            self.write(name, **{"memory.events": "oom_kill 0"})
+        self.write("/jobs/live", **{"cpu.stat": "nr_throttled 0"})
+        self.sample(1, paths[-1], "/jobs/live")
+        for name in paths:
+            self.write(name, **{"memory.events": "oom_kill 1"})
+        self.write(paths[1], **{"cgroup.events": "populated 1"})
+        self.write(paths[2], **{"cgroup.events": "populated 0"})
+        rows = self.sample(2, "/jobs/live")
+        self.assertEqual([(r["path"], r["events"]["oomKill"]) for r in rows], [(paths[2], 1)])
 
 
 if __name__ == "__main__":

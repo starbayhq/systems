@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import shutil
 import socket
 import struct
 import subprocess
@@ -110,7 +111,11 @@ PROBE = """
         function onBackgroundChanged() { console.log("HIDDEN", desk.session.background) }
         function onPausedChanged() { console.log("PAUSED", desk.session.paused) }
         function onTasksChanged() {
-            if (!desk.session.tasks?.rows?.length) console.log("EMPTY")
+            const tasks = desk.session.tasks
+            if (!tasks?.rows?.length) console.log("EMPTY")
+            const name = tasks?.detail?.title || tasks?.rows?.find(row => row.title)?.title
+            if (name === "Draft" || name === "Notes")
+                console.log(tasks.detail ? "SELECTED" : "LISTED", name)
         }
         function onReplyProcessed() {
             const s = desk.session
@@ -136,9 +141,12 @@ def exercise(stack, env, hypr, display, ipc):
         wait_for(lambda: any(m["focused"] and m["activeWorkspace"]["id"] == workspace
                              for m in json.loads(ctl("-j", "monitors"))), "Workspace did not change.")
 
-    def key(k):
+    def keys(*args):
         verify(display, hypr)
-        subprocess.run(["wtype", "-s", "120", "-M", "ctrl", "-k", k, "-s", "80"], check=True, env=env, timeout=3)
+        subprocess.run(["wtype", "-s", "120", *args, "-s", "80"], check=True, env=env, timeout=3)
+
+    def key(k):
+        keys("-M", "ctrl", "-k", k)
 
     if ctl("reload") != "ok" or ctl("configerrors") or ctl("output", "create", "headless", "RIGHT") != "ok":
         raise SystemExit("Private Hyprland setup failed.")
@@ -174,6 +182,13 @@ def exercise(stack, env, hypr, display, ipc):
 
     def events():
         return log.read_text(errors="replace")
+
+    def refocus():
+        verify(display, hypr)
+        verify(ipc, hypr)
+        subprocess.run(["gtk-launch", "--", launcher.name], env=env, check=True, timeout=3)
+        wait_for(lambda: json.loads(ctl("-j", "activewindow")).get("pid") == app.pid,
+                 "Launching Systems did not focus the original window.")
 
     def resumed(before, start):
         match = wait_for(lambda: re.search(r"READ restart baseline (\d+)", events()[before:]),
@@ -227,11 +242,7 @@ def exercise(stack, env, hypr, display, ipc):
         if relaunch:
             # Use the same desktop ID as the bar's Open window action while
             # the original is out of sight on a different monitor.
-            verify(display, hypr)
-            verify(ipc, hypr)
-            subprocess.run(["gtk-launch", "--", launcher.name], env=env, check=True, timeout=3)
-            wait_for(lambda: json.loads(ctl("-j", "activewindow")).get("pid") == app.pid,
-                     "Launching Systems did not focus the original window.")
+            refocus()
         else:
             focus(workspace)
         ms = resumed(before, start)
@@ -282,9 +293,47 @@ def exercise(stack, env, hypr, display, ipc):
     resumed(before, start)
     trace = events()[initial:]
     if (re.findall(r"HIDDEN (true|false)", trace) != ["true", "false"] * 4
-            or trace.count("READ restart") != 4 or "EMPTY" in trace
-            or re.search(r"TypeError|ReferenceError|Binding loop|Unable to assign", events())):
-        raise SystemExit("Unexpected exposure, restart, empty task list or QML diagnostic.")
+            or trace.count("READ restart") != 4 or "EMPTY" in trace):
+        raise SystemExit("Unexpected exposure, restart or empty task list.")
+
+    # Give one synthetic process two native handles. Check the compositor's
+    # actual focus after each search, including the second window of a PID.
+    documents = Path("documents.qml")
+    documents.write_text("""//@ pragma AppId systems.fixture
+import Quickshell
+ShellRoot {
+    FloatingWindow { visible: true; title: "Draft" }
+    FloatingWindow { visible: true; title: "Notes" }
+}
+""")
+    with child(["qs", "--no-color", "-p", documents.absolute()], env, Path("documents.log")) as editor:
+        def titles():
+            return sorted(w["title"] for w in json.loads(ctl("-j", "clients"))
+                          if w["pid"] == editor.pid and w["mapped"])
+
+        def focused(title):
+            window = json.loads(ctl("-j", "activewindow"))
+            return window.get("pid") == editor.pid and window.get("title") == title
+
+        wait_for(lambda: titles() == ["Draft", "Notes"], "Missing document windows.")
+        sample = scans.parent
+        pending = shutil.copytree(sample / "731", sample / "editor")
+        stat = pending / "stat"
+        stat.write_text(stat.read_text().replace("731 ", f"{editor.pid} ", 1))
+        pending.rename(sample / str(editor.pid))
+        refocus()
+        wait_for(lambda: "LISTED" in events(), "Tasks missed the document windows.")
+        for title in ("Notes", "Draft"):
+            before = len(events())
+            key("f")
+            keys(title.lower(), "-k", "Return")
+            wait_for(lambda: f"SELECTED {title}" in events()[before:], "Search selected the wrong document.")
+            keys("-k", "Return")
+            wait_for(lambda: focused(title), "Enter activated the wrong window.")
+            refocus()
+        print("Title search and activation passed for both windows of one process.")
+    if re.search(r"TypeError|ReferenceError|Binding loop|Unable to assign", events()):
+        raise SystemExit("Unexpected QML diagnostic.")
     key("q")
     if app.wait(timeout=3) != 0:
         raise SystemExit("Systems failed to quit.")

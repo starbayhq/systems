@@ -5,13 +5,23 @@ function fact(meter, label) {
     return meter?.facts?.find(pair => pair[0] === label)?.[1]
 }
 
-function label(meter, meters, words) {
+// A pinned speed must use the coverage of its own interval, even after
+// the missing adapter or drive starts reporting again.
+function speed(meter, field, point = null, spoken = null) {
+    const partial = point ? Number.isFinite(point.partialRates?.[field]) : meter?.partialRates?.includes(field)
+    const value = point ? point.values[field] ?? point.partialRates?.[field]
+        : field === meter?.key ? meter?.value : fact(meter, field)
+    if (!Number.isFinite(value)) return spoken ? spoken.t("noReading") : "—"
+    return Units.total(Units.friendly(value, "B/s"), partial, spoken)
+}
+
+function label(meter, meters, words, compact = false) {
     if (!meter) return ""
     if (meter.kind === "gpu") {
         const cards = meters.filter(m => m.kind === "gpu")
         const index = cards.findIndex(m => m.key === meter.key)
         if (cards.length > 1 && index >= 0)
-            return words.t("gpu.number").arg(Units.number(index + 1, 0))
+            return words.t(compact ? "gpu.compactNumber" : "gpu.number").arg(Units.number(index + 1, 0))
     }
     return words.t(meter.kind)
 }
@@ -67,7 +77,7 @@ function spaceFull(volume, words) {
     return words.t("spaceFull").arg(amount)
 }
 
-function value(meter, words, measuring) {
+function value(meter, words, measuring, spoken = false) {
     if (!meter) return ""
     if (meter.sleeping) return words.t("sleep")
     if (meter.kind === "network" && meter.session?.started)
@@ -81,12 +91,12 @@ function value(meter, words, measuring) {
     }
     if (!Number.isFinite(meter.value))
         return words.t(measuring && ["cpu", "disk", "network"].includes(meter.kind) ? "measure" : "noReading")
-    if (["network", "disk"].includes(meter.kind)) return Units.friendly(meter.value, "B/s")
+    if (["network", "disk"].includes(meter.kind)) return speed(meter, meter.key, null, spoken ? words : null)
     const amount = meter.value > 0 && meter.value < 1 ? "<1%" : Units.pretty(meter.value, "%", 0)
     return words.t(meter.kind === "memory" ? "inUse" : meter.kind === "battery" ? "batteryLeft" : "busyPercent").arg(amount)
 }
 
-function subtitle(meter, words) {
+function subtitle(meter, words, spoken = false) {
     if (!meter) return ""
     const field = label => fact(meter, label)
     switch (meter.kind) {
@@ -97,12 +107,12 @@ function subtitle(meter, words) {
         : words.t("availableBytes").arg(Units.memory(field("Available")))
     case "network": return meter.session?.started
         ? words.t("since").arg(Qt.formatDateTime(new Date(meter.session.started * 1000), "d MMM hh:mm"))
-        : words.t("networkSpeed").arg(Units.friendly(field("Download"), "B/s"))
+            : words.t("networkSpeed").arg(speed(meter, "Download", null, spoken ? words : null))
     case "disk": {
         const main = primaryVolume(meter.volumes)
         if (!main) {
             const devices = meter.devices || []
-            if (!devices.length) return words.t("writeRate").arg(Units.friendly(field("Write"), "B/s"))
+            if (!devices.length) return words.t("writeRate").arg(speed(meter, "Write", null, spoken ? words : null))
             return devices.every(d => d.state === devices[0].state)
                 ? driveState(devices[0], words) : words.t("storage.unavailable")
         }

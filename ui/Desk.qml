@@ -20,7 +20,23 @@ FocusScope {
     property string selected: ""
     property string returnTo: "overview"
     property bool returnToReport: false
+    property var taskOrigin: null
     property bool tuning: false
+    property Item optionsGraph: null
+    onTuningChanged: {
+        // Options can temporarily cover the whole page. Only a graph
+        // should retain its comparison and receive focus on return.
+        if (tuning) {
+            const item = Window.window?.activeFocusItem
+            if (item?.adjustingRange === false) {
+                optionsGraph = item
+                item.adjustingRange = true
+            }
+        } else if (optionsGraph) {
+            optionsGraph.adjustingRange = false
+            optionsGraph = null
+        }
+    }
     property bool changingPage: false
     // A short tile cannot fit settings, task filters and the inspector together.
     // Keep the current page loaded underneath so selection and scroll position survive.
@@ -28,6 +44,9 @@ FocusScope {
         && height < C.Style.space(422) + settingsRow.implicitHeight
     readonly property alias session: engine
     readonly property int inset: C.Style.space(width < C.Style.space(500) ? 12 : 16)
+    // Some themes enlarge only the type. Reclaim button padding before
+    // sacrificing labels or the seconds in a paused timestamp.
+    readonly property bool tight: width < C.Style.font.bodySmall * 28
     readonly property bool small: width - 2 * inset < rail.implicitWidth + C.Style.space(469)
     // Keep a detail selection as the same page when a tile changes width.
     // Only the layout changes, so an open graph and its controls survive.
@@ -53,6 +72,7 @@ FocusScope {
     Session {
         id: engine
         driveJob: desk.driveWorker
+        followOnRefresh: jobs.item?.following ?? false
         strings: desk.strings
         page: desk.page
         detailKey: desk.channel
@@ -68,6 +88,7 @@ FocusScope {
         changingPage = where !== page
         tuning = false
         page = where
+        if (where !== "tasks") taskOrigin = null
         if (where === "overview" || where === "insights") returnToReport = false
         if (where === "overview") selected = ""
         changingPage = false
@@ -88,11 +109,14 @@ FocusScope {
         go("detail")
     }
     function toggleOptions() {
+        const graph = optionsGraph
         tuning = !tuning
         if (tuning) refreshOptions.forceActiveFocus()
+        else if (graph?.visible && graph.enabled) graph.forceActiveFocus()
         else focusPage()
     }
-    function showBy(field, scope="", name="", selectedKey="") {
+    function showBy(field, scope="", name="", selectedKey="", origin=null) {
+        taskOrigin = origin
         engine.followSelection = true
         engine.change({search:"", mode:scope || selectedKey ? "processes" : "apps", selected:selectedKey, expanded:"", offset:0, sort:field,
                        asc:false, mine:!!scope, scope, scopeName:name})
@@ -101,10 +125,16 @@ FocusScope {
     function back() {
         if (tuning) { toggleOptions(); return }
         if (detail.item?.cancelOverlay()) return
-        if (page === "tasks" && jobs.item?.dismissInput()) return
+        if (page === "tasks" && jobs.item?.back()) return
         if (page === "detail" && returnToReport) {
             go("insights")
             report.item?.restoreOrigin()
+            return
+        }
+        if (page === "tasks" && taskOrigin) {
+            const origin = taskOrigin
+            go("insights")
+            report.item?.restoreOrigin(origin)
             return
         }
         if (summary && !standalone) dismiss()
@@ -140,7 +170,10 @@ FocusScope {
             Layout.leftMargin: desk.inset
             Layout.rightMargin: desk.inset
             Layout.fillWidth: true
-            spacing: C.Style.space(8)
+            spacing: C.Style.space(desk.tight ? 4 : 8)
+            component HeaderButton: Press {
+                horizontalPadding: C.Style.space(desk.tight ? 5 : 9)
+            }
             Item {
                 implicitWidth: C.Style.space(28)
                 implicitHeight: implicitWidth
@@ -155,7 +188,7 @@ FocusScope {
                     bordered: false
                     horizontalPadding: C.Style.space(3)
                     text: C.I18n.rightToLeft ? "→" : "←"
-                    tooltipText: desk.strings.t("back")
+                    tooltipText: desk.strings.t(!desk.tuning && jobs.item?.backToService ? "sources.back" : "back")
                     onClicked: desk.back()
                 }
             }
@@ -163,24 +196,27 @@ FocusScope {
                 objectName: "pageTitle"
                 Layout.fillWidth: true
                 font.pixelSize: Math.round(C.Style.font.heading * 1.1)
-                text: desk.strings.t(desk.optionsPage ? "options"
-                    : ["tasks","insights"].includes(desk.page) ? desk.page : "title")
+                fontSizeMode: Text.HorizontalFit
+                minimumPixelSize: C.Style.font.body
+                text: desk.optionsPage ? desk.strings.t("options")
+                    : desk.page === "detail" && detail.item?.scrolledTitle ? detail.item.scrolledTitle
+                    : desk.strings.t(["tasks","insights"].includes(desk.page) ? desk.page : "title")
                 font.bold: true
             }
-            Press {
+            HeaderButton {
                 objectName: "openWindow"
                 visible: !desk.standalone && desk.windowAvailable
-                text: desk.width < C.Style.space(engine.paused ? 520 : 420) ? "↗" : desk.strings.t("openWindow")
+                text: desk.tight || desk.width < C.Style.space(engine.paused ? 520 : 420) ? "↗" : desk.strings.t("openWindow")
                 keyText: desk.small ? "" : "Ctrl+O"
                 tooltipText: desk.strings.t("openWindow") + " (Ctrl+O)"
                 onClicked: desk.openWindow()
             }
             Rectangle {
                 visible: engine.paused && !engine.failed
-                implicitHeight: C.Style.space(24)
-                implicitWidth: pausedText.implicitWidth + C.Style.space(16)
+                implicitHeight: Math.max(C.Style.space(24), pausedText.implicitHeight + C.Style.space(2))
+                implicitWidth: pausedText.implicitWidth + C.Style.space(desk.tight ? 10 : 16)
                 radius: C.Style.cornerRadius
-                color: Qt.alpha(C.Color.warning, .17)
+                color: Tone.selection(C.Color.menu.text, C.Color.menu.background, Qt.alpha(C.Color.warning, .17))
                 Ink {
                     id: pausedText
                     anchors.centerIn: parent
@@ -189,19 +225,19 @@ FocusScope {
                     font.pixelSize: C.Style.font.bodySmall
                 }
             }
-            Press {
+            HeaderButton {
                 enabled: engine.canPause
                 text: desk.strings.t(engine.paused ? "resume" : "pause")
                 onClicked: engine.togglePause()
             }
-            Press {
+            HeaderButton {
                 enabled: !engine.failed
                 text: "···"
                 chosen: desk.tuning
                 tooltipText: desk.strings.t("options") + " (Ctrl+,)"
                 onClicked: desk.toggleOptions()
             }
-            Press {
+            HeaderButton {
                 text: "×"
                 bordered: false
                 tooltipText: desk.strings.t("close")
@@ -244,7 +280,7 @@ FocusScope {
                 anchors.rightMargin: status.endInset
                 anchors.verticalCenter: parent.verticalCenter
                 visible: status.width >= C.Style.space(620)
-                color: desk.accent
+                color: status.highlight
                 font.pixelSize: C.Style.font.bodySmall
                 text: desk.strings.t(status.target === "insights" ? "health.title"
                     : status.target.startsWith("gpu:") ? "gpu" : status.target)
@@ -258,7 +294,7 @@ FocusScope {
                 wrapMode: Text.Wrap
                 maximumLineCount: 3
                 font.bold: !!status.issue
-                opacity: status.issue ? 1 : .9
+                color: status.issue ? C.Color.menu.text : Tone.secondary(C.Color.menu.text, status.surface, .9)
             }
         }
         GridLayout {
@@ -290,6 +326,7 @@ FocusScope {
                 text: desk.strings.t("period")
             }
             Ui.ButtonGroup {
+                objectName: "graph-range"
                 Layout.alignment: Qt.AlignRight
                 fontFamily: C.Style.font.menuFamily
                 options: !desk.tuning ? [] : [30, 60, 300].map(s => ({value:s, label:Units.pretty(s, "s")}))
@@ -422,8 +459,7 @@ FocusScope {
                 sourceComponent: Insights {
                     session: engine
                     onInspect: key => desk.inspect(key)
-                    onInspectJobs: (field, scope, name) => desk.showBy(field, scope, name)
-                    onInspectProcess: (field, key) => desk.showBy(field, "", "", key)
+                    onInspectJobs: (field, scope, name, key, origin) => desk.showBy(field, scope, name, key, origin)
                 }
             }
             Loader {
@@ -440,7 +476,8 @@ FocusScope {
             id: actions
             Layout.fillWidth: true
             implicitHeight: C.Style.space(42) + (notice.visible ? notice.implicitHeight + desk.gap : 0)
-            color: Qt.alpha(C.Color.menu.text, .04)
+            color: Tone.selection(C.Color.menu.text, C.Color.menu.background, Qt.alpha(C.Color.menu.text, .04))
+            readonly property color surface: Qt.tint(C.Color.menu.background, color)
             Rectangle {
                 width: parent.width
                 height: C.Style.spacing.hairline
@@ -471,19 +508,36 @@ FocusScope {
                     displaySize: Math.max(16, C.Style.space(16))
                     Layout.preferredWidth: displaySize
                     Layout.preferredHeight: displaySize
-                    Layout.rightMargin: C.Style.space(4)
+                    Layout.rightMargin: desk.tight ? 0 : C.Style.space(4)
                 }
                 Ink {
-                    text: engine.failed || !engine.meters.length ? ""
-                        : engine.paused && engine.points.length ? desk.strings.t("lastRead").arg(
-                            Qt.formatTime(new Date(engine.points[engine.points.length - 1].time), "hh:mm:ss"))
-                        : engine.trendSpan ? desk.strings.t("trends.title") + " · " + desk.strings.t("trends." + engine.trendSpan)
-                        : desk.small && desk.uptime ? desk.uptime
-                        : desk.strings.t("every").arg(Units.pretty(engine.intervalMs / 1000, "s"))
-                          + (desk.uptime && desk.width >= C.Style.space(845) ? "    " + desk.uptime : "")
+                    id: footer
+                    function statusText(compact) {
+                        if (engine.failed || !engine.meters.length) return ""
+                        if (engine.paused && engine.points.length) {
+                            const time = Qt.formatTime(new Date(engine.points[engine.points.length - 1].time), "hh:mm:ss")
+                            return compact ? time : desk.strings.t("lastRead").arg(time)
+                        }
+                        if (engine.trendSpan) {
+                            const range = desk.strings.t("trends." + engine.trendSpan)
+                            return compact ? range : desk.strings.t("trends.title") + " · " + range
+                        }
+                        if (desk.small && desk.uptime)
+                            return compact ? desk.strings.t("uptimeShort").arg(Units.pretty(engine.uptime, "s")) : desk.uptime
+                        const interval = desk.strings.t("every").arg(Units.pretty(engine.intervalMs / 1000, "s"))
+                        return !compact && desk.uptime && desk.width >= C.Style.space(845)
+                            ? interval + "    " + desk.uptime : interval
+                    }
+                    readonly property string full: statusText(false)
+                    TextMetrics { id: measured; font: footer.font; text: footer.full }
+                    text: measured.advanceWidth + desk.gap <= width ? full : statusText(true)
+                    Accessible.name: full
                     Layout.fillWidth: true
+                    Layout.preferredWidth: 1
                     font.pixelSize: C.Style.font.bodySmall
-                    opacity: engine.paused ? 1 : .8
+                    fontSizeMode: Text.HorizontalFit
+                    minimumPixelSize: C.Style.font.caption
+                    color: engine.paused ? C.Color.menu.text : Tone.secondary(C.Color.menu.text, actions.surface)
                 }
                 Repeater {
                     model: ["overview", "tasks", "insights"]
@@ -491,11 +545,13 @@ FocusScope {
                         required property string modelData
                         required property int index
                         objectName: "nav-" + modelData
+                        surface: actions.surface
                         enabled: !engine.failed
                         text: desk.strings.t(modelData)
                         current: (desk.page === "detail" ? "overview" : desk.page) === modelData
                         number: index + 1
-                        showKeys: desk.width >= C.Style.space(702)
+                        horizontalPadding: C.Style.space(desk.tight ? 3 : 8)
+                        showKeys: desk.width >= Math.max(C.Style.space(702), C.Style.font.bodySmall * 52)
                         onClicked: desk.go(modelData)
                     }
                 }

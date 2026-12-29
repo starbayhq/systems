@@ -77,6 +77,8 @@ def stage_widget(folder):
     for name, module in desktop.MODULES.items():
         (folder / name).symlink_to(module, target_is_directory=True)
     (folder / "plugin").symlink_to(widget.parent, target_is_directory=True)
+    # The live panel frame probe also uses this host.
+    shutil.copyfile(ROOT / "tests/GuiTest.qml", folder / "GuiTest.qml")
     return bundle
 
 

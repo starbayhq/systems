@@ -75,6 +75,11 @@ Item {
     property var meters: []
     readonly property var networkHistory: meters.find(m => m.kind === "network")?.history
     property var tasks: null
+    // A view of a cached page has the timestamp of the scan that supplied
+    // it. Reordering, selecting and pausing must never manufacture samples.
+    property real taskAt: -1
+    property double taskTime: 0
+    property bool resetActivity: true
     property var uptime: null
     property var points: []
     property bool failed: false
@@ -96,6 +101,7 @@ Item {
     // Sorting or scrolling detaches the selection. Retain that choice when
     // the user leaves Tasks and the list is recreated in this session.
     property bool followSelection: true
+    property bool followOnRefresh: false
     property var query: ({search:"", mode:"apps", mine:false, sort:"cpu",
                           asc:false, selected:"", expanded:"", offset:0, limit:50, scope:"", scopeName:""})
 
@@ -115,7 +121,25 @@ Item {
     property bool hasSnapshot: false
     property string sentOp: ""
     property string rateSource: ""
-    property var lastWindows: []
+    property var taskWindows: listing ? Hyprland.toplevels.values : []
+    // New Wayland handles arrive before Hyprland supplies their PID.
+    // Coalesce opens without refreshing the client list on every scan.
+    readonly property bool watchesWindows: ready && !background && !failed
+        && (listing || trackApps || networkAppsEnabled || showGpuApps)
+    Connections {
+        target: Hyprland
+        enabled: model.watchesWindows
+        function onRawEvent(event) {
+            if (event?.name === "openwindow" && !newWindows.running) newWindows.start()
+        }
+    }
+    Timer {
+        id: newWindows
+        interval: 80
+        onTriggered: if (model.watchesWindows) Hyprland.refreshToplevels()
+    }
+    property var lastWindows: null
+    property double nextWindowId: 0
 
     // Keep stale controls disabled until the post-operation snapshot arrives,
     // even when another reading was already in flight.
@@ -141,32 +165,60 @@ Item {
         }
     }
 
-    function windows(includeDetails = true) {
+    function windows(includeDetails = true, toplevels = Hyprland.toplevels.values) {
         const items = []
-        for (const win of Hyprland.toplevels.values) {
+        const pairs = new Set(), captions = new Set(), targets = new Map()
+        let extra = 0, limited = false
+        for (const win of toplevels) {
             const info = win.lastIpcObject
-            if (info?.pid > 0 && win.wayland) {
-                const item = {pid: info.pid, app:String(win.wayland.appId || info.class || "").slice(0,64)}
-                if (includeDetails) {
-                    item.workspace = String(win.workspace?.name || "").slice(0,24)
-                    item.title = String(win.title || "").slice(0,128)
-                }
-                items.push(item)
+            const handle = win.wayland
+            if (!Number.isInteger(info?.pid) || info.pid <= 0 || info.mapped === false || !handle) continue
+            const fullApp = String(handle.appId || info.class || "")
+            const app = fullApp.slice(0,64)
+            const key = info.pid + ":" + app
+            // Keep room for 96 distinct PID/app pairs even when one app
+            // has dozens of documents. Bound the whole request to 160 hints.
+            const repeated = pairs.has(key)
+            if (repeated && !includeDetails) continue
+            if (!repeated && pairs.size === 96) { limited = true; break }
+            const item = {pid:info.pid, app}
+            if (includeDetails) {
+                item.workspace = String(win.workspace?.name || "").slice(0,24)
+                item.title = String(win.title || "").slice(0,128)
+                // Lengths keep separators in app IDs, workspaces and titles unambiguous.
+                const caption = key.length + ":" + item.workspace.length + ":" + key + item.workspace + item.title
+                if (captions.has(caption)) continue
+                if (repeated && extra === 64) { limited = true; continue }
+                if (repeated) ++extra
+                captions.add(caption)
+                // The helper receives only an opaque ID. Compositor objects
+                // and addresses stay local, paired with the displayed rows.
+                const old = lastWindows?.targets?.get(handle)
+                item.windowId = old && old.address === win.address && old.pid === info.pid
+                    ? old.id : ++nextWindowId
+                targets.set(handle, {id:item.windowId, address:win.address, pid:info.pid, app:fullApp})
             }
-            if (items.length === 96) break
+            pairs.add(key)
+            items.push(item)
         }
-        return items
+        return {items, limited, targets}
     }
-    function visit(pid) {
-        if (!pid || !listing || paused || pausePending) return
-        for (const win of Hyprland.toplevels.values) {
-            if (win.lastIpcObject?.pid === pid && win.wayland) {
-                win.wayland.activate()
+    function visit(pid, windowId) {
+        if (!pid || !listing || !ready || failed || paused || pausePending || revision !== sentRevision) return
+        for (const win of taskWindows) {
+            const handle = win.wayland
+            if (!handle || typeof handle.activate !== "function") continue
+            const target = tasks?.windowTargets?.get(handle)
+            const info = win.lastIpcObject
+            if (target && target.id === windowId && target.pid === pid && info?.pid === pid
+                    && info.mapped !== false && target.address === win.address
+                    && target.app === String(handle.appId || info.class || "")) {
+                handle.activate()
                 dismiss()
                 return
             }
         }
-        announce("missing")
+        announce("work.windowGone")
     }
     function announce(key) {
         // Keep the outgoing panel frozen. Only a recording error belongs
@@ -192,8 +244,16 @@ Item {
     function change(patch) {
         const before = query.search
         const sourceChanged = patch.mode && (patch.mode === "startup") !== (query.mode === "startup")
-        if ("selected" in patch && patch.selected !== query.selected) patch.pss = ""
-        query = Object.assign({}, query, patch)
+        if ("selected" in patch && patch.selected !== query.selected) {
+            patch.pss = ""
+            resetActivity = true
+        }
+        if (("mine" in patch && patch.mine !== query.mine) || ("scope" in patch && patch.scope !== query.scope))
+            resetActivity = true
+        // A service, relation or chart link opens a specific process.
+        // Let the helper return its page directly on this request only.
+        const locate = patch.mode === "processes" && !!patch.selected
+        query = Object.assign({}, query, patch, {locate, lastPage:patch.lastPage === true})
         revision++
         if (listing) {
             if (sourceChanged && !paused) {
@@ -206,8 +266,10 @@ Item {
             const filtering = "search" in patch && !patch.mode && !patch.selected
             // Start a new page or ordering now, but still coalesce arrow-key
             // selection changes. Clearing or pasting also skips the delay.
-            if (filtering && (!patch.search || patch.search.length > before.length + 1)) return flushQuery()
-            if (!filtering && ("sort" in patch || "offset" in patch || "expanded" in patch)) return flushQuery()
+            if (filtering && (query.mode === "startup" || !patch.search || patch.search.length > before.length + 1))
+                return flushQuery()
+            if (!filtering && ("sort" in patch || "serviceSort" in patch || "offset" in patch || "expanded" in patch))
+                return flushQuery()
             edit.interval = filtering ? filterDelay(!before) : 0
             edit.restart()
         }
@@ -223,6 +285,65 @@ Item {
         // the cached sample first, then queue the scan behind that one view.
         if (listing && hasSnapshot && !waiting && edit.running && edit.interval > 0) flushQuery()
         dispatch("tick")
+    }
+    function taskActivity(detail) {
+        const old = tasks?.detail
+        const same = !resetActivity && old && old.key === detail.key && old.uid === detail.uid
+            && (detail.group || old.name === detail.name)
+        const samples = same ? (tasks.activity || []) : []
+        const last = samples[samples.length - 1]
+        if (last?.at === taskAt) return samples
+        // Keep only numbers for one selection. A subtotal can be inspected
+        // but can't set a peak or join a line between complete readings.
+        const values = {cpu:detail.cpu, memory:detail.memory, io:detail.io,
+            read:detail.ioPartial ? null : detail.read, write:detail.ioPartial ? null : detail.write}
+        const point = {at:taskAt, time:taskTime, values}
+        if (detail.cpuPartial || detail.memoryPartial || detail.ioPartial) {
+            const partial = {members:detail.members}
+            for (const field of ["cpu", "memory", "io"]) {
+                if (!detail[field + "Partial"]) continue
+                partial[field] = values[field]
+                partial[field + "Measured"] = detail[field + "Measured"]
+                values[field] = null
+            }
+            point.partial = partial
+        }
+        if (!last || last.at > taskAt) return [point]
+        let first = Math.max(0, samples.length - 600)
+        while (first < samples.length && samples[first].at < taskAt - 300) ++first
+        const next = samples.slice(first)
+        next.push(point)
+        return next
+    }
+    function publishTasks(jobs, at, restarted) {
+        hasSnapshot = true
+        // Even a superseded poll supplies the next cached view.
+        if (Number.isFinite(at)) {
+            taskAt = at
+            taskTime = Date.now()
+        }
+        if (restarted) resetActivity = true
+        if (revision !== sentRevision) return
+        // Scrolling or moving focus during a scan takes precedence
+        // over a redirect. Request the original page from that sample.
+        if (jobs.followed && !followOnRefresh) {
+            ++revision
+            return
+        }
+        // When a page disappears, keep the page actually shown.
+        // Otherwise the next poll can jump back as new tasks start.
+        const offset = jobs.offset
+        if (Number.isInteger(offset) && offset >= 0 && (query.locate || query.lastPage || offset !== query.offset))
+            query = Object.assign({}, query, {offset, locate:false, lastPage:false})
+        if (jobs.detail && jobs.detail.key === query.selected) {
+            jobs.activity = taskActivity(jobs.detail)
+            resetActivity = false
+        }
+        // A new tick replaces lastWindows before its rows are ready.
+        // Resolve Enter and pointer actions against the accepted reply.
+        jobs.windowTargets = lastWindows?.targets
+        jobs.windowsLimited = !!jobs.windowsLimited || !!lastWindows?.limited
+        tasks = jobs
     }
     function endTask(key, force) {
         if (waiting || paused || pausePending || !listing || !key || revision !== sentRevision || query.selected !== key
@@ -285,8 +406,36 @@ Item {
         if (!waiting && historyChange?.ticket === 0) applyHistoryChange()
         if (!waiting && trendChange?.ticket === 0) applyTrendChange()
     }
+    function updateDevices(next, at) {
+        // A slot can be empty for a while, or acquire another card between
+        // scans. Keep other resources' samples and pins intact in either case.
+        let reset = detailKey.startsWith("gpu:")
+        let boundary = false
+        for (const item of next) {
+            if (item.kind !== "gpu" && item.kind !== "battery") continue
+            const previous = meters.find(m => m.key === item.key)
+            const replaced = previous?.chip && item.chip && previous.chip !== item.chip
+            if (previous && !replaced) {
+                item.liveSince = previous.liveSince ?? at
+                if (previous.chip && !item.chip) item.chip = previous.chip
+                if (item.key === detailKey) reset = false
+                if (Number.isFinite(previous.value) && !Number.isFinite(item.value)) boundary = true
+            } else {
+                item.liveSince = at
+                boundary = true
+            }
+        }
+        if (reset) {
+            gpuTechnical = false
+            showGpuApps = false
+            gpuReport = null
+            trendSpan = 0
+        }
+        return boundary
+    }
     function record(packet, afterGap = false) {
         afterGap = afterGap || packet.afterGap === true
+        const deviceBoundary = updateDevices(packet.meters, packet.at)
         health = packet.health || null
         uptime = packet.uptime
         const resource = packet.trends
@@ -312,17 +461,22 @@ Item {
         if (packet.insights && inspecting) {
             // Publish the inventory, uptime and readings together so About
             // can format the hardware table once for the complete sample.
-            insights = Object.assign({meters, uptime, afterGap}, packet.insights)
+            insights = Object.assign({meters, uptime, afterGap, at:packet.at}, packet.insights)
             if (insights.constraints.length || incidents.length) {
                 const active = insights.constraints.map(c => Object.assign({}, c, {at:packet.at, time}))
-                incidents = active.concat(incidents.filter(old => old.at >= start && !active.some(
-                    c => c.path === old.path && c.resource === old.resource && c.reason === old.reason))).slice(0,12)
+                const recent = active.concat(incidents.filter(old => old.at >= start && !active.some(
+                    c => c.path === old.path && c.resource === old.resource && c.reason === old.reason)))
+                // A kill can explain a vanished task. Keep the most recent
+                // one visible even when ordinary waits recur every tick.
+                const kill = recent.findIndex(entry => entry.reason === "oomKill")
+                if (kill > 0) recent.unshift(recent.splice(kill, 1)[0])
+                incidents = recent.slice(0, 12)
             }
         }
         // A fast follow-up request updates the page without duplicating a
         // sample. The first reading back on screen must start its own line.
         const data = points
-        if (!afterGap && data.length && packet.at - data[data.length - 1].at <= 0.25) return
+        if (!afterGap && !deviceBoundary && data.length && packet.at - data[data.length - 1].at <= 0.25) return
         const row = {at:packet.at, time, values:{}, leaders:packet.insights?.leaders}
         if (afterGap) row.afterGap = true
         if (trackApps && canTrack && packet.apps) row.apps = packet.apps
@@ -330,9 +484,19 @@ Item {
             row.values[item.key] = item.value
             // Retain both directions even when a different graph is open.
             // No adapter details or process snapshots enter the chart history.
-            if (item.kind === "disk" || item.kind === "network")
+            if (item.kind === "disk" || item.kind === "network") {
                 for (const [name, value, unit] of item.facts)
                     if (unit === "B/s") row.values[name] = value
+                // A known subtotal belongs in the readout, not the line or
+                // peak. A complete direction can still be plotted as usual.
+                if (item.partialRates?.length) {
+                    if (!row.partialRates) row.partialRates = {}
+                    for (const field of item.partialRates) {
+                        row.partialRates[field] = row.values[field]
+                        row.values[field] = null
+                    }
+                }
+            }
         }
         // Timestamps are monotonic. Drop only the expired prefix and notify
         // bound charts once with the completed array.
@@ -375,19 +539,25 @@ Item {
             const usesWindows = !["services", "startup"].includes(query.mode)
             // Keep local hints for returning from Services while frozen.
             // Neither auxiliary view receives any window data.
-            if (op !== "view") lastWindows = query.mode === "startup" ? [] : windows()
-            payload.query = Object.assign({}, query, {windows:usesWindows ? lastWindows : [], frozen:paused})
+            if (op !== "view") lastWindows = query.mode === "startup" ? null : windows(true, taskWindows)
+            payload.query = Object.assign({}, query, {windows:usesWindows ? lastWindows?.items || [] : [], frozen:paused})
+            if (op === "tick" && followOnRefresh && !query.locate) payload.query.follow = true
+            if (query.mode === "startup" && query.search) {
+                const term = query.search.trim().toLowerCase()
+                payload.query.startupSources = ["xdg", "systemd", "omarchy"].filter(
+                    id => strings.t("sources." + id).toLowerCase().includes(term))
+            }
         } else if (networkAppsEnabled && detailKey === "network" && !inspecting) {
             payload.networkApps = true
             payload.networkCycle = networkCycle
-            payload.windows = windows(false)
+            payload.windows = windows(false).items
             networkTicket = payload.seq
         } else if (trackApps && canTrack) {
             payload.trackApps = true
-            payload.windows = windows(false)
+            payload.windows = windows(false).items
         } else if (showGpuApps && detailKey.startsWith("gpu:")) {
             payload.gpuApps = true
-            payload.windows = windows(false)
+            payload.windows = windows(false).items
         }
         sentRevision = revision
         sendRequest(payload)
@@ -428,8 +598,9 @@ Item {
         const changed = next !== rateSource
         rateSource = next
         if (initial) return page === "overview" ? 350 : 550
+        const rows = jobs?.services?.rows ?? jobs?.rows
         if (changed && (packet.apps || packet.networkApps?.warming
-                || (jobs?.rows?.length && !jobs.rows.some(row => row.cpu != null)))) return 550
+                || (rows?.length && !rows.some(row => row.cpu != null)))) return 550
         return intervalMs
     }
     function receive(line) {
@@ -476,17 +647,8 @@ Item {
             const restarted = sentOp === "restart" || packet.afterGap === true
             if (poll && !paused && !fresh) record(packet, restarted && resumePending)
             if (refreshingDrive && refreshTicket === packet.seq) refreshingDrive = null
-            if (packet.jobs && listing && !fresh) {
-                hasSnapshot = true
-                if (revision === sentRevision) {
-                    // When a page disappears, keep the page actually shown.
-                    // Otherwise the next poll can jump back as new tasks start.
-                    const offset = packet.jobs.offset
-                    if (Number.isInteger(offset) && offset >= 0 && offset !== query.offset)
-                        query = Object.assign({}, query, {offset})
-                    tasks = packet.jobs
-                }
-            }
+            if (packet.jobs && listing && !fresh)
+                publishTasks(packet.jobs, poll ? packet.at : undefined, restarted)
             if (resumePending && !fresh && (!listing || (packet.jobs && revision === sentRevision)))
                 resumePending = false
             advanceSettings(packet.seq)
@@ -569,7 +731,7 @@ Item {
         hasSnapshot = false
         tasks = null
         insights = null
-        lastWindows = []
+        lastWindows = null
         if (listing) Hyprland.refreshToplevels()
         if (paused) paused = false
         else dispatch("tick")
@@ -596,7 +758,7 @@ Item {
             deadline.restart()
             wake()
         } else if (ready) {
-            if (listing) Hyprland.refreshToplevels()
+            if (watchesWindows) Hyprland.refreshToplevels()
             resume()
         }
     }

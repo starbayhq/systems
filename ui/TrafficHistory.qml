@@ -16,6 +16,7 @@ ColumnLayout {
     readonly property var usage: meter?.session
     readonly property var history: meter?.history
     readonly property color accent: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
+    readonly property color secondary: Tone.secondary(C.Color.menu.text, C.Color.menu.background)
     readonly property bool compact: width < C.Style.space(556)
     property string period: "totals"
     // Keep an anchor row in view as a tile moves between sizes. In a large
@@ -104,10 +105,11 @@ ColumnLayout {
 
     component Header: Ink {
         Layout.fillWidth: true
+        Layout.minimumWidth: Math.ceil(implicitWidth)
         Layout.preferredWidth: C.Style.space(104)
         horizontalAlignment: Text.AlignRight
         font.pixelSize: C.Style.font.bodySmall
-        opacity: 0.8
+        color: traffic.secondary
     }
 
     Ink {
@@ -224,7 +226,7 @@ ColumnLayout {
             font.pixelSize: C.Style.font.bodySmall
             wrapMode: Text.WordWrap
             maximumLineCount: 6
-            opacity: 0.82
+            color: traffic.secondary
             text: {
                 if (!traffic.visible) return ""
                 if (traffic.history === undefined) return traffic.words.t("traffic.loading")
@@ -293,7 +295,7 @@ ColumnLayout {
             wrapMode: Text.WordWrap
             maximumLineCount: 4
             font.pixelSize: C.Style.font.bodySmall
-            opacity: .82
+            color: traffic.secondary
             text: traffic.words.t(traffic.meter?.historyReadOnly ? "traffic.readOnly" : "traffic.saving")
         }
     }

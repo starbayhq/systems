@@ -62,6 +62,7 @@ Item {
     }
     function checkProcesses() {
         const detail = {key:"101:22", name:"Example", pid:101, uid:1000, visible:true, canEnd:true}
+        model.notice = ""
         model.query = {mode:"processes", selected:detail.key}
         model.tasks = {detail}
         model.waiting = true
@@ -71,7 +72,7 @@ Item {
         inspector.cancel()
         model.waiting = false
         model.replyProcessed("")
-        if (model.ended.length) return false
+        if (model.ended.length || model.notice) return false
         for (const waking of [false, true]) {
             model.dispatch("tick")
             inspector.ask(false)
@@ -97,7 +98,7 @@ Item {
         model.waiting = false
         model.tasks = {detail:Object.assign({}, detail, {key:"101:23"})}
         model.replyProcessed("")
-        if (inspector.pending || model.ended.length) return false
+        if (inspector.pending || model.ended.length || model.notice !== "work.stopCancelled") return false
 
         // A same-revision refresh can invalidate a queued End even without
         // PID reuse. A collapsed child has no destination page.
@@ -109,6 +110,7 @@ Item {
             {detail:Object.assign({}, detail, {canEnd:false})}
         ]) {
             const child = !!next.detail?.child
+            model.notice = ""
             const current = {detail:Object.assign({}, detail, {child})}
             model.query = {mode:child ? "apps" : "processes", selected:detail.key}
             model.tasks = current
@@ -120,12 +122,41 @@ Item {
             model.tasks = next
             model.replyProcessed("")
             if (inspector.pending || inspector.queued || inspector.actionable || inspector.stopRequest
-                    || model.ended.length) return false
+                    || model.ended.length || model.notice !== "work.stopCancelled") return false
             // Returning to the old page must not revive the confirmation.
             model.tasks = current
             inspector.confirm()
             if (model.ended.length) return false
         }
+        // A scan that would redirect a user who has stopped following a
+        // task is discarded before the corrected page is available.
+        model.notice = ""
+        model.tasks = {detail}
+        model.dispatch("tick")
+        inspector.ask(false)
+        inspector.confirm()
+        if (!inspector.queued) return false
+        ++model.revision
+        model.waiting = false
+        model.replyProcessed("")
+        if (inspector.pending || inspector.queued || model.ended.length || model.notice !== "work.stopCancelled")
+            return false
+
+        // A process can still be visible with a different name or owner.
+        // Never carry the old confirmation over to those new details.
+        for (const change of [{name:"Updated"}, {uid:1001}]) {
+            model.notice = ""
+            model.tasks = {detail}
+            inspector.ask(false)
+            model.dispatch("tick")
+            inspector.confirm()
+            model.waiting = false
+            model.tasks = {detail:Object.assign({}, detail, change)}
+            model.replyProcessed("")
+            if (inspector.pending || inspector.queued || model.ended.length
+                    || model.notice !== "work.stopCancelled") return false
+        }
+        model.notice = ""
         model.query = {mode:"processes", selected:detail.key}
         model.tasks = {detail}
         inspector.ask(false)
@@ -168,10 +199,16 @@ Item {
         if (inspector.pending || inspector.canForce || model.ended.length !== 2) return false
         if (!requestStop()) return false
         inspector.ask(true)
+        model.dispatch("tick")
+        inspector.confirm()
+        if (!inspector.queued) return false
+        model.waiting = false
         model.tasks = {detail:Object.assign({}, detail, {key:"101:23"})}
+        model.replyProcessed("")
         inspector.confirm()
         model.tasks = {detail}
-        if (inspector.pending || inspector.canForce || model.ended.length !== 3) return false
+        if (inspector.pending || inspector.canForce || model.ended.length !== 3
+                || model.notice !== "work.stopCancelled") return false
         if (!requestStop()) return false
         inspector.ask(true)
         inspector.confirm()

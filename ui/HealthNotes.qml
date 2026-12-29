@@ -45,6 +45,7 @@ ColumnLayout {
             id: item
             required property int index
             readonly property var issue: notes.issues[index]
+            readonly property string reportKey: issue ? JSON.stringify([target, issue.reason, issue.name]) : ""
             objectName: "health-" + (issue?.reason || "")
             Layout.fillWidth: true
             Layout.minimumWidth: 0
@@ -70,7 +71,7 @@ ColumnLayout {
                     id: title
                     text: item.issue && item.issue === notes.summaryIssue
                         ? notes.words.t("health.next") : Health.headline(item.issue, notes.words)
-                    color: notes.warning
+                    color: Tone.accent(C.Color.menu.text, item.surface, C.Color.warning)
                     font.bold: true
                 }
                 Line {
@@ -81,13 +82,13 @@ ColumnLayout {
                     id: proof
                     text: notes.expanded ? Health.evidence(item.issue, notes.words) : ""
                     font.pixelSize: C.Style.font.bodySmall
-                    opacity: .84
+                    color: item.secondary
                 }
                 Line {
                     id: task
                     text: Health.context(item.issue, notes.words)
                     font.pixelSize: C.Style.font.bodySmall
-                    opacity: .84
+                    color: item.secondary
                 }
             }
         }
@@ -96,7 +97,7 @@ ColumnLayout {
         visible: notes.all && notes.expanded && !!text
         text: (notes.health?.missing || []).length
             ? notes.words.t("health.missing").arg(notes.health.missing.map(key => notes.words.t(key)).join(", ")) : ""
-        opacity: .84
+        color: Tone.secondary(C.Color.menu.text, C.Color.menu.background, .84)
         font.pixelSize: C.Style.font.bodySmall
     }
 }

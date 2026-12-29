@@ -2,7 +2,6 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
 import Quickshell
-import Quickshell.Hyprland
 import qs.Commons as C
 
 ColumnLayout {
@@ -12,13 +11,14 @@ ColumnLayout {
     required property bool resultsReady
     signal returnToList()
     signal revealButton(Item button)
-    property var toplevels: Hyprland.toplevels.values
+    property var toplevels: session.taskWindows ?? []
     readonly property var strings: session.strings
     readonly property var targets: windowsFor(detail)
     readonly property bool available: targets.length > 0
     property var request: null
     readonly property bool pending: request !== null
     readonly property int count: request?.windows.length ?? 0
+    readonly property string summary: question.text + " " + warning.text
     property int ticket: 0
     property bool queued: false
     readonly property bool checking: queued || ticket !== 0
@@ -148,6 +148,7 @@ ColumnLayout {
     }
 
     Ink {
+        id: question
         Layout.fillWidth: true
         font.bold: true
         wrapMode: Text.Wrap
@@ -156,6 +157,7 @@ ColumnLayout {
             .arg(prompt.request.name).arg(C.I18n.formatNumber(prompt.count)) : ""
     }
     Ink {
+        id: warning
         Layout.fillWidth: true
         text: prompt.strings.t("work.closeHint")
         maximumLineCount: 4
@@ -168,12 +170,14 @@ ColumnLayout {
             id: cancelButton
             text: prompt.strings.t("work.cancel")
             keyText: "Esc"
+            Accessible.description: keyText + ". " + prompt.summary
             onActiveFocusChanged: if (activeFocus) prompt.revealButton(cancelButton)
             onClicked: prompt.cancel()
         }
         Press {
             id: closeButton
             destructive: true
+            Accessible.description: prompt.summary
             text: prompt.checking ? prompt.strings.t("work.checkingWindows")
                 : prompt.pending ? prompt.strings.tn("work.closeCount", prompt.count)
                     .arg(C.I18n.formatNumber(prompt.count)) : ""

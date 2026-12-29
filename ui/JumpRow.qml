@@ -9,14 +9,20 @@ Rectangle {
     required property string description
     property color stripe: "transparent"
     property bool actionable: target !== ""
+    readonly property color surface: Qt.tint(C.Color.menu.background, color)
+    readonly property color secondary: Tone.secondary(C.Color.menu.text, surface, .82)
+    readonly property color highlight: Tone.accent(C.Color.menu.text, surface, C.Color.accent)
     readonly property int inset: C.Style.space(10)
     readonly property int endInset: inset + (actionable ? C.Style.space(20) : 0)
     signal follow(string key)
 
     activeFocusOnTab: activeFocus || actionable
-    color: actionable && (hit.containsMouse || activeFocus) ? Qt.alpha(Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent), .1) : stripe
+    color: {
+        const fill = actionable && (hit.containsMouse || activeFocus) ? Qt.alpha(C.Color.accent, .1) : stripe
+        return fill.a ? Tone.selection(C.Color.menu.text, C.Color.menu.background, fill) : fill
+    }
     border.width: actionable && activeFocus ? 1 : 0
-    border.color: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
+    border.color: highlight
     Accessible.role: actionable ? Accessible.Button : Accessible.StaticText
     Accessible.name: description
     Accessible.onPressAction: activate()
@@ -34,7 +40,7 @@ Rectangle {
         anchors.right: parent.right
         anchors.rightMargin: row.inset
         anchors.verticalCenter: parent.verticalCenter
-        color: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
+        color: row.highlight
         text: C.I18n.rightToLeft ? "‹" : "›"
         font.pixelSize: C.Style.font.subtitle
         Accessible.ignored: true

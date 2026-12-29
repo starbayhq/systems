@@ -22,6 +22,7 @@ ListView {
     readonly property int rowSize: Math.min(preferredRowSize,
         Math.max(minimumRowSize, Math.floor(height / Math.max(1, count))))
     readonly property int valueWidth: Math.max(C.Style.space(136), C.Style.font.bodySmall * 11)
+    readonly property bool tight: width < C.Style.font.bodySmall * 23
     // Keep the cursor and list position while another page is open, without
     // formatting readings for rows the user cannot see.
     readonly property var shownMeters: visible ? session.meters : []
@@ -29,8 +30,9 @@ ListView {
     readonly property color accent: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
     readonly property color selection: Tone.selection(C.Color.menu.text, C.Color.menu.background, C.Color.menu.selectedBackground)
     readonly property color selectedInk: Tone.accent(C.Color.menu.text, Qt.tint(C.Color.menu.background, selection), C.Color.menu.selectedText)
-    readonly property color secondary: Tone.accent(C.Color.menu.text, C.Color.menu.background,
-        Qt.tint(C.Color.menu.background, Qt.alpha(C.Color.menu.text, .8)))
+    readonly property color secondary: Tone.secondary(C.Color.menu.text, C.Color.menu.background)
+    readonly property color hoverFill: Tone.selection(C.Color.menu.text, C.Color.menu.background,
+        Qt.alpha(C.Color.menu.text, .04))
     implicitHeight: Math.max(3, count) * preferredRowSize
     clip: true
     property var rowKeys: []
@@ -62,13 +64,29 @@ ListView {
         if (picked) currentIndex = rowKeys.indexOf(picked)
     }
     onPickedChanged: alignSelection()
+    function revealCursor() {
+        if (activeFocus && visible && currentIndex >= 0)
+            positionViewAtIndex(currentIndex, rowSize > height ? ListView.Beginning : ListView.Contain)
+    }
+    onActiveFocusChanged: if (activeFocus) Qt.callLater(revealCursor)
+    onHeightChanged: if (activeFocus) Qt.callLater(revealCursor)
+    onRowSizeChanged: if (activeFocus) Qt.callLater(revealCursor)
     function choose() {
         const key = rowKeys[currentIndex]
-        if (key && session.meters[currentIndex]?.key === key) inspect(key)
+        if (!key || session.meters[currentIndex]?.key !== key) return
+        // Wheel and scrollbar movement leave the keyboard cursor in place.
+        // A clipped row may show only its subtitle. Reveal as much of the
+        // row as fits before opening it, starting with the resource name.
+        if (!currentItem || currentItem.y < contentY - .5
+                || currentItem.y + Math.min(currentItem.height, height) > contentY + height + .5) {
+            revealCursor()
+            return
+        }
+        inspect(key)
     }
-    Keys.onReturnPressed: choose()
-    Keys.onEnterPressed: choose()
-    Keys.onSpacePressed: choose()
+    Keys.onReturnPressed: event => { if (!event.isAutoRepeat) choose() }
+    Keys.onEnterPressed: event => { if (!event.isAutoRepeat) choose() }
+    Keys.onSpacePressed: event => { if (!event.isAutoRepeat) choose() }
     delegate: Rectangle {
         id: row
         required property int index
@@ -87,11 +105,19 @@ ListView {
         width: rail.width
         height: rail.rowSize
         radius: C.Style.cornerRadius
-        color: chosen ? rail.selection : Qt.alpha(C.Color.menu.text, hit.containsMouse || keyed ? .04 : 0)
+        color: chosen ? rail.selection : hit.containsMouse || keyed ? rail.hoverFill : "transparent"
         border.width: keyed ? 1 : 0
         border.color: chosen ? rail.selectedInk : rail.accent
         Accessible.role: Accessible.Button
-        Accessible.name: label + " " + subtitle + " " + value.text + " " + context
+        Accessible.name: {
+            const words = rail.session.strings
+            const speed = kind === "network" || kind === "disk"
+            const note = speed ? Overview.subtitle(datum, words, true) : subtitle
+            const reading = kind === "disk" ? Overview.value(datum, words, rail.session.points.length < 2, true)
+                : kind === "network" && Number.isFinite(datum?.value)
+                    ? Overview.speed(datum, datum.key, null, words) : value.text
+            return [label, note, reading, context].filter(Boolean).join(" ")
+        }
         Accessible.selectable: true
         Accessible.selected: chosen
         Accessible.onPressAction: if (datum?.key) rail.inspect(datum.key)
@@ -113,7 +139,9 @@ ListView {
             rowSpacing: C.Style.space(rail.rowSize < rail.preferredRowSize ? 2 : 4)
             Ink {
                 Layout.fillWidth: true
-                text: row.label
+                text: rail.tight && row.kind === "gpu"
+                    ? Overview.label(row.datum, rail.shownMeters, rail.session.strings, true)
+                    : row.label
                 font.bold: true
             }
             History {
@@ -125,6 +153,7 @@ ListView {
                 miniature: true
                 tint: row.chosen ? rail.selectedInk : rail.accent
                 span: rail.session.span
+                since: row.datum?.liveSince ?? 0
                 samples: displayed ? rail.session.points : []
                 channel: row.datum?.key || ""
             }
@@ -134,7 +163,7 @@ ListView {
                 Layout.minimumWidth: readings.showGraph ? rail.valueWidth : 0
                 horizontalAlignment: Text.AlignRight
                 text: !row.datum ? "" : row.kind === "network" ? Number.isFinite(row.datum.value)
-                    ? Units.friendly(row.datum.value, "B/s")
+                    ? Overview.speed(row.datum, row.datum.key)
                     : rail.session.strings.t(rail.session.points.length < 2 ? "measure" : "noReading")
                     : Overview.value(row.datum, rail.session.strings, rail.session.points.length < 2)
                 font.pixelSize: C.Style.font.subtitle
@@ -146,13 +175,15 @@ ListView {
                 Layout.columnSpan: row.context || readings.showGraph ? 1 : 2
                 font.pixelSize: C.Style.font.bodySmall
                 color: row.secondary
-                // Preserve the amount of free space after a long volume name.
-                elide: row.kind === "disk" ? Text.ElideLeft : Text.ElideRight
+                // Keep the free space or GPU model number at the end.
+                elide: row.kind === "disk" || row.kind === "gpu" ? Text.ElideLeft : Text.ElideRight
                 text: row.subtitle
             }
             Ink {
                 Layout.alignment: Qt.AlignRight
-                text: row.context
+                text: rail.tight && row.kind === "network" && row.context
+                    ? rail.session.strings.t("downloadCompact").arg(Units.friendly(row.datum.session.download, "B"))
+                    : row.context
                 visible: !!text
                 font.pixelSize: C.Style.font.bodySmall
                 color: row.secondary

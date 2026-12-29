@@ -40,11 +40,15 @@ Open **Details** for a drive’s last available health report. In this example t
 
 Press **Ctrl+2** for **Tasks**. Expand an app to see its individual processes. In this example Video Editor has a renderer and an audio process. Their processor readings are already included in the app total. Choose **Processes** and select a process to see what started it and what it launched.
 
+Leave the renderer selected while you export a video. After a few readings, select its **CPU** peak to see how much memory it used and how fast it was reading and writing at that moment.
+
 ![Video Editor expanded with two indented child processes under a single app total](screenshots/apps.png)
 
 ## What’s running in the background?
 
-Choose **Services**. Find a service by name or by its systemd unit. Select a row to inspect its busiest process. Use **Only my tasks** to restrict the list to your account.
+Choose **Services**. Find a service by name or by its systemd unit. Use **Only my tasks** to restrict the list to your account.
+
+To investigate a memory spike, press **Ctrl+P** to pause, choose **Memory** and open a service with a high reading. Systems takes you to the process using the most memory in that service at the time you paused. Press **Esc** to return to your search. Try **Disk activity** to find the process doing the most reading and writing. Press **Ctrl+P** again to resume.
 
 ![Services ranked by processor use with process counts, memory and disk activity](screenshots/services.png)
 

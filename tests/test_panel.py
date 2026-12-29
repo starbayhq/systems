@@ -35,7 +35,7 @@ class PanelTests(unittest.TestCase):
         result = self.panel.reply({"seq": 3, "op": "view", "query": {"search": "x"}})
         self.assertNotIn("meters", result)
         self.assertEqual(self.devices.read.call_count, 2)
-        self.collector.assert_called_once_with()
+        self.collector.assert_called_once_with(host_ticks=self.devices.host_ticks)
         self.work.poll.assert_called_once()
         self.work.view.assert_called_once_with({"search": "x"})
         self.panel.reply({"seq": 4})
@@ -363,7 +363,7 @@ print(" ".join(sorted(sys.modules)))
         excluded = {"engine.instruments", "engine.workloads", "engine.health", "engine.profile", "sqlite3"}
         self.assertEqual(excluded.intersection(result.stdout.split()), set())
 
-    def test_checkpoint_leaves_tasks_and_live_rates_untouched(self):
+    def test_checkpoint_keeps_readings_but_retires_actions_until_a_fresh_sample(self):
         self.work.poll.return_value = {"detail": dict(key="11:22", visible=True, canEnd=True)}
         self.panel.reply(dict(seq=1, query={"selected": "11:22"}))
         self.private_network()
@@ -389,8 +389,17 @@ print(" ".join(sorted(sys.modules)))
         self.work.release_readers.assert_called_once()
         self.devices.release_handles.assert_called_once()
         self.devices.reset.assert_not_called()
+        self.assertIsNone(self.panel.selected)
+        self.work.view.return_value = self.work.poll.return_value
+        query = dict(selected="11:22")
+        self.assertIn("jobs", self.panel.reply(dict(seq=3, op="view", query=query)))
+        self.work.view.assert_called_once_with(dict(query, frozen=True))
+        self.assertIsNone(self.panel.selected)
+        result = self.panel.reply(dict(seq=4, op="signal", key="11:22", force=False, query=query))
+        self.assertEqual(result["effect"], "denied")
+        self.work.signal.assert_not_called()
+        self.panel.reply(dict(seq=5, op="restart", query=query))
         self.assertEqual(self.panel.selected, "11:22")
-        self.assertIn("jobs", self.panel.reply(dict(seq=3, op="view", query={})))
 
     def test_idle_operations_accept_no_options(self):
         with patch.object(monitor, "Network") as network:
@@ -680,7 +689,7 @@ print(" ".join(sorted(sys.modules)))
         clocks.return_value = (12, 12)
 
         def scan(now, query):
-            if now == 12:
+            if clocks.return_value == (12, 12):
                 clocks.return_value = (13, 3613)
                 self.counters(120)
                 return {"rows": [{"cpu": 90}]}
@@ -900,7 +909,9 @@ print(" ".join(sorted(sys.modules)))
         for detail in ("cpu", "memory", "disk"):
             response = self.panel.reply(dict(seq=3, detail=detail, trackApps=True, windows=windows))
             self.assertEqual(response["apps"], self.work.app_leaders.return_value)
-            self.work.app_leaders.assert_called_with(self.devices.read.call_args.args[0], windows)
+            sampled_at, supplied = self.work.app_leaders.call_args.args
+            self.assertGreaterEqual(sampled_at, self.devices.read.call_args.args[0])
+            self.assertEqual(supplied, windows)
             self.assertNotIn("jobs", response)
         self.assertEqual(self.work.app_leaders.call_count, 3)
         with self.assertRaises(ValueError):

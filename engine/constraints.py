@@ -1,7 +1,6 @@
 """Evidence of recent resource constraints in a bounded set of cgroup v2 jobs."""
 
 from functools import lru_cache
-from itertools import islice
 from math import isfinite
 import os
 from pathlib import Path
@@ -18,35 +17,59 @@ _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _COUNTER = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
-def _tree(paths):
-    """Visit a shared ancestor once, regardless of the number of processes under it."""
-    tree, count = {}, 0
-    for path in islice(paths, 8192):
+def _tree(paths, previous):
+    """Give live groups first claim on the read budget, including shared ancestors."""
+    tree, nodes, final = {}, {}, set()
+    skipped = False
+    for index, path in enumerate(paths):
+        if index == 8192:
+            return tree, True, final
+        if path == "/":
+            continue
         if not isinstance(path, str) or len(path) > 4096 or not path.startswith("/") or not path.isprintable():
+            skipped = True
             continue
         parts = path[1:].split("/")
         if len(parts) > 32 or any(p in ("", ".", "..") or len(p) > 255 for p in parts):
+            skipped = True
             continue
-        branch = tree
+        branch, group = tree, ""
         for part in parts:
+            group += "/" + part
             if part not in branch:
-                if count == _MAX_GROUPS:
-                    return tree
-                count += 1
-                branch[part] = {}
+                if len(nodes) == _MAX_GROUPS:
+                    return tree, True, final
+                branch[part] = nodes[group] = {}
             branch = branch[part]
-    return tree
+
+    # The last process can be killed between scans. Revisit its group at
+    # most once, with spare slots only. _walk recorded children before
+    # parents, so traversing in reverse makes each parent available first.
+    for path, _, _ in reversed(previous):
+        if len(nodes) == _MAX_GROUPS:
+            break
+        if path in nodes:
+            continue
+        parent, _, name = path.rpartition("/")
+        branch = nodes[parent] if parent else tree
+        branch[name] = nodes[path] = {}
+        final.add(path)
+    return tree, skipped, final
 
 
 def _walk(parent, tree, path=""):
     # Directory-relative reads stay in one cgroup incarnation during churn.
     for part, children in tree.items():
+        group = path + "/" + part
         try:
             fd = os.open(part, _DIRECTORY, dir_fd=parent)
+        except (FileNotFoundError, ProcessLookupError):
+            # Jobs can finish between the process scan and the group walk.
+            continue
         except OSError:
+            yield group, None
             continue
         try:
-            group = path + "/" + part
             if children:
                 yield from _walk(fd, children, group)
             yield group, fd
@@ -141,29 +164,48 @@ class Constraints:
             return []
         rows, fresh, inherited = [], {}, {}
         self.observed = 0
-        self.partial = False
         try:
-            for path, fd in _walk(root, _tree(paths)):
+            tree, self.partial, final = _tree(paths, self._previous)
+            for path, fd in _walk(root, tree):
+                if fd is None:
+                    if path not in final:
+                        self.partial = True
+                    continue
                 stat = os.fstat(fd)
                 identity = (path, stat.st_dev, stat.st_ino)
+                prior = self._previous.get(identity)
+                ended = path in final
+                children = inherited.pop(path, {})
+                if ended and (not prior or not elapsed or
+                              b"populated 0" not in (_read(fd, "cgroup.events") or b"").splitlines()):
+                    # Don't read this group's counters. A verified child's
+                    # event still contributes to every ancestor above it.
+                    if children:
+                        parent = inherited.setdefault(path.rpartition("/")[0], {})
+                        for key, count in children.items():
+                            parent[key] = parent.get(key, 0) + count
+                    continue
                 mem = _read(fd, "memory.events.local")
                 local = mem is not None
                 values = _memory_events(mem if local else _read(fd, "memory.events")).copy()
                 count = _THROTTLED.search(_read(fd, "cpu.stat") or b"")
                 values["throttled"] = int(count[1]) if count else None
                 counters = (local, values)
-                fresh[identity] = counters
-                prior = self._previous.get(identity)
-                memory = _pressure(fd, "memory.pressure")
-                cpu = _pressure(fd, "cpu.pressure")
-                disk = _pressure(fd, "io.pressure")
-                if (memory is not None or cpu is not None or disk is not None
-                        or any(v is not None for v in values.values())):
-                    self.observed += 1
+                if ended:
+                    # Only an event delta is new evidence. A lingering PSI
+                    # average describes past work and must not renew a delay.
+                    memory = cpu = disk = None
+                else:
+                    fresh[identity] = counters
+                    memory = _pressure(fd, "memory.pressure")
+                    cpu = _pressure(fd, "cpu.pressure")
+                    disk = _pressure(fd, "io.pressure")
+                    if (memory is not None or cpu is not None or disk is not None
+                            or any(v is not None for v in values.values())):
+                        self.observed += 1
 
                 # Quiet groups still need a fresh baseline and must pass any
                 # descendant events up to ancestors with hierarchical counters.
-                children = inherited.pop(path, {})
                 if (not children and (not elapsed or prior is None or prior == counters)
                         and max(memory or 0, cpu or 0, disk or 0) < _MIN_PRESSURE):
                     continue
@@ -190,16 +232,25 @@ class Constraints:
                 for resource, pressure, keys in (("memory", memory, ("oomKill", "max", "high")),
                                                  ("cpu", cpu, ("throttled",)), ("disk", disk, ())):
                     reason = next((k for k in keys if deltas[k]), "pressure")
-                    if reason == "pressure" and (pressure is None or pressure < _MIN_PRESSURE):
+                    # PSI rolls up the waits of every child. A busy parent
+                    # must not hide two independent stalled branches behind
+                    # one broad task list. Keep explicit parent limits.
+                    branches = children.get(resource, 0)
+                    waiting = pressure is not None and pressure >= _MIN_PRESSURE
+                    if branches or waiting or reason != "pressure":
+                        parent[resource] = parent.get(resource, 0) + max(1, branches)
+                    if reason == "pressure" and (not waiting or branches > 1):
                         continue
                     if limits is None:
                         limits = _limits(fd)
+                        if ended:
+                            limits["empty"] = True
                     rows.append(dict(path=path, name=_label(path), resource=resource, pressure=pressure,
                                      events=deltas, seconds=seconds, reason=reason, **limits))
         finally:
             os.close(root)
         self._previous, self._time = fresh, now
-        self.partial = len(fresh) >= _MAX_GROUPS or self.observed < len(fresh)
+        self.partial = self.partial or self.observed < len(fresh)
 
         # PSI also includes descendants. Prefer one explanation along a shared
         # branch per resource, retaining independently measured local events.

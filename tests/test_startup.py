@@ -188,12 +188,28 @@ class StartupTest(unittest.TestCase):
         app.unlink()
         self.assertEqual(scanner.sample(0), empty)
 
-    def test_sorted_and_bounded(self):
+    def test_search_precedes_display_limit_and_never_rereads_files(self):
         for i in reversed(range(66)):
             self.desktop(f"App {i:02d}")
-        result = self.sample()
-        self.assertTrue(result["partial"])
+        script = self.write(self.user / "hypr/autostart.lua", 'o.launch_on_start("clock --secret PRIVATE")')
+        self.link(self.service("audio"))
+        scanner = Startup(self.env, self.units)
+        result = scanner.sample(0)
         self.assertEqual([e["name"] for e in result["entries"]], [f"App {i:02d}" for i in range(64)])
+        self.assertEqual(result["total"], 68)
+        self.assertFalse(result["partial"])
+        script.unlink()
+        clock = dict(entries=[dict(name="Clock", source="omarchy")], partial=False)
+        self.assertEqual(scanner.view("OMARCHY"), clock)
+        self.assertEqual(scanner.view("clock"), clock)
+        self.assertEqual(scanner.view("localized label", ["omarchy"]), clock)
+        self.assertEqual(scanner.view("service", ["systemd"])["entries"], [dict(name="Audio", source="systemd")])
+        self.assertEqual(scanner.view("xdg")["total"], 66)
+        self.assertEqual(scanner.view("app 65")["entries"], [dict(name="App 65", source="xdg")])
+        self.assertEqual(scanner.view("private"), dict(entries=[], partial=False))
+        self.assertEqual(scanner.view(), result)
+        scanner.sample(61)
+        self.assertFalse(scanner.view("clock")["entries"])
 
 
 if __name__ == "__main__":

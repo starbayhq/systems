@@ -25,8 +25,7 @@ ColumnLayout {
     property bool thermal: false
     property string clearRevision: ""
     readonly property color accent: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
-    readonly property color caption: Tone.accent(C.Color.menu.text, C.Color.menu.background,
-        Qt.tint(C.Color.menu.background, Qt.alpha(C.Color.menu.text, .82)))
+    readonly property color caption: Tone.secondary(C.Color.menu.text, C.Color.menu.background, .82)
     readonly property string unit: thermal ? "°C" : "%"
     readonly property bool narrow: width < C.Style.space(420)
     readonly property bool compact: viewportHeight < C.Style.space(345)
@@ -43,15 +42,20 @@ ColumnLayout {
         return count ? {average:sum / count, peak, count} : null
     }
     property double pinned: -1
+    property bool preview: true
+    readonly property bool plotFocused: plot.activeFocus
     readonly property int selected: pinned < 0 ? -1 : points.findIndex(p => p.at === pinned && p.count > 0)
     readonly property int hovered: cursor.containsMouse && cursor.width > 0
         ? Math.min(points.length - 1, Math.max(0, Math.floor(
             (plot.mirrored ? 1 - cursor.mouseX / cursor.width : cursor.mouseX / cursor.width) * points.length))) : -1
-    readonly property var probe: selected >= 0 ? points[selected] : points[hovered]
+    readonly property var probe: selected >= 0 ? points[selected] : preview ? points[hovered] : null
     readonly property var reading: probe || overall
     spacing: C.Style.space(compact ? 8 : 10)
     onThermalChanged: pinned = -1
-    onHistoryChanged: if (!history || pinned < history.start) pinned = -1
+    onPinnedChanged: if (pinned < 0) preview = false
+    // The same bucket can move to another column on refresh. A clock
+    // correction can also remove buckets at the *end* of the window.
+    onPointsChanged: if (pinned >= 0 && !points.some(p => p.at === pinned && p.count)) pinned = -1
     onSettingsChanged: if (clearRevision && clearRevision !== settings?.revision) clearRevision = ""
     onCanChangeChanged: if (!canChange) clearRevision = ""
     onViewportHeightChanged: if (plot?.activeFocus) Qt.callLater(revealReading)
@@ -74,11 +78,13 @@ ColumnLayout {
         Qt.callLater(revealReading)
     }
     function step(direction) {
-        const i = measured.findIndex(p => p.at === pinned)
-        select(i < 0 ? (direction > 0 ? 0 : measured.length - 1) : i + direction)
+        if (!probe) return select(direction > 0 ? 0 : measured.length - 1)
+        // Start at the visible interval, even when hovering over a gap.
+        const next = measured.findIndex(p => direction > 0 ? p.at > probe.at : p.at >= probe.at)
+        select((next < 0 ? measured.length : next) - (direction < 0 ? 1 : 0))
     }
     function navigate(event) {
-        if (event.modifiers || !measured.length) return false
+        if ((event.modifiers & ~Qt.KeypadModifier) || !measured.length) return false
         const key = C.Util.readingKey(event)
         if (key === Qt.Key_Home) select(0)
         else if (key === Qt.Key_End) select(measured.length - 1)
@@ -162,9 +168,10 @@ ColumnLayout {
                 Accessible.description: period.text + " · " + averages.text + ". " + panel.words.t("trends.explore")
                 Accessible.onIncreaseAction: panel.step(1)
                 Accessible.onDecreaseAction: panel.step(-1)
+                property bool adjustingRange: false
                 onActiveFocusChanged: {
                     if (activeFocus) Qt.callLater(panel.revealReading)
-                    else panel.pinned = -1
+                    else if (!adjustingRange && Window.window?.active) panel.pinned = -1
                 }
                 Keys.onPressed: event => { if (panel.navigate(event)) event.accepted = true }
                 readonly property bool mirrored: C.I18n.rightToLeft
@@ -233,10 +240,17 @@ ColumnLayout {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.CrossCursor
-                    onClicked: {
-                        plot.forceActiveFocus()
+                    property double pressedAt: -1
+                    onEntered: panel.preview = true
+                    onMouseXChanged: panel.preview = true
+                    onPressed: {
                         const p = panel.points[panel.hovered]
-                        panel.pinned = p?.count && panel.pinned !== p.at ? p.at : -1
+                        pressedAt = p?.count ? p.at : -1
+                    }
+                    onClicked: {
+                        if (pressedAt >= 0 && !panel.measured.some(p => p.at === pressedAt)) return
+                        plot.forceActiveFocus()
+                        panel.pinned = panel.pinned === pressedAt ? -1 : pressedAt
                     }
                 }
             }
@@ -271,7 +285,9 @@ ColumnLayout {
         GridLayout {
             id: stats
             Layout.fillWidth: true
-            columns: panel.width < C.Style.space(368) ? 1 : 2
+            // Leave room for a pinned date, an average and a peak even
+            // when the menu font grows independently of the spacing.
+            columns: panel.width < Math.max(C.Style.space(368), C.Style.font.body * 31) ? 1 : 2
             Ink {
                 id: period
                 objectName: "trend-stamp"
@@ -334,7 +350,7 @@ ColumnLayout {
     Copy {
         id: explanation
         font.pixelSize: C.Style.font.bodySmall
-        opacity: .84
+        color: panel.caption
         text: !panel.settings?.available ? "" : panel.clearRevision ? panel.words.t("trends.confirm")
              : panel.words.t("trends.about") + (panel.settings.recording ? " " + panel.words.t("trends.sampling")
                 : panel.settings.revision ? " " + panel.words.t("trends.retain") : "")

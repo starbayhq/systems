@@ -10,7 +10,7 @@ import "plugin/ui/Product.js" as Product
 import "plugin/ui/Tone.js" as Tone
 import "plugin/ui/Units.js" as Units
 
-ShellRoot {
+GuiTest {
     id: test
     property int stage: 0
     property int ticks: 0
@@ -159,14 +159,20 @@ ShellRoot {
             || test.label(desk, "gpu.memory") || !test.label(desk, "VRAM total")) return false
         session.showGpuApps = true
         session.gpuReport = {key:"gpu:a", data:{partial:false, total:12, otherUsers:true, queryFailed:true,
-            rows:[{name:"Example renderer", memory:500000000, activity:23, members:1, partial:false}]}}
+            rows:[{name:"Example renderer", memory:1088 * 1024 ** 2, activity:23, members:1, partial:false}]}}
         if (!test.label(desk, "gpu.peak") || !test.findVisible(desk, item =>
             typeof item.text === "string" && item.text.includes("Example renderer"))) return false
         const report = test.findVisible(desk, item => typeof item.summary === "function" && item.report)
         if (!report || !report.summary().includes(desk.strings.t("gpu.shortened").arg("1").arg("12"))
+            || !test.findVisible(report, item => item.text === "1.1 GiB")
             || !report.summary().includes(desk.strings.t("gpu.otherUsers"))
             || !report.summary().includes(desk.strings.t("gpu.queryFailed"))
             || report.summary().includes(desk.strings.t("gpu.partial"))) return false
+        session.gpuReport = {key:"gpu:a", data:{total:1,
+            rows:[{name:"Partial renderer", memory:1088 * 1024 ** 2, members:2, partial:true}]}}
+        if (!report.summary().includes(desk.strings.t("gpu.partial"))
+            || !test.findVisible(report, item => item.text === "≥ 1.0 GiB"
+                && item.Accessible.name.includes(desk.strings.t("gpu.minimum").arg("1.0 GiB")))) return false
         desk.inspect("gpu:b")
         return !session.gpuTechnical && !session.showGpuApps && !session.gpuReport && !!test.label(desk, "gpu.secondary")
             && !test.label(desk, "gpu.memory") && !test.label(desk, "gpu.peak") && !test.label(desk, "gpu.apps")
@@ -228,15 +234,7 @@ ShellRoot {
         return findVisible(desk, item => item.objectName === "storage-" + name)
     }
 
-    function findVisible(item, matches) {
-        if (!item.visible) return null
-        if (matches(item)) return item
-        for (const child of item.children) {
-            const found = findVisible(child, matches)
-            if (found) return found
-        }
-        return null
-    }
+    function findVisible(item, matches) { return find(item, matches) }
 
     function label(desk, key) {
         const text = desk.strings.t(key)
@@ -309,6 +307,7 @@ ShellRoot {
     function checkPollIntervals(session) {
         session.intervalMs = 5000
         const jobs = {jobs:{rows:[{pid:731, cpu:null}]}}
+        const services = {jobs:{rows:[], services:{rows:[{cpu:null}]}}}
         const startup = {jobs:{startup:{entries:[]}, rows:[]}}
         const tracking = {apps:{}}
         const warming = {networkApps:{warming:true}}
@@ -319,6 +318,10 @@ ShellRoot {
             && session.pollInterval(startup) === 5000
             && session.pollInterval(jobs) === 550 && session.pollInterval(jobs) === 5000
             && session.pollInterval(jobs, true) === 550 && session.pollInterval(jobs) === 5000
+            && session.pollInterval(services) === 5000 && session.pollInterval(startup) === 5000
+            && session.pollInterval(services) === 550 && session.pollInterval(services) === 5000
+            && session.pollInterval(startup) === 5000
+            && session.pollInterval({jobs:{rows:[], services:{rows:[{cpu:0}]}}}) === 5000
             && session.pollInterval(tracking) === 550 && session.pollInterval(tracking) === 5000
             && session.pollInterval(warming) === 550 && session.pollInterval(warming) === 5000
     }
@@ -368,6 +371,29 @@ ShellRoot {
         if (chart.value !== 131 || !findVisible(desk, item => item.text === "520 B/s")) return false
         if (!press(desk, "Download") || chart.high !== 640 || chart.pinned) return false
         if (!press(desk, "graph.combined") || chart.high !== 818) return false
+        session.points = points
+        return true
+    }
+
+    function checkDiskLeaders(desk) {
+        const session = desk.session, words = desk.strings, points = session.points
+        session.points = [
+            {at:11, values:{disk:800, Read:720, Write:80}, apps:{io:{name:"Studio", value:675, partial:true}}},
+            {at:13, values:{disk:610, Read:510, Write:100}, leaders:{io:{name:"worker", value:450}}}
+        ]
+        const chart = findVisible(desk, item => item.channel === "Write" && item.ready)
+        if (!chart) return false
+        chart.select(0)
+        const app = words.t("graph.diskApp").arg("Studio").arg(words.t("work.partialTotal").arg("675 B/s"))
+        if (!findVisible(desk, item => item.text === app) || !chart.Accessible.description.includes(app)) return false
+        chart.select(1)
+        const process = words.t("graph.diskProcess").arg("worker").arg("450 B/s")
+        if (!findVisible(desk, item => item.text === process) || !chart.Accessible.description.includes(process))
+            return false
+        if (!press(desk, "graph.combined") || chart.pinned) return false
+        chart.select(1)
+        if (!chart.Accessible.description.includes(words.t("atTime").arg("worker").arg("450 B/s"))) return false
+        chart.pinned = null
         session.points = points
         return true
     }
@@ -571,7 +597,7 @@ ShellRoot {
                 const group = session.tasks.rows[0]
                 if (!group.group || !group.background || group.members !== 2 || group.canEnd || test.literal(desk))
                     return test.finish(false)
-                const memorySort = test.findVisible(desk, item => item.field === "memory" && item.sortable)
+                const memorySort = test.findVisible(desk, item => item instanceof Local.TaskHeading && item.field === "memory")
                 if (!memorySort) return test.finish(false)
                 memorySort.sort()
                 if (!memorySort.current || session.query.asc) return test.finish(false)
@@ -687,14 +713,15 @@ ShellRoot {
                 if (!test.checkStorage(desk)) return test.finish(false)
                 if (!test.press(desk, "Write") || !test.findVisible(desk, item => item.channel === "Write" && item.rate))
                     return test.finish(false)
-                if (!test.checkGraphics(desk)) return test.finish(false)
+                if (!test.checkDiskLeaders(desk) || !test.checkGraphics(desk)) return test.finish(false)
                 if (!test.press(desk, "insights")) return test.finish(false)
                 break
             case 23:
                 if (!session.insights || session.waiting) return
                 if (!test.checkLinks(desk, "insights") || !test.label(desk, "health.title"))
                     return test.finish(false)
-                if (session.incidents[0]?.path !== "/build.slice" || session.incidents[0]?.pressure !== 8.2)
+                if (!Number.isFinite(session.insights.at) || session.incidents[0]?.path !== "/build.slice"
+                        || session.incidents[0]?.pressure !== 8.2)
                     return test.finish(false)
                 desk.showBy("memory", session.incidents[0].path, session.incidents[0].name)
                 break
@@ -715,6 +742,11 @@ ShellRoot {
                 session.background = true
                 session.background = false
                 if (!session.resumePending || session.insights !== lastReport) return test.finish(false)
+                const stale = test.findVisible(desk, item => item.text === desk.strings.t("viewTasks"))
+                if (!stale || stale.enabled || test.findVisible(desk, item => item.target === "732:77" && item.actionable))
+                    return test.finish(false)
+                stale.clicked()
+                if (desk.page !== "insights") return test.finish(false)
                 break
             }
             case 26:
@@ -760,13 +792,13 @@ ShellRoot {
                 break
             case 30:
                 if (!session.tasks || session.waiting) return
-                session.lastWindows = [{pid:732, app:"org.example.Reader"}]
+                session.lastWindows = {items:[{pid:732, app:"org.example.Reader"}], limited:true}
                 session.change({limit:50, selected:"", mode:"apps"})
                 break
             case 31:
                 if (session.waiting || session.revision !== session.sentRevision) return
                 const reader = session.tasks.rows.find(row => row.displayName === "Reader")
-                if (!reader) return test.finish(false)
+                if (!reader || !test.label(desk, "work.windowsLimited")) return test.finish(false)
                 session.change({selected:reader.key})
                 break
             case 32:
@@ -786,7 +818,14 @@ ShellRoot {
                 if (!inspector || inspector.contentHeight <= inspector.height || !first
                     || first.itemRow.key !== session.tasks.rows[0].key || table.height < 2 * first.height)
                     return test.finish(false)
-                if (session.tasks.detail?.pss?.bytes !== 155 * 1024 || !test.press(desk, "hideDetails")
+                if (session.tasks.detail?.pss?.bytes !== 155 * 1024) return test.finish(false)
+                const partialShare = {bytes:1088 * 1024 ** 2, measured:1, total:2}
+                session.tasks = Object.assign({}, session.tasks, {
+                    detail:Object.assign({}, session.tasks.detail, {pss:partialShare})
+                })
+                const lowerBound = desk.strings.t("work.pssPartial").arg("1.0 GiB").arg("1").arg("2")
+                if (!test.findVisible(inspector, item => item.text === lowerBound)
+                    || !test.press(desk, "hideDetails")
                     || session.query.pss) return test.finish(false)
                 desk.inspect("network")
                 break
@@ -1065,7 +1104,10 @@ ShellRoot {
             case 61: {
                 if (session.waiting || !session.tasks?.startup) return
                 const sources = test.findVisible(desk, item => item.objectName === "taskSources")
-                if (!sources || sources.rows.length !== 2 || session.tasks.detail || session.lastWindows.length)
+                if (!sources || sources.rows.length !== 64 || sources.report.total !== 66
+                        || !sources.note().includes(desk.strings.t("sources.startupPartial"))
+                        || !sources.note().includes(desk.strings.t("sources.startupLimit").arg(64).arg(66))
+                        || session.tasks.detail || session.lastWindows)
                     return test.finish(false)
                 session.change({search:"systemd"})
                 break
@@ -1092,15 +1134,15 @@ ShellRoot {
                 services.focusFirst()
                 if (services.currentKey !== "732:77" || services.rows[0].unit !== "pipewire.service")
                     return test.finish(false)
-                for (let column = 0; column < 3 && !services.stacked; ++column) {
+                for (let column = 0; column < 3; ++column) {
                     const label = test.findVisible(services, item => item.objectName === "service-heading-" + column)
                     const value = test.findVisible(services, item => item.objectName === "service-value-" + column)
                     if (!label || !value || Math.abs(label.mapToItem(desk, label.width, 0).x
                             - value.mapToItem(desk, value.width, 0).x) > 1) return test.finish(false)
                 }
-                services.follow(0, "732:1")
+                services.follow(0, services.rowKey({key:"732:1", unit:"pipewire.service"}))
                 if (session.query.mode !== "services") return test.finish(false)
-                services.follow(0, services.currentKey)
+                services.follow(0, services.selection)
                 break
             }
             case 64: {

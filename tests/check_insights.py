@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_ui import SOURCE
+from check_ui import SOURCE, stage_shell
 from check_window import private_runtime
 from gallery_data import reply
 
@@ -18,11 +18,9 @@ from gallery_data import reply
 def check():
     with tempfile.TemporaryDirectory(dir=private_runtime()) as work:
         folder = Path(work)
-        for name in ("Ui", "Commons"):
-            (folder / name).symlink_to(Path("/usr/share/omarchy/shell") / name, target_is_directory=True)
+        stage_shell(folder, "InsightsTest.qml")
         for name in ("ui", "i18n"):
             shutil.copytree(SOURCE / name, folder / name)
-        shutil.copyfile(SOURCE / "tests/InsightsTest.qml", folder / "shell.qml")
         sample = reply({"seq": 1, "insights": True})
         snapshot = dict(sample["insights"], meters=sample["meters"], uptime=sample["uptime"])
         (folder / "danish").write_text("da")

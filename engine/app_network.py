@@ -14,6 +14,7 @@ import time
 from typing import NamedTuple
 
 from . import workloads
+from .applications import Applications, app_label, window_apps
 
 
 # Linux userspace ABI, linux/{netlink,inet_diag,tcp}.h. Fixed-width fields
@@ -237,16 +238,16 @@ class AppNetwork:
             if match:
                 pid, fd = match
                 by_pid[pid].append((inode, fd))
-        windows = workloads._windows(windows)
+        windows = window_apps(windows)
         processes, limited, _ = workloads._gpu_processes(by_pid, windows)
-        scopes = workloads._scope_apps(processes, windows)
+        apps = Applications(processes, windows)
         owners, groups = {}, {}
         for pid, links in by_pid.items():
             process = processes.get(pid)
             if not process:
                 continue
-            owner, app, identity = workloads._app_context(process, processes, windows, scopes)
-            name = workloads._app_label(app or process.name)
+            owner, app, identity = apps.context(process)
+            name = app_label(app or process.name)
             if not name or name == str(owner or pid):
                 continue
             for inode, verified in _verified(pid, process, links).items():

@@ -131,7 +131,7 @@ ColumnLayout {
                     }
                     Reading {
                         readonly property bool known: Number.isFinite(row.entry.memory)
-                        readonly property string sizeText: Units.memory(row.entry.memory)
+                        readonly property string sizeText: Units.memory(row.entry.memory, row.entry.partial)
                         text: known && row.entry.partial ? "≥ " + sizeText : sizeText
                         Accessible.name: row.name + " " + memoryHeading.text + " " + (!known ? apps.words.t("noReading")
                             : row.entry.partial ? apps.words.t("gpu.minimum").arg(sizeText) : sizeText)

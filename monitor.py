@@ -78,6 +78,7 @@ class Panel:
         self.app_network = None
         self.network_cycle = None
         self.listing = False
+        self.frozen = False
         self.inspecting = False
         self.tracking = False
         self.selected = None
@@ -86,7 +87,7 @@ class Panel:
     def present(self, jobs):
         # Only a target shown in the inspector can be confirmed by the next request.
         detail = jobs.get("detail")
-        self.selected = detail["key"] if detail and detail["canEnd"] and detail["visible"] else None
+        self.selected = detail["key"] if not self.frozen and detail and detail["canEnd"] and detail["visible"] else None
         return jobs
 
     def reset_live(self):
@@ -159,6 +160,10 @@ class Panel:
                 return {"seq": seq, "suspended": True}
             self.app_network = None
             if operation == "checkpoint":
+                # Paused navigation can still inspect this sample. Retire
+                # its live action target until a new poll supplies one.
+                self.frozen = True
+                self.selected = None
                 self.devices.release_handles()
                 if self.work is not None:
                     self.work.release_readers()
@@ -171,6 +176,8 @@ class Panel:
             return {"seq": seq, "checkpoint": True}
         if operation == "view":
             if self.listing and query is not None:
+                if self.frozen:
+                    query = dict(query, frozen=True)
                 return {"seq": seq, "jobs": self.present(self.work.view(query))}
             raise ValueError("no workload snapshot")
         start = _clocks()
@@ -182,7 +189,8 @@ class Panel:
                 raise ValueError("incorrect selection")
             # Never replay a signal if sleep interrupts the following scan.
             effect = (self.work.signal(key, force)
-                      if not gap and key == self.selected == query.get("selected") else "denied")
+                      if not gap and not query.get("frozen") and key == self.selected == query.get("selected")
+                      else "denied")
         elif operation not in ("tick", "restart"):
             raise ValueError("unknown operation")
 
@@ -245,18 +253,22 @@ class Panel:
             self.app_network = None
         if self.work is None and (inspect or query is not None or track):
             from engine.workloads import Workloads
-            self.work = Workloads()
+            self.work = Workloads(host_ticks=self.devices.host_ticks)
+        # A driver query can delay a scan. Measure process I/O between
+        # scans while keeping the shared clock for the graph and gap checks.
         if inspect:
-            result["insights"] = self.work.inspect(now)
+            result["insights"] = self.work.inspect(time.monotonic())
             if not self.inspecting or now >= self.next_profile:
                 from engine.profile import profile
                 self.profile = profile()
                 self.next_profile = now + 30
             result["insights"]["profile"] = self.profile
         elif query is not None:
-            result["jobs"] = self.present(self.work.poll(now, query))
+            jobs = self.work.poll(time.monotonic(), query)
+            self.frozen = bool(query.get("frozen"))
+            result["jobs"] = self.present(jobs)
         elif track:
-            result["apps"] = self.work.app_leaders(now, message.get("windows", []))
+            result["apps"] = self.work.app_leaders(time.monotonic(), message.get("windows", []))
         elif self.listing or self.inspecting or self.tracking:
             self.work.clear()
         result["health"] = self.health.sample(now, result["meters"], result.get("insights"))

@@ -16,7 +16,17 @@ function contrast(a, b) {
 // Keep secondary values readable even with an inverted menu selection.
 function selection(ink, background, candidate) {
     if (contrast(ink, Qt.tint(background, candidate)) >= 4.5) return candidate
-    return Qt.alpha(ink, .08)
+    for (const alpha of [.08, .04, .02]) {
+        const fill = Qt.alpha(ink, alpha)
+        if (contrast(ink, Qt.tint(background, fill)) >= 4.5) return fill
+    }
+    return Qt.alpha(ink, 0)
+}
+
+// Applying opacity after choosing a text colour can undo its contrast.
+// Blend first, then restore only as much ink as the surface needs.
+function secondary(ink, background, opacity = .8) {
+    return accent(ink, background, Qt.tint(background, Qt.alpha(ink, opacity)))
 }
 
 // Prefer the theme's accent. If it is too faint, borrow just enough of

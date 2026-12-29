@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
 import qs.Commons as C
+import "Tone.js" as Tone
 
 ColumnLayout {
     id: cell
@@ -15,7 +16,7 @@ ColumnLayout {
         Layout.preferredWidth: 1
         text: cell.caption
         font.pixelSize: C.Style.font.bodySmall
-        opacity: .82
+        color: Tone.secondary(C.Color.menu.text, C.Color.menu.background, .82)
         wrapMode: Text.Wrap
         maximumLineCount: 3
     }

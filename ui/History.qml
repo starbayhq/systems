@@ -10,6 +10,7 @@ Canvas {
     property bool miniature: false
     property color tint: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
     property int span: 60
+    property real since: 0
     // Hidden list delegates stay alive as the window changes width. Disconnect
     // this binding from the live samples until their graph can be seen again.
     readonly property bool displayed: visible && opacity > 0
@@ -17,7 +18,8 @@ Canvas {
         if (!displayed) return []
         const data = samples
         if (!data.length) return data
-        const cutoff = data[data.length - 1].at - span
+        const cutoff = Math.max(since, data[data.length - 1].at - span)
+        if (data[data.length - 1].at < cutoff) return []
         if (data[0].at >= cutoff) return data
         // The session appends samples in timestamp order.
         let low = 0, high = data.length - 1

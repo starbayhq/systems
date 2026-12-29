@@ -49,11 +49,6 @@ ColumnLayout {
         if (report.partial) label += " · " + words.t("networkApps.partial")
         return session.paused ? words.t("paused") + " · " + label : label
     }
-    function speed(value) {
-        if (!Number.isFinite(value) || value < 0) return "—"
-        if (value > 0 && value < 1) return "<" + Units.friendly(1, "B/s")
-        return Units.friendly(value, "B/s")
-    }
 
     component Note: Ink {
         Layout.fillWidth: true
@@ -190,12 +185,12 @@ ColumnLayout {
                     }
                     Speed {
                         objectName: "network-apps-download-" + row.index
-                        text: apps.speed(row.entry.download)
+                        text: Units.friendly(row.entry.download, "B/s")
                         Accessible.name: [name.text, down.text, text].join(" ")
                     }
                     Speed {
                         objectName: "network-apps-upload-" + row.index
-                        text: apps.speed(row.entry.upload)
+                        text: Units.friendly(row.entry.upload, "B/s")
                         Accessible.name: [name.text, up.text, text].join(" ")
                     }
                 }

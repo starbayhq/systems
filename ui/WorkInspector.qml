@@ -11,8 +11,11 @@ Flickable {
     required property var session
     required property bool resultsReady
     property bool choosingRow: false
+    property string rateHint: ""
+    property bool offerFollow: false
     required property real availableHeight
     signal returnToList()
+    signal follow()
     signal toggle()
     signal showOwner(string key)
     signal showRelated(string key)
@@ -60,6 +63,7 @@ Flickable {
 
     // The confirmation belongs to one process incarnation, never to a slot in the list.
     property var pending: null
+    readonly property string stopSummary: pending ? [question.text, targetPid.text, warning.text].join(" ") : ""
     property bool queued: false
     readonly property bool confirming: !!pending || closeApp.pending
     // A successful signal request alone doesn't mean the task is hung. Wait
@@ -74,11 +78,11 @@ Flickable {
     }
     onDetailChanged: {
         if (stopRequest && !matchesTask(stopRequest)) stopRequest = null
-        if (pending && !valid) cancel()
+        if (pending && !valid) invalidate()
     }
     onActionableChanged: if (!actionable) {
         stopRequest = null
-        if (pending) cancel()
+        if (pending) invalidate()
     }
     onVisibleChanged: if (!visible) {
         reservedHeight = 0
@@ -113,6 +117,15 @@ Flickable {
         returnToList()
     }
 
+    function invalidate() {
+        // The user may already have confirmed while a refresh was in flight.
+        // An invalid target never reaches the helper, so it cannot report a result.
+        const requested = queued
+        cancel()
+        if (requested && session.ready && !session.failed && !session.paused && !session.pausePending)
+            session.announce("work.stopCancelled")
+    }
+
     function confirm() {
         if (!valid || !resultsReady || queued) return
         if (session.waiting) {
@@ -132,7 +145,7 @@ Flickable {
         enabled: !!inspector.pending || !!inspector.stopRequest
         function onRevisionChanged() {
             inspector.stopRequest = null
-            inspector.cancel()
+            inspector.invalidate()
         }
         function onReplyProcessed(effect) {
             const target = inspector.stopRequest
@@ -147,24 +160,35 @@ Flickable {
                     inspector.stopRequest = Object.assign({}, target, {survived:true})
             }
             if (!inspector.queued) return
+            if (!inspector.valid || !inspector.resultsReady) return inspector.invalidate()
             inspector.queued = false
-            if (inspector.valid && inspector.resultsReady) inspector.confirm()
-            else inspector.cancel()
+            inspector.confirm()
         }
     }
 
     // On short panels leave room to see the selected task above its details.
     contentWidth: width
     contentHeight: query.selected ? content.implicitHeight + 3 * gap : gap
-    height: Math.min(reservedHeight || contentHeight, Math.max(0, availableHeight))
+    // A long list of relatives or group facts shouldn't squeeze the table
+    // down to two rows. Keep the actions and activity visible above them.
+    readonly property real overviewHeight: Math.max(availableHeight * .58,
+        activity.y + activity.height + gap * 2 + edge.height)
+    readonly property real preferredHeight: activity.visible && contentHeight > overviewHeight + Style.space(20)
+        ? overviewHeight : contentHeight
+    height: Math.min(reservedHeight || preferredHeight, Math.max(0, availableHeight))
     clip: true
     boundsBehavior: Flickable.StopAtBounds
-    ScrollEdge { id: edge; viewport: inspector; enabled: !inspector.confirming }
+    ScrollEdge {
+        id: edge
+        viewport: inspector
+        enabled: !inspector.confirming
+        height: Math.min(Style.space(10), Math.max(0, Math.floor(inspector.availableHeight / 10)))
+    }
     // A read-only task can have several rows of facts and no buttons.
     // Keep those facts reachable with Tab and the keyboard alone.
     activeFocusOnTab: activeFocus || (overflow && !confirming)
     Keys.onPressed: event => {
-        if (!overflow || confirming || event.modifiers !== Qt.NoModifier) return
+        if (!overflow || event.modifiers !== Qt.NoModifier) return
         const limit = contentHeight - height
         let offset = contentY
         if (event.key === Qt.Key_Up) offset -= Style.space(32)
@@ -174,8 +198,9 @@ Flickable {
         else if (event.key === Qt.Key_Home) offset = 0
         else if (event.key === Qt.Key_End) offset = limit
         else return
-        // Don't leave keyboard activation on a button scrolled out of sight.
-        forceActiveFocus()
+        // Keep a pinned sample selected while scrolling through its rates.
+        // Leave confirmation buttons while reading so Tab returns to Cancel.
+        if (confirming || !activity.pinned) forceActiveFocus()
         contentY = Math.max(0, Math.min(limit, offset))
         event.accepted = true
     }
@@ -184,6 +209,7 @@ Flickable {
         else returnToList()
     }
     Controls.ScrollBar.vertical: Controls.ScrollBar {
+        id: scrollBar
         anchors.right: parent.right
         policy: inspector.overflow ? Controls.ScrollBar.AlwaysOn : Controls.ScrollBar.AlwaysOff
         width: inspector.gap
@@ -198,27 +224,41 @@ Flickable {
         contentY = 0
     }
     onContentHeightChanged: if (contentY > 0) contentY = Math.min(contentY, Math.max(0, contentHeight - height))
-    onWidthChanged: if (visible && selectedKey) Qt.callLater(revealFocused)
-    onHeightChanged: if (visible && selectedKey) Qt.callLater(revealFocused)
-    function revealFocused() {
-        // Reflow can clip a focused action without changing keyboard focus.
-        if (!overflow || moving) return
+    onContentYChanged: {
+        if (activity.pinned || !(moving || scrollBar.pressed)) return
+        const control = focusedControl()
+        if (!control) return
+        const top = control.mapToItem(inspector, 0, 0).y
+        if (top >= height || top + control.height <= 0) forceActiveFocus()
+    }
+    onWidthChanged: if (visible && selectedKey) revealFocus.restart()
+    onHeightChanged: if (visible && selectedKey) revealFocus.restart()
+    function focusedControl() {
         const control = inspector.Window.window?.activeFocusItem
         for (let item = control?.parent; item; item = item.parent) {
-            if (item === contentItem) return reveal(control)
+            if (item === contentItem) return control
         }
+        return null
+    }
+    // Coalesce focus and reflow after layout. Unloading Tasks also
+    // destroys this timer, even if a prompt closed in the same event.
+    Timer {
+        id: revealFocus
+        interval: 0
+        onTriggered: if (inspector.overflow && !inspector.moving) inspector.reveal(inspector.focusedControl())
     }
     function reveal(button) {
         // Confirmation buttons can take focus before the new row has been laid out.
         if (!button?.activeFocus || !button.visible) return
         const top = button.mapToItem(contentItem, 0, 0).y
-        if (top < contentY) contentY = top
-        else if (top + button.height > contentY + height - edge.height)
-            contentY = Math.min(contentHeight - height, top + button.height - height + edge.height)
+        // On a short tile the comparison is at the bottom of a card
+        // taller than the viewport. Keep it above the scroll fade.
+        const bottomOffset = Math.min(contentHeight - height, top + button.height - height + edge.height)
+        if (top < contentY) contentY = activity.pinned ? Math.max(top, bottomOffset) : top
+        else if (bottomOffset > contentY) contentY = bottomOffset
     }
     component Action: Press {
-        id: action
-        onActiveFocusChanged: if (activeFocus) Qt.callLater(inspector.reveal, action)
+        onActiveFocusChanged: if (activeFocus) revealFocus.restart()
     }
     Rectangle { width: parent.width; height: 1; color: Util.alpha(Commons.Color.menu.text, 0.15) }
 
@@ -280,12 +320,29 @@ Flickable {
                 rowSpacing: inspector.gap
                 visible: !!inspector.detail
                 Action {
+                    visible: inspector.offerFollow
+                    enabled: inspector.resultsReady && !inspector.session.pausePending
+                    text: inspector.strings.t("work.follow")
+                    keyText: inspector.compact ? "" : "Ctrl+L"
+                    onClicked: if (visible && enabled) inspector.follow()
+                }
+                Action {
                     visible: inspector.hasWindow
-                    enabled: !inspector.session.paused && inspector.resultsReady
+                    enabled: !inspector.session.paused && !inspector.session.pausePending && inspector.resultsReady
                     opacity: enabled ? 1 : 0.48
                     text: inspector.strings.t("work.show")
                     keyText: !inspector.compact && enabled ? "Enter" : ""
-                    onClicked: if (enabled && inspector.hasWindow) inspector.session.visit(inspector.detail.windowPid)
+                    property var pressedWindow: null
+                    onPressed: pressedWindow = inspector.detail?.windowId
+                    onCanceled: pressedWindow = null
+                    onClicked: {
+                        const item = inspector.detail
+                        const changed = pressedWindow != null && pressedWindow !== item?.windowId
+                        pressedWindow = null
+                        if (!enabled || !inspector.hasWindow) return
+                        if (changed) inspector.session.announce("work.windowGone")
+                        else inspector.session.visit(item.windowPid, item.windowId)
+                    }
                 }
                 Action {
                     visible: inspector.listed && !!inspector.detail?.group
@@ -335,6 +392,39 @@ Flickable {
             }
         }
 
+        TaskActivity {
+            id: activity
+            objectName: "task-activity"
+            width: parent.width
+            visible: !inspector.confirming && !!inspector.detail
+            detail: inspector.detail
+            strings: inspector.strings
+            samples: inspector.session.tasks?.activity ?? []
+            rateHint: inspector.rateHint
+            span: inspector.session.span ?? 60
+            onReveal: revealFocus.restart()
+        }
+        Ink {
+            objectName: "task-coverage"
+            width: parent.width
+            visible: !inspector.confirming && !!text
+            text: {
+                const row = inspector.detail
+                if (!row) return ""
+                const latest = row.cpuPartial || row.memoryPartial || row.ioPartial
+                const sample = activity.probe?.partial
+                if (!latest && !sample) return ""
+                const words = inspector.strings
+                const notes = []
+                if (latest && (!sample || activity.probe !== activity.series[activity.series.length - 1]))
+                    notes.push((activity.probe ? words.t("work.latest") + " " : "") + Units.coverageNote(row, words))
+                if (sample) notes.push(activity.stamp + " " + Units.coverageNote(sample, words))
+                return notes.join("\n") + " " + words.t("work.completeOnly")
+            }
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+            maximumLineCount: 8
+        }
         AppClose {
             id: closeApp
             width: parent.width
@@ -342,7 +432,7 @@ Flickable {
             detail: inspector.detail
             resultsReady: inspector.resultsReady
             onReturnToList: inspector.returnToList()
-            onRevealButton: button => Qt.callLater(inspector.reveal, button)
+            onRevealButton: revealFocus.restart()
         }
         Ink {
             width: parent.width
@@ -366,7 +456,7 @@ Flickable {
                 checked: inspector.query.pss === inspector.selectedKey
                 enabled: inspector.resultsReady && !inspector.session.paused
                 text: inspector.strings.t("work.memoryShare")
-                onActiveFocusChanged: if (activeFocus) Qt.callLater(inspector.reveal, measurement)
+                onActiveFocusChanged: if (activeFocus) revealFocus.restart()
                 onClicked: if (enabled) inspector.session.change({pss:checked ? "" : inspector.selectedKey})
             }
             Ink {
@@ -379,8 +469,9 @@ Flickable {
                     const share = memory.share
                     if (!share) return inspector.strings.t(inspector.session.paused ? "noReading" : "work.loading")
                     if (!share.measured || share.bytes == null) return inspector.strings.t("work.pssUnavailable")
-                    const size = Units.memory(share.bytes)
-                    if (share.measured !== share.total)
+                    const partial = share.measured !== share.total
+                    const size = Units.memory(share.bytes, partial)
+                    if (partial)
                         return inspector.strings.t("work.pssPartial").arg(size)
                             .arg(Commons.I18n.formatNumber(share.measured)).arg(Commons.I18n.formatNumber(share.total))
                     return inspector.strings.t("work.pssTotal").arg(size)
@@ -393,9 +484,13 @@ Flickable {
             words: inspector.strings
             relations: inspector.technical && inspector.listed && !inspector.confirming && !inspector.detail?.group
                 ? inspector.detail?.relations : null
-            enabled: inspector.resultsReady && !inspector.session.paused && !inspector.session.pausePending
-            onReveal: item => Qt.callLater(inspector.reveal, item)
+            enabled: inspector.resultsReady && !inspector.session.pausePending
+            onReveal: revealFocus.restart()
             onJump: key => inspector.showRelated(key)
+            onLostTarget: {
+                inspector.forceActiveFocus()
+                inspector.session.announce("relations.changed")
+            }
         }
         GridLayout {
             id: factGrid
@@ -424,6 +519,7 @@ Flickable {
             width: parent.width
             spacing: inspector.gap
             Ink {
+                id: question
                 Layout.fillWidth: true
                 text: inspector.strings.t(inspector.pending?.force ? "work.askForce" : "work.askEnd")
                     .arg(inspector.pending?.name || "")
@@ -432,11 +528,13 @@ Flickable {
                 maximumLineCount: 2
             }
             Ink {
+                id: targetPid
                 text: inspector.strings.t("work.pid") + " " + Commons.I18n.formatNumber(inspector.pending?.pid || 0)
                 font.pixelSize: Style.font.bodySmall
             }
         }
         Ink {
+            id: warning
             visible: !!inspector.pending
             width: parent.width
             text: (inspector.pending?.child ? inspector.strings.t("work.onlyTask") + " " : "")
@@ -452,11 +550,13 @@ Flickable {
                 id: cancelButton
                 text: inspector.strings.t("work.cancel")
                 keyText: "Esc"
+                Accessible.description: keyText + ". " + inspector.stopSummary
                 onClicked: inspector.cancel()
             }
             Action {
                 id: endButton
                 text: inspector.strings.t(inspector.pending?.force ? "work.forceQuit" : "work.end")
+                Accessible.description: inspector.stopSummary
                 enabled: inspector.valid && inspector.resultsReady && !inspector.queued
                 destructive: true
                 onClicked: if (visible && enabled) {

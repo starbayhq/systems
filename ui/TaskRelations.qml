@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
 import qs.Commons as C
+import "Tone.js" as Tone
 
 ColumnLayout {
     id: tree
@@ -11,15 +12,17 @@ ColumnLayout {
     property string processKey: ""
     signal jump(string key)
     signal reveal(var item)
+    signal lostTarget()
 
     property bool expanded: false
+    readonly property color secondary: Tone.secondary(C.Color.menu.text, C.Color.menu.background, .82)
     readonly property var directParent: relations?.parent
     readonly property var olderParents: relations?.ancestors || []
     readonly property var childTasks: relations?.children || []
     readonly property int childCount: relations?.childCount ?? childTasks.length
     readonly property int previewCount: directParent ? 1 : 2
     readonly property bool canExpand: olderParents.length > 0 || childTasks.length > previewCount
-    readonly property var links: {
+    readonly property var entries: {
         const result = []
         if (directParent) result.push({task: directParent, label: words.t("relations.parent")})
         if (expanded) {
@@ -33,10 +36,35 @@ ColumnLayout {
         return result
     }
 
+    // A numeric Repeater recreates every link when the count changes.
+    // Capture the old target before publishing either a new order or size.
+    property var links: []
+    onEntriesChanged: {
+        const current = tree.Window.window?.activeFocusItem
+        const key = current?.parent === grid && current.actionable ? current.target : ""
+        const moved = key && (links.length !== entries.length || entries[current.index]?.task.key !== key)
+        if (moved) forceActiveFocus()
+        links = entries
+        if (moved) {
+            if (links.length) Qt.callLater(restoreFocus, key)
+            else lostTarget()
+        }
+    }
+
     visible: links.length > 0 || !!relations?.partial
     spacing: C.Style.space(4)
     onProcessKeyChanged: expanded = false
     onCanExpandChanged: if (!canExpand) expanded = false
+
+    function restoreFocus(key) {
+        // Wait for all slots to update. Don't steal focus if the user moved on.
+        if (!activeFocus) return
+        for (let i = 0; i < rows.count; ++i) {
+            const link = rows.itemAt(i)
+            if (link?.actionable && link.target === key) return link.forceActiveFocus()
+        }
+        lostTarget()
+    }
 
     RowLayout {
         visible: tree.canExpand
@@ -46,7 +74,7 @@ ColumnLayout {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
             font.pixelSize: C.Style.font.bodySmall
-            opacity: .82
+            color: tree.secondary
             wrapMode: Text.WordWrap
             maximumLineCount: 2
             text: tree.childCount > 1
@@ -66,14 +94,14 @@ ColumnLayout {
     }
 
     GridLayout {
+        id: grid
         Layout.fillWidth: true
         uniformCellWidths: true
         columns: tree.links.length > 1 && tree.width >= C.Style.space(620) ? 2 : 1
         columnSpacing: tree.spacing * 2
         rowSpacing: tree.spacing
         Repeater {
-            // Updating an existing slot keeps Tab focus. JumpRow checks the
-            // original press target if a live refresh reorders the children.
+            id: rows
             model: tree.links.length
             JumpRow {
                 id: link
@@ -93,7 +121,9 @@ ColumnLayout {
                 description: roleText.text + " " + name.text + ", " + pid.text
                 onActiveFocusChanged: if (activeFocus) tree.reveal(link)
                 onFollow: key => {
-                    if (visible && actionable && key === target) tree.jump(key)
+                    if (!visible || !actionable || key !== target) return
+                    if (activeFocus) tree.forceActiveFocus()
+                    tree.jump(key)
                 }
 
                 GridLayout {
@@ -110,7 +140,7 @@ ColumnLayout {
                         Layout.preferredWidth: link.compact ? 1 : C.Style.space(84)
                         Layout.fillWidth: link.compact
                         text: link.entry?.label || ""
-                        opacity: .78
+                        color: link.secondary
                         font.pixelSize: C.Style.font.bodySmall
                         Accessible.ignored: true
                     }
@@ -126,7 +156,7 @@ ColumnLayout {
                     Ink {
                         id: pid
                         text: tree.words.t("work.pid") + " " + C.I18n.formatNumber(link.task?.pid || 0)
-                        opacity: .82
+                        color: link.secondary
                         font.pixelSize: C.Style.font.bodySmall
                         font.features: ({ "tnum": 1 })
                         Accessible.ignored: true
@@ -142,7 +172,7 @@ ColumnLayout {
         wrapMode: Text.WordWrap
         maximumLineCount: 4
         font.pixelSize: C.Style.font.bodySmall
-        opacity: .82
+        color: tree.secondary
         text: {
             const notes = []
             if (tree.expanded && tree.childCount > tree.childTasks.length)

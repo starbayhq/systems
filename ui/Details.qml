@@ -21,12 +21,25 @@ Flickable {
     }
     readonly property var words: session.strings
     readonly property color accent: Tone.accent(C.Color.menu.text, C.Color.menu.background, C.Color.accent)
+    readonly property color secondary: Tone.secondary(C.Color.menu.text, C.Color.menu.background, .78)
     readonly property var item: session.meters.find(m => m.key === channel)
+    // In a short tile the graph and the heading cannot always fit at
+    // once. Keep the resource identifiable while inspecting a reading.
+    readonly property string scrolledTitle: item && contentY >= headline.y + resource.y + resource.height
+        ? resource.text : ""
+    readonly property real liveSince: item?.liveSince ?? 0
+    onLiveSinceChanged: {
+        technical = false
+        contentY = 0
+        if (focusedControl()) forceActiveFocus()
+    }
     readonly property bool supportsHistory: !!session.trends && ["cpu","memory","gpu"].includes(kind)
     readonly property bool historical: supportsHistory && session.trendSpan > 0
     onHistoricalChanged: {
         revealAfterLayout.stop()
         contentY = 0
+        // A range button can switch plots without taking keyboard focus.
+        if (graph.activeFocus || history.item?.plotFocused) forceActiveFocus()
         if (historical) graph.pinned = null
     }
     readonly property string kind: item?.kind ?? ""
@@ -75,6 +88,7 @@ Flickable {
     boundsBehavior: Flickable.StopAtBounds
     ScrollEdge { viewport: view }
     Controls.ScrollBar.vertical: Controls.ScrollBar {
+        id: scrollBar
         policy: view.contentHeight > view.height ? Controls.ScrollBar.AlwaysOn : Controls.ScrollBar.AlwaysOff
     }
     onChannelChanged: {
@@ -91,6 +105,10 @@ Flickable {
     function formatValue(value, unit) {
         if (unit === "B" && (kind === "memory" || kind === "gpu")) return Units.memory(value)
         return Units.friendly(value, unit)
+    }
+    function directionValue(field, spoken = false) {
+        const text = Overview.speed(item, field, graph.probe, spoken ? words : null)
+        return text === "—" ? words.t("noReading") : text
     }
     Timer {
         id: revealAfterLayout
@@ -109,21 +127,56 @@ Flickable {
     function scrollBy(n) { contentY = Math.min(Math.max(contentHeight-height, 0), Math.max(0, contentY+n)) }
     function scrollByKey(n) {
         scrollBy(n)
-        // Keep a control focused while it can still be seen. Scrolling to
-        // reveal a new Tab target must never immediately take that focus away.
-        const control = view.Window.window?.activeFocusItem
-        if (control instanceof Press && !control.inView()) forceActiveFocus()
+        releaseClippedFocus()
     }
+    function focusedControl() {
+        const control = Window.window?.activeFocusItem
+        for (let item = control?.parent; item; item = item.parent) {
+            if (item === contentItem) return control
+        }
+        return null
+    }
+    function releaseClippedFocus() {
+        const control = focusedControl()
+        // Keep a comparison while scrolling to the app name or the legend.
+        // Navigating to the next sample brings its graph back into view.
+        if (!control || (control === graph && graph.pinned)
+                || (history.item?.plotFocused && history.item.selected >= 0)) return
+        const top = control.mapToItem(view, 0, 0).y
+        if (top < -.5 || top + control.height > height + .5) forceActiveFocus()
+    }
+    // Only user scrolling retires hidden controls. Tab reveals its new
+    // target by changing contentY and must keep that control focused.
+    onContentYChanged: if (moving || scrollBar.pressed) releaseClippedFocus()
     function reveal(button) {
         const top = button.mapToItem(contentItem, 0, 0).y - contentY
         if (top < gap || button.height > height - gap * 2) scrollBy(top - gap)
         else if (top + button.height > height - gap) scrollBy(top + button.height + gap - height)
     }
     function revealGraph() {
+        if (!graph.activeFocus || !graph.ready) return
         const extent = stats.y + stats.height - chart.y
-        if (extent + gap * 2 > height || chart.y < contentY + gap) reveal(chart)
+        // Always include the reading. If the whole plot cannot fit,
+        // show its lower edge and the timestamp together.
+        if (extent + gap * 2 > height) {
+            scrollBy(stats.y + stats.height + gap - height - contentY)
+            return
+        }
+        if (chart.y < contentY + gap) reveal(chart)
         else reveal(stats)
+        // Avoid leaving just the tail of a sentence above the graph.
+        if (explanation.visible && contentY > explanation.y && contentY < chart.y - gap)
+            scrollBy(chart.y - gap - contentY)
     }
+    function revealFocused() {
+        if (!visible || moving) return
+        const control = focusedControl()
+        if (control === graph) revealGraph()
+        else if (history.item?.plotFocused) history.item.revealReading()
+        else if (control) reveal(control)
+    }
+    onHeightChanged: Qt.callLater(revealFocused)
+    onWidthChanged: Qt.callLater(revealFocused)
     Keys.onDownPressed: scrollByKey(C.Style.space(46))
     Keys.onUpPressed: scrollByKey(-C.Style.space(46))
     Keys.onPressed: event => {
@@ -131,7 +184,7 @@ Flickable {
         else if (event.key === Qt.Key_PageUp) scrollByKey(-height * .85)
         else if (event.key === Qt.Key_PageDown) scrollByKey(height * .85)
         else if (historical && activeFocus && history.item?.navigate(event)) event.accepted = true
-        else if (!historical && (activeFocus || graph.activeFocus) && graph.ready && !event.modifiers) {
+        else if (!historical && (activeFocus || graph.activeFocus) && graph.ready && !(event.modifiers & ~Qt.KeypadModifier)) {
             const key = C.Util.readingKey(event)
             if (key === Qt.Key_Left || key === Qt.Key_Right) graph.step(key === Qt.Key_Left ? -1 : 1)
             else if (key === Qt.Key_Home || key === Qt.Key_End) graph.select(key === Qt.Key_Home ? 0 : graph.series.length - 1)
@@ -146,40 +199,56 @@ Flickable {
         x: view.gap
         width: Math.max(view.width - view.gap*2, 0)
         spacing: view.transfers ? C.Style.space(9) : view.gap
-        RowLayout {
+        GridLayout {
             id: headline
+            // Let the device name use both columns when the type is large.
+            // The heading has to keep its number on multi-GPU systems.
+            readonly property bool tight: stack.width < C.Style.font.body * 25
             Layout.fillWidth: true
-            ColumnLayout {
+            Layout.minimumWidth: 0
+            columns: 2
+            rowSpacing: C.Style.space(5)
+            columnSpacing: view.gap
+            Ink {
+                id: resource
                 Layout.fillWidth: true
-                spacing: C.Style.space(5)
-                Ink {
-                    Layout.fillWidth: true
-                    text: view.item ? Overview.label(view.item, view.session.meters, view.words) : view.words.t("removed")
-                    font.bold: true
-                    font.pixelSize: C.Style.font.heading
-                }
-                Ink {
-                    Layout.fillWidth: true
-                    text: {
-                        const total = view.kind === "memory" ? Overview.fact(view.item, "Total") : null
-                        return Number.isFinite(total) ? view.words.t("memoryTotal").arg(view.formatValue(total, "B"))
-                            : view.item?.name || ""
-                    }
-                    opacity: 0.82
-                    visible: !!text
-                    wrapMode: Text.Wrap
-                    maximumLineCount: 2
-                }
+                readonly property string name: view.item ? Overview.label(view.item, view.session.meters, view.words)
+                    : view.words.t("removed")
+                text: view.kind === "gpu" && view.width < C.Style.font.bodySmall * 23
+                    ? Overview.label(view.item, view.session.meters, view.words, true) : name
+                Accessible.name: name
+                font.bold: true
+                font.pixelSize: C.Style.font.heading
+                elide: Text.ElideMiddle
             }
             Ink {
                 visible: !!view.item && !view.historical
-                Layout.maximumWidth: stack.width * .72
+                Layout.rowSpan: !headline.tight && description.visible ? 2 : 1
+                Layout.maximumWidth: Math.max(0, stack.width - headline.columnSpacing
+                    - Math.min(stack.width * .68, Math.ceil(resource.implicitWidth) + 2))
+                Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
                 text: Overview.value(view.item, view.words, view.session.points.length < 2)
                 font.bold: true
                 font.pixelSize: C.Style.font.display
                 fontSizeMode: Text.HorizontalFit
                 minimumPixelSize: C.Style.font.body
                 font.features: ({ "tnum": 1 })
+            }
+            Ink {
+                id: description
+                Layout.row: 1
+                Layout.column: 0
+                Layout.columnSpan: headline.tight || view.historical ? 2 : 1
+                Layout.fillWidth: true
+                text: {
+                    const total = view.kind === "memory" ? Overview.fact(view.item, "Total") : null
+                    return Number.isFinite(total) ? view.words.t("memoryTotal").arg(view.formatValue(total, "B"))
+                        : view.item?.name || ""
+                }
+                color: view.secondary
+                visible: !!text
+                wrapMode: Text.Wrap
+                maximumLineCount: 2
             }
         }
         HealthNotes {
@@ -297,7 +366,8 @@ Flickable {
                 Layout.column: view.slim ? 1 : 2
                 Layout.minimumWidth: C.Style.space(94)
                 horizontalAlignment: Text.AlignRight
-                text: view.formatValue(graph.probe ? graph.value : view.currentValue, view.unit)
+                text: Overview.speed(view.item, graph.channel, graph.probe)
+                Accessible.name: view.directionValue(graph.channel, true)
                 font.bold: true
                 font.features: ({ "tnum": 1 })
             }
@@ -347,7 +417,7 @@ Flickable {
                     Layout.alignment: Qt.AlignRight
                     font.pixelSize: C.Style.font.bodySmall
                     font.features: ({ "tnum": 1 })
-                    opacity: 0.76
+                    color: view.secondary
                     text: view.unit === "%" ? Units.pretty(value, "%", 0) : view.formatValue(value, view.unit)
                 }
                 Tick { id: topTick; value: graph.maxY }
@@ -367,19 +437,33 @@ Flickable {
                 channel: view.rateField || view.channel
                 rate: view.transfers
                 span: view.session.span
+                since: view.liveSince
                 readonly property bool ready: visible && readings.length >= 2
                 property var pinned: null
-                onPinnedChanged: if (pinned) view.engaged()
-                readonly property var probe: !ready ? null : pinned || (cursor.hovered ? nearest(cursor.point.position.x) : null)
+                property bool adjustingRange: false
+                // Releasing a pin returns to live readings, even if the
+                // pointer is still resting over an earlier sample.
+                property bool preview: true
+                readonly property real hoverX: cursor.hovered ? cursor.point.position.x : -1
+                onHoverXChanged: preview = true
+                onPinnedChanged: {
+                    if (pinned) view.engaged()
+                    else preview = false
+                }
+                readonly property var probe: !ready ? null : pinned || (preview && hoverX >= 0 ? nearest(hoverX) : null)
                 readonly property real value: probe?.values[channel] ?? NaN
                 activeFocusOnTab: activeFocus || ready
-                Accessible.role: Accessible.Slider
+                Accessible.role: ready ? Accessible.Slider : Accessible.StaticText
                 Accessible.name: view.rateField ? view.words.t(view.rateLabels[view.rateField])
                     : view.transfers ? view.words.t("graph." + view.kind)
                     : view.item ? Overview.label(view.item, view.session.meters, view.words) : ""
-                Accessible.description: timeLabel.text + " " + (graph.probe ? pointLabel.text
-                    : view.formatValue(view.currentValue, view.unit))
+                Accessible.description: (ready ? timeLabel.text + " " : "") + (view.transfers
+                    ? view.directionValue(channel, true) : graph.probe ? pointLabel.text
+                    : Number.isFinite(view.currentValue) ? view.formatValue(view.currentValue, view.unit)
+                    : view.words.t("noReading"))
                     + (graph.pinned && keyHint.visible ? " " + keyHint.label : "")
+                    + (view.rateSummary ? ". " + view.everyday.map(field =>
+                        view.words.t(view.rateLabels[field]) + " " + view.directionValue(field, true)).join(". ") : "")
                     + (appReading.visible ? " " + appReading.text : "")
                     + (memoryNote.visible ? " " + memoryNote.text : "")
                     + (processReading.visible ? " " + processReading.text : "")
@@ -387,17 +471,21 @@ Flickable {
                 Accessible.onDecreaseAction: step(-1)
                 onActiveFocusChanged: {
                     if (activeFocus) view.revealGraph()
-                    else pinned = null
+                    // Working in another window keeps the comparison. Tab
+                    // within this window still releases it.
+                    else if (!adjustingRange && Window.window?.active) pinned = null
                 }
                 onChannelChanged: pinned = null
-                onSeriesChanged: if (!series.length || pinned?.at < series[0].at) pinned = null
+                onSeriesChanged: if (pinned && (visible || !adjustingRange) && !series.includes(pinned)) pinned = null
+                onReadingsChanged: if (pinned && (visible || !adjustingRange) && readings.length < 2) pinned = null
                 function select(index) {
                     if (!ready) return
                     forceActiveFocus()
                     pinned = series[Math.max(0, Math.min(series.length - 1, index))]
+                    view.revealGraph()
                 }
                 function step(direction) {
-                    const index = probe ? series.findIndex(p => p.at === probe.at) : series.length - 1
+                    const index = probe ? series.indexOf(probe) : series.length - 1
                     select(index + direction)
                 }
                 HoverHandler {
@@ -407,10 +495,20 @@ Flickable {
                 }
                 TapHandler {
                     enabled: graph.ready
-                    onTapped: point => {
-                        const sample = graph.nearest(point.position.x)
+                    // The next sample can arrive between press and release.
+                    property var pressedSample: null
+                    property string pressedChannel: ""
+                    onPressedChanged: if (pressed) {
+                        pressedSample = graph.nearest(point.position.x)
+                        pressedChannel = graph.channel
+                    }
+                    onCanceled: pressedSample = null
+                    onTapped: {
+                        const sample = pressedSample
+                        pressedSample = null
+                        if (!graph.ready || pressedChannel !== graph.channel || !graph.series.includes(sample)) return
                         graph.forceActiveFocus()
-                        graph.pinned = graph.pinned?.at === sample.at ? null : sample
+                        graph.pinned = graph.pinned === sample ? null : sample
                     }
                 }
                 // Keep the cursor on its own layer so scrubbing never repaints the canvas.
@@ -445,18 +543,31 @@ Flickable {
                     ? view.words.t("noValue") : view.words.t("sampling")
             }
         }
-        RowLayout {
+        GridLayout {
             id: stats
-            visible: graph.ready && !view.historical
+            // A counter can reset independently of its partner. Keep the
+            // known speed visible even if the selected curve has no points.
+            visible: !view.historical && (graph.ready || (view.rateSummary
+                && view.everyday.some(field => Number.isFinite(Overview.fact(view.item, field)))))
             Layout.fillWidth: true
-            spacing: view.gap
-            ColumnLayout {
+            // Reserve room for a pinned clock and two speeds, including a
+            // missing direction. Never reflow according to the hovered value.
+            readonly property bool stacked: view.rateSummary && width < C.Style.font.body * 24 + 2 * view.gap
+            columns: stacked || !graph.ready ? 2 : view.rateSummary ? 3 : 4
+            columnSpacing: view.gap
+            rowSpacing: C.Style.space(5)
+            GridLayout {
+                visible: graph.ready
+                columns: stats.stacked ? 2 : 1
+                Layout.columnSpan: stats.stacked ? 2 : 1
                 Layout.fillWidth: true
                 Layout.preferredWidth: C.Style.space(176)
-                spacing: C.Style.space(3)
+                rowSpacing: C.Style.space(3)
+                columnSpacing: view.gap
                 Ink {
                     id: timeLabel
                     Layout.fillWidth: true
+                    Layout.preferredWidth: stats.stacked ? 3 : -1
                     text: {
                         if (!graph.probe) return view.words.t("window").arg(view.formatValue(Math.round(graph.duration), "s"))
                         const relative = graph.probe.at === graph.end ? view.words.t("graph.latest")
@@ -465,21 +576,24 @@ Flickable {
                         // Keep the value legible even when the shortcut won't fit beside it.
                         if (graph.pinned && !keyHint.visible)
                             return view.words.t("graph.pinned") + " · " + (time || relative)
-                        return !time ? relative : view.slim ? time : time + " · " + relative
+                        return !time ? relative : view.slim || width < C.Style.font.bodySmall * 16
+                            ? time : time + " · " + relative
                     }
                     font.pixelSize: C.Style.font.bodySmall
-                    opacity: 0.75
+                    color: view.secondary
                 }
                 // The key hint and sampled value share a fixed-height slot so
                 // hovering over the graph doesn't move the controls below it.
                 Item {
                     Layout.fillWidth: true
+                    Layout.preferredWidth: stats.stacked ? 2 : -1
                     implicitHeight: Math.max(pointLabel.implicitHeight, keyHint.implicitHeight)
                     Ink {
                         id: pointLabel
                         anchors.fill: parent
                         visible: !!graph.probe
-                        text: Number.isFinite(graph.value)
+                        horizontalAlignment: stats.stacked ? Text.AlignRight : Text.AlignLeft
+                        text: view.transfers ? view.directionValue(graph.channel) : Number.isFinite(graph.value)
                             ? view.formatValue(graph.value, view.unit) : view.words.t("noReading")
                         font.bold: true
                     }
@@ -488,7 +602,8 @@ Flickable {
                         anchors.verticalCenter: parent.verticalCenter
                         x: graph.pinned ? Math.ceil(pointLabel.implicitWidth) + C.Style.space(8) : 0
                         width: Math.min(implicitWidth, Math.max(0, parent.width - x))
-                        visible: graph.activeFocus && (!graph.probe || (!!graph.pinned && x + implicitWidth <= parent.width))
+                        visible: graph.activeFocus && (!graph.probe
+                            || (!!graph.pinned && !stats.stacked && x + implicitWidth <= parent.width))
                         label: view.words.t(graph.pinned ? "graph.pinned" : "graph.keys")
                         keyText: graph.pinned ? "Esc" : "← →"
                     }
@@ -508,9 +623,9 @@ Flickable {
                     Ink {
                         Layout.fillWidth: true
                         horizontalAlignment: Text.AlignRight
-                        text: view.words.t(view.rateSummary && !view.slim
+                        text: view.words.t(view.rateSummary && !view.slim && stats.width >= C.Style.font.bodySmall * 34
                             ? view.rateLabels[stat.modelData] || stat.modelData : stat.modelData)
-                        opacity: 0.75
+                        color: view.secondary
                         font.pixelSize: C.Style.font.bodySmall
                     }
                     Ink {
@@ -518,11 +633,7 @@ Flickable {
                         horizontalAlignment: Text.AlignRight
                         font.features: ({ "tnum": 1 })
                         text: {
-                            if (view.rateSummary) {
-                                const speed = graph.probe ? graph.probe.values[stat.modelData]
-                                    : Overview.fact(view.item, stat.modelData)
-                                return Number.isFinite(speed) ? view.formatValue(speed, view.unit) : view.words.t("noReading")
-                            }
+                            if (view.rateSummary) return view.directionValue(stat.modelData)
                             if (!stat.values.length) return "—"
                             return view.formatValue(stat.modelData === "low" ? Math.min(...stat.values)
                                 : stat.modelData === "peak" ? graph.high
@@ -531,6 +642,19 @@ Flickable {
                     }
                 }
             }
+        }
+        Ink {
+            // Keep the note stable while moving between complete and
+            // partial samples, including in a paused window.
+            visible: view.transfers && (!!view.item?.partialRates?.length
+                || graph.series.some(p => p.partialRates?.[view.channel] != null
+                    || p.partialRates && view.everyday.some(field => p.partialRates[field] != null)))
+            Layout.fillWidth: true
+            text: view.words.t("graph.partialRates")
+            wrapMode: Text.WordWrap
+            maximumLineCount: 4
+            font.pixelSize: C.Style.font.bodySmall
+            color: view.secondary
         }
         GridLayout {
             id: actions
@@ -576,6 +700,7 @@ Flickable {
             readonly property var app: point?.apps?.[view.column]
             readonly property var process: point?.leaders?.[view.column]
             readonly property string unit: ({cpu:"%", memory:"B", io:"B/s"})[view.column] ?? ""
+            readonly property bool directional: view.kind === "disk" && !!view.rateField
             visible: !view.historical && !!view.column
                 && (view.session.trackApps || !!graph.probe?.apps || !!graph.probe?.leaders)
             Layout.fillWidth: true
@@ -588,11 +713,13 @@ Flickable {
                     if (!attribution.point?.apps)
                         return view.words.t(graph.probe || view.session.paused ? "graph.notTracked" : "graph.waitForApps")
                     if (!attribution.app) return view.words.t("graph.noApp")
-                    return view.words.t(view.kind === "disk" && view.rateField ? "graph.diskApp" : "graph.app").arg(attribution.app.name)
-                        .arg(view.formatValue(attribution.app.value, attribution.unit))
+                    const value = view.formatValue(attribution.app.value, attribution.unit)
+                    return view.words.t(attribution.directional ? "graph.diskApp" : "graph.app")
+                        .arg(attribution.app.name).arg(Units.total(value, attribution.app.partial, view.words))
                 }
-                elide: Text.ElideMiddle
-                opacity: attribution.app ? 1 : 0.78
+                wrapMode: Text.Wrap
+                maximumLineCount: 3
+                color: attribution.app ? C.Color.menu.text : view.secondary
                 font.features: ({ "tnum": 1 })
             }
             Ink {
@@ -601,7 +728,7 @@ Flickable {
                 visible: view.column === "memory" && !!attribution.app
                 text: view.words.t("graph.memoryHint")
                 font.pixelSize: C.Style.font.bodySmall
-                opacity: 0.78
+                color: view.secondary
                 wrapMode: Text.WordWrap
                 maximumLineCount: 2
             }
@@ -609,9 +736,11 @@ Flickable {
                 id: processReading
                 Layout.fillWidth: true
                 visible: !!attribution.point?.leaders
-                text: attribution.process ? view.words.t("atTime").arg(attribution.process.name)
-                    .arg(view.formatValue(attribution.process.value, attribution.unit)) : view.words.t("noLeader")
-                elide: Text.ElideMiddle
+                text: attribution.process ? view.words.t(attribution.directional ? "graph.diskProcess" : "atTime")
+                    .arg(attribution.process.name).arg(view.formatValue(attribution.process.value, attribution.unit))
+                    : view.words.t("noLeader")
+                wrapMode: Text.Wrap
+                maximumLineCount: 3
                 font.pixelSize: C.Style.font.bodySmall
                 font.features: ({ "tnum": 1 })
             }
@@ -656,13 +785,23 @@ Flickable {
         }
         GridLayout {
             id: factsGrid
-            // Keep Used, Available and Total together in a small desktop tile.
-            readonly property bool memoryFits: view.kind === "memory"
-                && stack.width >= 3 * C.Style.space(112) + 2 * columnSpacing
+            // Use a stable column count as readings come and go. Reserve
+            // enough width for decimal capacities and an unavailable value.
+            TextMetrics {
+                id: missingValue
+                font.family: C.Style.font.menuFamily
+                font.pixelSize: C.Style.font.title
+                font.bold: true
+                text: view.words.t("noReading")
+            }
+            readonly property int cellWidth: Math.max(C.Style.space(112), C.Style.font.title * 5,
+                Math.ceil(missingValue.advanceWidth) + 1)
+            readonly property int fittingColumns: Math.max(1, Math.floor((stack.width + columnSpacing)
+                / (cellWidth + columnSpacing)))
             Layout.fillWidth: true
             visible: !view.historical && (view.displayed.length > 0 || !!view.graphicsMemory)
             columns: view.graphicsMemory ? (view.slim || !view.displayed.length ? 1 : 2)
-                : Math.min(view.slim && !memoryFits ? 2 : 3, Math.max(1, view.displayed.length))
+                : Math.min(view.slim && view.kind !== "memory" ? 2 : 3, fittingColumns, Math.max(1, view.displayed.length))
             rowSpacing: view.gap
             columnSpacing: view.gap
             Repeater {
@@ -682,14 +821,18 @@ Flickable {
                             : view.rateLabels[cell.fact[0]] || cell.fact[0])
                         wrapMode: Text.WordWrap
                         maximumLineCount: 2
-                        opacity: 0.78
+                        color: view.secondary
                         font.pixelSize: C.Style.font.bodySmall
                     }
                     Ink {
                         Layout.fillWidth: true
-                        Accessible.name: factLabel.text + " " + (cell.fact?.[1] == null ? view.words.t("noReading") : text)
+                        readonly property bool speed: cell.fact?.[2] === "B/s"
+                        Accessible.name: factLabel.text + " " + (speed
+                            ? Overview.speed(view.item, cell.fact[0], null, view.words)
+                            : cell.fact?.[1] == null ? view.words.t("noReading") : text)
                         text: !cell.fact ? "" : cell.fact[1] == null && !view.technical
-                            ? view.words.t("noReading") : typeof cell.fact[1] === "boolean"
+                            ? view.words.t("noReading") : speed ? Overview.speed(view.item, cell.fact[0])
+                            : typeof cell.fact[1] === "boolean"
                             ? view.words.t(cell.fact[1] ? "activeFlag" : "inactiveFlag")
                             : view.formatValue(cell.fact[1], cell.fact[2])
                         font.pixelSize: C.Style.font.title
@@ -708,7 +851,7 @@ Flickable {
                     Layout.fillWidth: true
                     text: view.words.t("gpu.memory")
                     font.pixelSize: C.Style.font.bodySmall
-                    opacity: 0.78
+                    color: view.secondary
                 }
                 Ink {
                     Layout.fillWidth: true
@@ -758,7 +901,7 @@ Flickable {
                 Layout.fillWidth: true
                 text: view.words.t("traffic.resets")
                 font.pixelSize: C.Style.font.bodySmall
-                opacity: 0.78
+                color: view.secondary
                 wrapMode: Text.WordWrap
                 maximumLineCount: 3
             }
@@ -767,7 +910,7 @@ Flickable {
             visible: view.technical && !!view.item?.seconds
             Layout.fillWidth: true
             text: view.words.t("networkNote").arg(Units.pretty(view.item?.seconds, "sec"))
-            opacity: 0.78
+            color: view.secondary
             maximumLineCount: 3
             wrapMode: Text.WordWrap
             font.pixelSize: C.Style.font.bodySmall
@@ -777,7 +920,7 @@ Flickable {
             visible: !view.historical && view.technical && view.facts.some(f => f[0] === "Pressure (10s)")
             Layout.fillWidth: true
             text: view.words.t("pressureHint")
-            opacity: .78
+            color: view.secondary
             font.pixelSize: C.Style.font.bodySmall
             maximumLineCount: 3
             wrapMode: Text.WordWrap

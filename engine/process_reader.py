@@ -18,7 +18,7 @@ PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 class Stat:
     """Parsed /proc/PID/stat fields. No identity or rate decisions are cached."""
 
-    __slots__ = ("comm", "start", "parent", "state", "threads", "memory", "ticks", "kernel")
+    __slots__ = ("comm", "start", "parent", "state", "threads", "memory", "ticks", "user_ticks", "kernel")
 
     def __init__(self, data):
         # comm itself can contain spaces and parentheses. RSS is the last
@@ -29,10 +29,13 @@ class Stat:
         self.state = fields[0].decode()
         self.parent = int(fields[1])
         self.kernel = int(fields[6]) & 0x200000  # PF_KTHREAD
-        self.ticks = int(fields[11]) + int(fields[12])
+        self.user_ticks = int(fields[11])
+        system = int(fields[12])
+        self.ticks = self.user_ticks + system if self.user_ticks >= 0 and system >= 0 else None
         self.threads = int(fields[17])
         self.start = int(fields[19])
-        self.memory = int(fields[21]) * PAGE_SIZE
+        pages = int(fields[21])
+        self.memory = pages * PAGE_SIZE if pages >= 0 else None
 
 
 def owned(uid, same, user, kernel):
@@ -61,25 +64,31 @@ def local_pids(proc="/proc"):
     return False
 
 
-def capacity():
-    """Leave room for other collectors and the uncached reader at any limit."""
+def capacity() -> int | None:
+    """Number of pairs to retain. Zero allows temporary pairs, None means plain procfs."""
     if not hasattr(os, "pidfd_open") or os.access not in os.supports_effective_ids or not local_pids():
-        return 0
+        return None
     try:
         pid = os.getpid()
         if not os.access("/proc/self/io", os.R_OK, effective_ids=True):
-            return 0
+            return None
         fd = os.pidfd_open(pid)
         try:
             if _identity(fcntl.ioctl(fd, _GET_INFO, _REQUEST), pid)[0] != os.getuid():
-                return 0
+                return None
         finally:
             os.close(fd)
         limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        if limit == resource.RLIM_INFINITY:
+            return 1024
         free = limit - len(os.listdir("/proc/self/fd"))
+        # A temporary reader needs just the pidfd, directory and one file.
+        # Keep the full reserve for other collectors between scans.
+        if free < 3:
+            return None
         return min(1024, max(0, free - 128) // 2)
     except (OSError, ValueError, NotImplementedError):
-        return 0
+        return None
 
 
 class ProcessFiles:
@@ -94,7 +103,13 @@ class ProcessFiles:
         self.pidfd = self.directory = None
         self.io_data = self._data = self.previous = None
         self.pidfd = os.pidfd_open(pid)
-        self.directory = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            self.directory = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
+        except OSError:
+            # The process may have exited, or the caller may be retrying
+            # under descriptor pressure while the traceback still exists.
+            self.close()
+            raise
 
     def close(self):
         descriptors = self.directory, self.pidfd

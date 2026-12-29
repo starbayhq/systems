@@ -5,7 +5,7 @@ import Quickshell
 import "plugin" as Plugin
 import "plugin/ui" as Local
 
-ShellRoot {
+GuiTest {
     id: probe
     QtObject {
         id: host
@@ -39,15 +39,6 @@ ShellRoot {
     readonly property var route: ["cold", "tasks", "insights", "overview", "close",
         "warm", "insights", "tasks", "overview", "reopen", "close"]
 
-    function find(item, matches) {
-        if (!item.visible) return null
-        if (matches(item)) return item
-        for (const child of item.children) {
-            const found = find(child, matches)
-            if (found) return found
-        }
-        return null
-    }
     function readings() {
         const s = desk.session
         if (desk.page === "tasks")

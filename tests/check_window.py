@@ -151,8 +151,8 @@ def check(folder, log):
                DBUS_SYSTEM_BUS_ADDRESS="disabled:", OMARCHY_PATH="/usr/share/omarchy",
                QT_QPA_PLATFORM="wayland", QT_QUICK_BACKEND="software", GDK_BACKEND="wayland")
 
-    def run(*args, output=log):
-        return subprocess.run(args, check=True, timeout=5, cwd=folder, env=env, stdout=output, stderr=log).stdout
+    def run(*args, output=log, timeout=5):
+        return subprocess.run(args, check=True, timeout=timeout, cwd=folder, env=env, stdout=output, stderr=log).stdout
 
     def windows():
         def walk(node):
@@ -350,22 +350,33 @@ if sys.argv[1] == "--baseline" and not (data / "stalled").exists():
     check_history_close()
 
     # Give Qt a keyboard seat on this private display. The test injects
-    # events into its own window while rearranging synthetic process rows.
+    # events into its own window with synthetic readings and process rows.
     private_runtime()
-    keyboard = subprocess.Popen(["wtype", "-s", "10000"], cwd=folder, env=env, stderr=log)
+    scenes = (
+        ("TaskNavigation.qml", b"NAV", "Task navigation"),
+        ("TaskQueries.qml", b"QUERY", "Task sorting or search"),
+        ("TaskWindows.qml", b"WINDOWS", "Task window search or activation"),
+        ("TaskActivityTest.qml", b"ACTIVITY", "Task activity comparison"),
+        ("LiveGraphs.qml", b"GRAPHS", "Overview or live graph interaction"),
+        ("GraphNavigation.qml", b"CURSOR", "Graph navigation"),
+        ("Investigation.qml", b"INVESTIGATION", "Insights to live tasks navigation"),
+    )
+    keyboard = subprocess.Popen(["wtype", "-s", str(len(scenes) * 11000)], cwd=folder, env=env, stderr=log)
     try:
-        for scene in ("TaskNavigation.qml", "TaskQueries.qml"):
-            shutil.copyfile(SOURCE / "tests" / scene, folder / "shell.qml")
-            run("/usr/bin/qs", "--no-color", "-p", folder)
+        for scene, _, _ in scenes:
+            # Some scenes move the synthetic processes into service units.
+            # Give each scene a fresh process tree and monitor.
+            with tempfile.TemporaryDirectory(dir=folder) as directory:
+                stage(Path(directory), scene)
+                run("/usr/bin/qs", "--no-color", "-p", directory, timeout=10)
     finally:
         keyboard.terminate()
         keyboard.wait(timeout=2)
     output = Path(log.name).read_bytes()
-    if b"NAV_PASS" not in output or b"NAV_FAIL" in output:
-        raise SystemExit("Task navigation failed.")
-    if b"QUERY_PASS" not in output or b"QUERY_FAIL" in output:
-        raise SystemExit("Task sorting or search failed.")
-    if re.search(rb"TypeError|ReferenceError|Binding loop|Unable to assign", output):
+    for _, marker, description in scenes:
+        if marker + b"_PASS" not in output or marker + b"_FAIL" in output:
+            raise SystemExit(f"{description} failed.")
+    if re.search(rb"TypeError|ReferenceError|Binding loop|Unable to assign|DelegateModel::cancel: index out", output):
         raise SystemExit("Unexpected QML diagnostics.")
 
 
